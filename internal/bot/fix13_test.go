@@ -125,6 +125,10 @@ func newFix13LiveOps(t *testing.T, dir string) (*Ops, *manage.Manager, *rules.St
 	store.RulesPath = filepath.Join(dir, "rules.conf")
 	store.DefaultPath = ""
 	store.LockFile = filepath.Join(dir, "routing.lock")
+	// Same RULE-SET cache redirect as newFix12LiveOps: a fetch that
+	// writes to the cache must land in the temp dir, not
+	// /etc/5gpn/rulesets (non-root CI cannot create it).
+	store.RulesetCache = filepath.Join(dir, "rulesets")
 	// The builtin remote RULE-SET in DefaultRulesText must resolve
 	// offline, or every SetRules/AddRuleSet fails on the fetch.
 	store.Client = fakeRulesetClient()
