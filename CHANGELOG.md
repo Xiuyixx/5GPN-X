@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.1 — 2026-11-29
+
+全量 Go 重写（1.2.0）的稳定版：分流、数据面、出口管理与 Telegram Bot 的一系列修复与重写。
+
+- 分流按 5gpn-next 重写：单一策略引擎 + 默认出口，`smart` 模式删除；应用分流 DIRECT 改为经网关直拨（proxy:DIRECT），站点看到服务器 IP；规则动作规范化为 direct/block/proxy/proxy:<出口>，策略映射文件废弃；GEOSITE 废弃，GEOIP 只留 CN；改应用分流、改自定义规则、改出口后均通知网关重载。
+- 数据面：Go TCP/QUIC 接管 + sing-box 协议桥；公网源放行（不再写 nft 公网 drop，重启自愈；TCP/QUIC 接管准入放开）；DIRECT 拨号超时 10 秒 + 超时重试一次；DoT 公网源与 172.22 源走同一策略流程，合成网关 IP 改用 `public_gateway_ip`。
+- 出口：存储迁至 `/var/lib/5gpn/exits`；添加时端到端验证 + 失败回滚；Bot 切换走验证门并触发网关重载；出口 IP 改为经当前出口实测回显；`link` 状态改为实测桥端口。
+- Bot：启动时加载缓存规则集，应用清单不再误报“清单未下载”；添加/切换失败回显真实原因；应用详情支持“设为默认出口”。
+
+## 1.2.0 — 2026-11-28
+
+全量 Go 重写：Shell（约 7000 行）、Python（约 6500 行）、PowerShell（约 300 行）实现全部由 Go 替代，对外接口不变（`5gpn-ctl` 选项、配置文件路径与格式、端口、Telegram Bot 菜单、规则语法均保持原样）。版本号由 1.1.23 按 minor 递增至 1.2.0：内部架构整体替换，但无对外破坏性变更，故不升 major。
+
+- 管理层 12 个里程碑模块（M1–M12）全部完成：基础库（`internal/logx`）、节点 URI 解析（`internal/node`，13 种方案全覆盖）、规则/规则集/策略（`internal/rules`、`internal/ruleset`、`internal/policy`、`internal/runtime`）、原生 Go DNS 分流管线（`internal/dns`）、出口管理（`internal/egress`、`internal/manage`）、Telegram Bot 全量（`internal/bot`、`internal/apps`，12 个应用快捷分流）、入站代理与 QUIC（`internal/ingress`、`internal/quic`、`internal/whatsapp`）、证书（`internal/cert`）、主机与服务（`internal/host`、`internal/service`）、iOS 描述文件（`internal/profile`）、旧配置迁移（`internal/migrate`）、安装器与管理 CLI（`internal/install`、`cmd/5gpn-ctl`，26 个选项）。
+- 数据面改为 Go 接管 + sing-box 协议桥（M13，路线 ii）：Go 网关直接监听 `:80`/`:443` TCP，peek SNI/Host 还原目标后按域名重新拨号；QUIC 由进程内 `internal/quic` 服务处理 `:443` UDP；sing-box（锁定 `1.14.5`，SHA256 校验）只做每出口一个 SOCKS5 协议桥（`5gpn-singbox@.service`）。不用 TUN，不用 mihomo；mosdns、sniproxy、wa-shim、`quic-proxy.service`、`5gpn-mihomo@.service`、`5gpn-exit.service` 全部退役。`lib/quic-proxy.go` 已移入 `cmd/quic-proxy`，仅保留作诊断工具。
+- DNS 改为原生 Go 分流管线：DoT `:853` 与 `/etc/mosdns/certs/` 路径不变，GFWList/ChinaList、域名覆盖集、AAAA 与 HTTPS/SVCB 拒绝、APNs/Gmail 真实地址例外等分流语义与旧 mosdns 模板一致。
+- 三项裁决落实：D30——改规则或策略映射后，仅当当前出口是 `smart` 且 `5gpn-go.service` 正在运行时才重启 `5gpn-go.service`；D23——规则命中但分类无法解析时连接直接丢弃（fail-closed），绝不回落 DIRECT；证书续期——网关在 `:80` 直接应答 ACME http-01 挑战，续期不停服。
+- 旧代码退役：Go 运行时不再引用或执行旧 Shell/Python 实现（`scripts/verify-go-migration.sh` 以 grep 禁令覆盖 `tgbot.py`、`mihomo-router-config.py`、`5gpn-mihomo@smart`、`smart.yaml`）；`install.sh` 与 `lib/` 旧脚本不再参与安装与运行，仅保留 `install.sh` 作迁移回滚入口。`lib/` 旧文件的物理删除随 M14 收尾。
+- 单一 Go 模块、单二进制部署：`5gpn-go`（网关运行时）与 `5gpn-ctl`（管理 CLI）均由同一模块构建，统一配置为 `/opt/5gpn/etc/5gpn-go.json`，旧配置经 `5gpn-go migrate` 迁移；项目版本在 Go 代码内的唯一来源为 `internal/version`（与根目录 `VERSION` 保持一致，不再多处各写各的）。
+- 不在范围内：Web 面板与广告拦截本次仍不做。
+
 ## 1.1.23
 
 - 补齐参考 5gpn-next 的应用快捷分流：新增常用应用目录，可为 Google、YouTube、ChatGPT、Claude、Gemini、Netflix、Spotify、TikTok、X、Meta、GitHub、Steam 快速选择默认出口、指定出口、手机直连或拦截。
