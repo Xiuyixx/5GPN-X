@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,6 +206,41 @@ type testEnv struct {
 	uninstallCalls   int
 }
 
+// fakeRulesetRoundTripper serves a minimal valid rule list for the
+// one remote rule set the built-in defaults merge (the Speedtest
+// list), and 404s every other URL, so rule compilation never
+// touches the network. DefaultRulesText always merges that
+// remote RULE-SET, so a nil store Client would fetch it over the
+// real network and every rule write would fail offline. No ctl
+// test depends on the fetched content (there are no GEOSITE/GEOIP
+// rules in these tests), so one canned domain suffices — and an
+// arbitrary remote URL must still fail, the way it does with no
+// network, so a user-added remote RULE-SET is still rejected.
+type fakeRulesetRoundTripper struct{}
+
+func (fakeRulesetRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.String() == "https://clashios.app/static/rules/speedtest-domain-set.yaml" {
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("DOMAIN-SUFFIX,speedtest.net\n")),
+			Request:    req,
+		}, nil
+	}
+	return &http.Response{
+		Status:     "404 Not Found",
+		StatusCode: http.StatusNotFound,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("not found")),
+		Request:    req,
+	}, nil
+}
+
+func fakeRulesetClient() *http.Client {
+	return &http.Client{Transport: fakeRulesetRoundTripper{}}
+}
+
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
@@ -230,13 +267,23 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("manage.Open: %v", err)
 	}
 	e.mgr = mgr
+	// Hermetic rule sets: seed the minimal domestic cache into
+	// the store's cache dir and point the manager's
+	// domestic-rules gate at it (PGW_RULESET_CACHE), so exit
+	// switches pass without /etc/5gpn or the network. The
+	// store also gets a fake rule-set client so the builtin
+	// remote RULE-SET in DefaultRulesText resolves offline.
+	cacheDir := filepath.Join(dir, "etc/5gpn/rulesets")
+	seedBuiltinCache(t, cacheDir)
+	t.Setenv("PGW_RULESET_CACHE", cacheDir)
 	store := rules.NewStore()
 	store.RulesPath = e.rulesFile
 	store.DefaultPath = ""
 	store.KeepPath = filepath.Join(dir, "etc/5gpn/keep-categories")
 	store.DirectPath = filepath.Join(dir, "etc/5gpn/direct-categories")
 	store.LockFile = filepath.Join(dir, "run/lock/5gpn-routing.lock")
-	store.RulesetCache = filepath.Join(dir, "etc/5gpn/rulesets")
+	store.RulesetCache = cacheDir
+	store.Client = fakeRulesetClient()
 	store.CurrentExit = filepath.Join(e.confDir, "current-exit")
 	store.ExitExists = func(name string) bool { return mgr.ExitStore().Exists(name) }
 	store.ListExits = func() []string {
