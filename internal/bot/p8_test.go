@@ -196,6 +196,11 @@ func testBotManager(t *testing.T) *manage.Manager {
 			ConfDir:  filepath.Join(dir, "conf"),
 			ExitsDir: filepath.Join(dir, "exits"),
 			Rules:    filepath.Join(dir, "rules.conf"),
+			// A temp WireGuard dir: the legacy-state migration
+			// must never read the production /etc/wireguard,
+			// which a non-root runner cannot open when it
+			// exists (and which a clean CI runner lacks).
+			WireGuardDir: filepath.Join(dir, "wg"),
 		},
 	}
 	m, err := manage.Open(paths)
