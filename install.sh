@@ -5,12 +5,21 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
 #
-# Unattended (no prompts), pass the DoT domain (and optionally the
-# ACME contact address) on the sudo command line:
+# Interactive (like 5gpn-next): the script asks for each piece of
+# install information on the terminal — domain, certificate email,
+# landing-node link, Telegram Bot token and admin IDs — reading from
+# /dev/tty so it works even when piped in via `curl | bash` (stdin
+# is the script itself). Anything already set in the environment
+# is used as-is and not asked again.
+#
+# Unattended (no prompts), pass the values on the sudo command line:
 #
 #   curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh \
 #     | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
 #
+# Non-interactive (no terminal, or FGPN_NONINTERACTIVE=1): prompts
+# are skipped; DOMAIN must be set in the environment or the script
+# fails with a clear message.
 # How it works (no Go toolchain is needed before running it):
 #   1. Downloads the prebuilt 5gpn-ctl for this machine's CPU arch
 #      from the pinned GitHub Release, verifies its SHA256 against
@@ -72,6 +81,37 @@ download() {
 	fi
 }
 
+# ask <var> <prompt> [default] [silent]
+#   $1 variable name, $2 prompt text, $3 default value ("" = none),
+#   $4 "silent" to read without echo (for secrets).
+# Precedence: environment variable > non-interactive default >
+# interactive read from /dev/tty. Prints the value on stdout.
+# Reading from /dev/tty (not stdin) is what makes this work when
+# the script is piped in via `curl | bash`: stdin is the script
+# itself, the terminal is /dev/tty. (5gpn-next ask().)
+ask() {
+	local __var=$1 __prompt=$2 __default=${3:-} __silent=${4:-} __val
+	__val="${!__var:-}"
+	if [ -n "$__val" ]; then
+		printf '%s' "$__val"
+		return 0
+	fi
+	if [ "$NONINTERACTIVE" = "1" ]; then
+		printf '%s' "$__default"
+		return 0
+	fi
+	if [ -n "$__default" ]; then
+		__prompt="$__prompt [$__default]"
+	fi
+	if [ "$__silent" = "silent" ]; then
+		read -r -s -p "  $__prompt: " __val </dev/tty || true
+		printf '\n' >&2
+	else
+		read -r -p "  $__prompt: " __val </dev/tty || true
+	fi
+	printf '%s' "${__val:-$__default}"
+}
+
 # --- Preconditions --------------------------------------------------------
 [ "$(id -u)" = "0" ] || die "run as root (e.g. pipe into 'sudo bash')"
 
@@ -95,14 +135,103 @@ if [ -s "$RUNTIME_DIR/.installed-commit" ] || [ -f "$CONFIG_PATH" ]; then
 	die "5GPN-X is already installed on this server; upgrade it instead: sudo /opt/5gpn/bin/5gpn-ctl --upgrade"
 fi
 
-# DOMAIN is required for an unattended install. When a terminal is
-# attached the installer prompts for it (it reads /dev/tty), so only
-# fail when there is no terminal to prompt on.
-if [ -z "${DOMAIN:-}" ] && [ ! -e /dev/tty ]; then
-	die "DOMAIN is not set and there is no terminal to prompt on; re-run with DOMAIN set, e.g.: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo DOMAIN=dns.example.com bash"
+# --- Interactive inputs (5gpn-next style) ---------------------------------
+# Non-interactive when FGPN_NONINTERACTIVE=1, or when there is no
+# terminal to prompt on (/dev/tty cannot be opened). A piped
+# `curl | bash` run still has a terminal, so it stays interactive.
+if [ "${FGPN_NONINTERACTIVE:-0}" = "1" ]; then
+	NONINTERACTIVE=1
+elif exec 9</dev/tty 2>/dev/null; then
+	exec 9<&-
+	NONINTERACTIVE=0
+else
+	NONINTERACTIVE=1
 fi
-if [ -z "${DOMAIN:-}" ]; then
-	info "DOMAIN is not set; the installer will prompt for it."
+
+# Collect the install inputs, in order. Environment variables win
+# over prompts; in non-interactive mode the prompts are skipped and
+# only the environment is used. Collected here (reading /dev/tty),
+# not in the installer: the installer's stdin is this script when
+# piped in, so it could never prompt.
+info "安装信息（可留空的项会注明；Ctrl+C 随时退出）"
+
+# DOMAIN is required. Re-prompt until a plausible domain is entered
+# (the installer re-validates it against DNS afterwards). A bad
+# environment value is cleared so the next round prompts instead
+# of returning the same bad value forever.
+while :; do
+	DOMAIN="$(ask DOMAIN "网关域名（需已 A 记录指向本机）")"
+	if [ -z "$DOMAIN" ]; then
+		if [ "$NONINTERACTIVE" = "1" ]; then
+			die "DOMAIN is not set; run interactively or re-run with DOMAIN set, e.g.: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo DOMAIN=dns.example.com bash"
+		fi
+		info "域名不能为空，请重新输入。"
+		continue
+	fi
+	if ! printf '%s' "$DOMAIN" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?)+$'; then
+		if [ "$NONINTERACTIVE" = "1" ]; then
+			die "DOMAIN '$DOMAIN' 不是有效的完整域名（如 dns.example.com）"
+		fi
+		info "无效域名，请输入形如 dns.example.com 的完整域名。"
+		DOMAIN=""
+		continue
+	fi
+	break
+done
+# Lowercase, like the installer does.
+DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
+
+# Domain pre-flight (5gpn-next style): it must resolve, and ideally
+# to this machine. The installer re-validates it; this is only an
+# early warning so a typo fails before the download and build.
+PUBIP="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
+RESOLVED=""
+LOOKUP_TRIED=0
+if command -v getent >/dev/null 2>&1; then
+	LOOKUP_TRIED=1
+	RESOLVED="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk 'NR==1{print $1}')"
+elif command -v dig >/dev/null 2>&1; then
+	LOOKUP_TRIED=1
+	RESOLVED="$(dig +short A "$DOMAIN" 2>/dev/null | head -1)"
+fi
+if [ "$LOOKUP_TRIED" = "1" ] && [ -z "$RESOLVED" ]; then
+	die "域名 $DOMAIN 无法解析。请先添加 A 记录指向本机（Cloudflare 须用「仅 DNS / 灰云」）"
+fi
+if [ -n "$RESOLVED" ]; then
+	if [ -n "$PUBIP" ] && [ "$RESOLVED" != "$PUBIP" ]; then
+		info "警告：域名解析到 $RESOLVED，与本机公网 IP $PUBIP 不一致（Cloudflare 须关闭橙云代理，证书签发需要）"
+		if [ "$NONINTERACTIVE" = "1" ]; then
+			info "非交互模式，继续安装（安装器会再次验证域名解析）"
+		else
+			printf '  仍要继续？[y/N]: ' >&2
+			read -r yn </dev/tty || true
+			case "${yn:-N}" in
+				y|Y) ;;
+				*) die "已取消" ;;
+			esac
+		fi
+	else
+		info "域名 $DOMAIN → $RESOLVED"
+	fi
+else
+	info "本机无 getent/dig，跳过域名解析预检；安装器会再次验证"
+fi
+
+EMAIL="$(ask EMAIL "证书邮箱（可留空，用于接收证书到期提醒）")"
+
+PGW_NODE="$(ask PGW_NODE "落地节点链接（可留空，装完后也可在 Bot 里添加）")"
+
+# The Bot token is a secret: read it silently (no echo) and never
+# print it — only a masked confirmation.
+TG_BOT_TOKEN="$(ask TG_BOT_TOKEN "Telegram Bot Token（可留空跳过，装完后也可在 Bot 里配置）" "" silent)"
+TG_ADMIN_IDS=""
+if [ -n "$TG_BOT_TOKEN" ]; then
+	info "Bot Token 已填写（已隐藏显示）"
+	TG_ADMIN_IDS="$(ask TG_ADMIN_IDS "你的 Telegram 数字 ID（多个用英文逗号分隔）")"
+	if [ -z "$TG_ADMIN_IDS" ]; then
+		info "未填写管理员 ID，Bot 不会响应任何人，已跳过 Bot 配置"
+		TG_BOT_TOKEN=""
+	fi
 fi
 
 WORK="$(mktemp -d /tmp/5gpn-install-XXXXXX)"
@@ -172,13 +301,17 @@ tar -xzf "$WORK/$TARBALL" -C "$WORK" || die "could not extract $TARBALL"
 
 # --- Run the installer ----------------------------------------------------
 info "starting the 5GPN-X installer (version $VERSION, commit $COMMIT)"
-# DOMAIN / EMAIL pass through from this script's environment;
-# PGW_COMMIT pins the installed-commit marker to the release the
-# source tree and the bootstrap binary came from.
+# DOMAIN / EMAIL / PGW_NODE / TG_BOT_TOKEN / TG_ADMIN_IDS pass
+# through from this script's environment (collected above, or set
+# by the caller); PGW_COMMIT pins the installed-commit marker to
+# the release the source tree and the bootstrap binary came from.
+# The token is passed by environment, never on the command line
+# (so it does not show in the process list).
 # (RC is captured with || so `set -e` does not exit before the
 # failure message below can print.)
 RC=0
-DOMAIN="${DOMAIN:-}" EMAIL="${EMAIL:-}" \
+DOMAIN="$DOMAIN" EMAIL="${EMAIL:-}" PGW_NODE="${PGW_NODE:-}" \
+	TG_BOT_TOKEN="${TG_BOT_TOKEN:-}" TG_ADMIN_IDS="${TG_ADMIN_IDS:-}" \
 	PGW_COMMIT="$COMMIT" PGW_SRC_DIR="$SRC_DIR" \
 	"$WORK/5gpn-ctl" || RC=$?
 if [ "$RC" -ne 0 ]; then
