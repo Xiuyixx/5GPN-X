@@ -3,14 +3,49 @@ package profile
 
 import (
 	"fmt"
-	"github.com/google/uuid"
+	"strings"
 )
+
+// deriveUUID derives a UUID-shaped string deterministically from a
+// stable seed (FNV-1a expansion, cf. 5gpn-next internal/profile
+// deriveUUID).
+//
+// The same gateway host always yields the same UUIDs, so regenerating
+// the profile (e.g. after an upgrade) does not make iOS treat it as a
+// new configuration and pile up duplicate profiles. Profiles already
+// installed keep the random UUIDs they were generated with; only newly
+// generated profiles use these stable values, so existing installs are
+// unaffected — there is nothing to migrate on the server side.
+func deriveUUID(seed string) string {
+	var h [16]byte
+	const off = uint64(14695981039346656037)
+	const pr = uint64(1099511628211)
+	for i := 0; i < 2; i++ {
+		v := off ^ uint64(i+1)
+		for j := 0; j < len(seed); j++ {
+			v ^= uint64(seed[j])
+			v *= pr
+		}
+		for k := 0; k < 8; k++ {
+			h[i*8+k] = byte(v >> (8 * k))
+		}
+	}
+	h[6] = (h[6] & 0x0f) | 0x40 // version 4
+	h[8] = (h[8] & 0x3f) | 0x80 // variant
+	return strings.ToUpper(fmt.Sprintf("%x-%x-%x-%x-%x",
+		h[0:4], h[4:6], h[6:8], h[8:10], h[10:16]))
+}
 
 func IOSDoT(domain, publicIP string) ([]byte, error) {
 	if domain == "" || publicIP == "" {
 		return nil, fmt.Errorf("domain and public IP are required")
 	}
-	inner, outer := uuid.New(), uuid.New()
+	// Deterministic UUIDs, seeded on the DoT hostname (the gateway
+	// identity): the inner managed-DNS payload and the outer
+	// Configuration payload each get a stable UUID. Regenerating the
+	// profile for the same gateway yields identical UUIDs.
+	inner := deriveUUID("dns-payload:" + domain)
+	outer := deriveUUID("dns-profile:" + domain)
 	return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
