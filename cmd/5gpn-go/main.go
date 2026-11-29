@@ -624,6 +624,25 @@ func runBotContext(ctx context.Context, m *manage.Manager) error {
 		go w.RunRenewal(ctx, 30*time.Minute)
 	}
 	store := bot.NewStateStore(bot.StateFilePath(), bot.OffsetFilePath())
+	// First run (fresh install): proactively push the control
+	// panel to every admin, so nobody has to find the Bot and
+	// type /menu first. The flag persists in the state file, so
+	// restarts never resend it; a state file from before this
+	// flag existed sends it once after upgrade. A send failure
+	// is logged, not fatal — the panel stays available via /menu.
+	if err := store.Load(); err == nil && !store.WelcomeSent() {
+		sent := false
+		for id := range adminsMap {
+			if err := client.SendMessage(ctx, id, bot.MainMenuText(), bot.MainMenu()); err == nil {
+				sent = true
+			} else {
+				log.Printf("bot: welcome panel to admin %d failed: %v", id, err)
+			}
+		}
+		if sent {
+			_ = store.MarkWelcomeSent()
+		}
+	}
 	return bot.Run(ctx, client, store, h.Handle)
 }
 
