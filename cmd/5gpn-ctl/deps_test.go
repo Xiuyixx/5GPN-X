@@ -24,6 +24,7 @@ func TestProductionCLIWiring(t *testing.T) {
 	t.Setenv("PGW_LEGACY_EXITS", filepath.Join(dir, "exits"))
 	t.Setenv("PGW_LEGACY_RULES", filepath.Join(dir, "rules.conf"))
 	t.Setenv("PGW_LEGACY_WG", filepath.Join(dir, "wg"))
+	t.Setenv("PGW_EXITS_DIR", filepath.Join(dir, "exits-live"))
 	t.Setenv("PGW_CTL_ALLOW_NON_ROOT", "1")
 
 	cli, err := NewProductionCLI()
@@ -44,11 +45,12 @@ func TestProductionCLIWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenManager: %v", err)
 	}
-	// The production manager writes to the real default exits
-	// dir (/var/lib/5gpn/exits), so the test must be idempotent
-	// across runs: clear any leftover node1 first, and remove
-	// it again when the test ends (best-effort; the exit is
-	// never referenced by rules and its bridge never started).
+	// The production manager writes exits to the temp live dir
+	// (PGW_EXITS_DIR above), never the real /var/lib/5gpn/exits,
+	// so a non-root runner can add and remove node1 here.
+	// Clear any leftover node1 first, and remove it again when
+	// the test ends (best-effort; the exit is never referenced
+	// by rules and its bridge never started).
 	_ = mgr.ExitStore().DeleteExit(context.Background(), "node1")
 	defer func() { _ = mgr.ExitStore().DeleteExit(context.Background(), "node1") }()
 	// The production manager wires the add-time bridge verifier
@@ -87,6 +89,7 @@ func TestProductionCLIWiresRulesApplyAndDNSUpdater(t *testing.T) {
 	t.Setenv("PGW_LEGACY_EXITS", filepath.Join(dir, "exits"))
 	t.Setenv("PGW_LEGACY_RULES", filepath.Join(dir, "rules.conf"))
 	t.Setenv("PGW_LEGACY_WG", filepath.Join(dir, "wg"))
+	t.Setenv("PGW_EXITS_DIR", filepath.Join(dir, "exits-live"))
 	t.Setenv("PGW_CTL_ALLOW_NON_ROOT", "1")
 
 	cli, err := NewProductionCLI()
