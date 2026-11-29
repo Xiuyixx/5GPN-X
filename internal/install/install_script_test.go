@@ -130,3 +130,60 @@ func TestInstallScriptArchMap(t *testing.T) {
 		t.Fatal("install.sh does not map aarch64/arm64 to arm64")
 	}
 }
+
+// TestInstallScriptPromptsInOrder pins the interactive interface
+// (5gpn-next style): the script asks for the install inputs in
+// this order — domain (required), certificate email, landing-node
+// link, Bot token (silent), admin IDs (only when a token was
+// given) — and passes them to the installer as env vars. The token
+// prompt must be silent, and the token must never be echoed.
+func TestInstallScriptPromptsInOrder(t *testing.T) {
+	script := readInstallScript(t)
+	prompts := []string{
+		`ask DOMAIN "网关域名`,
+		`ask EMAIL "证书邮箱`,
+		`ask PGW_NODE "落地节点链接`,
+		`ask TG_BOT_TOKEN "Telegram Bot Token`,
+		`ask TG_ADMIN_IDS "你的 Telegram 数字 ID`,
+	}
+	prev := -1
+	for _, p := range prompts {
+		i := strings.Index(script, p)
+		if i < 0 {
+			t.Fatalf("install.sh does not prompt %q", p)
+		}
+		if i <= prev {
+			t.Fatalf("install.sh prompts out of order at %q", p)
+		}
+		prev = i
+	}
+	// The Bot token is read silently (no echo) and only a masked
+	// confirmation is printed — the token value must never appear
+	// in an info/echo line.
+	if !strings.Contains(script, `ask TG_BOT_TOKEN "Telegram Bot Token（可留空跳过，装完后也可在 Bot 里配置）" "" silent`) {
+		t.Fatal("install.sh must read the Bot token silently")
+	}
+	if !strings.Contains(script, "Bot Token 已填写（已隐藏显示）") {
+		t.Fatal("install.sh must confirm the token without printing it")
+	}
+	// The installer invocation must pass every collected value.
+	for _, v := range []string{"PGW_NODE=", "TG_BOT_TOKEN=", "TG_ADMIN_IDS="} {
+		if !strings.Contains(script, v) {
+			t.Fatalf("install.sh does not pass %q to the installer", v)
+		}
+	}
+	// Non-interactive mode: FGPN_NONINTERACTIVE=1 skips prompts,
+	// and a missing DOMAIN fails with a clear message instead of
+	// hanging on input that can never arrive.
+	if !strings.Contains(script, "FGPN_NONINTERACTIVE") {
+		t.Fatal("install.sh does not honour FGPN_NONINTERACTIVE")
+	}
+	if !strings.Contains(script, "DOMAIN is not set; run interactively or re-run with DOMAIN set") {
+		t.Fatal("install.sh does not fail clearly on a missing DOMAIN in non-interactive mode")
+	}
+	// The domain must resolve (pre-flight) and a mismatched
+	// resolution asks before continuing.
+	if !strings.Contains(script, "仍要继续？[y/N]") {
+		t.Fatal("install.sh does not confirm when the domain resolves to another IP")
+	}
+}
