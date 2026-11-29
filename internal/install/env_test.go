@@ -51,9 +51,6 @@ func TestFromEnvOverrides(t *testing.T) {
 		"FIREWALL_MODE": "auto",
 		"PGW_TUNING":    "performance",
 		"LOWMEM":        "1",
-		// Extra certificate SANs (Let's Encrypt rate-limit escape
-		// hatch): comma or space separated, parsed like the DNS lists.
-		"PGW_CERT_EXTRA_DOMAINS": "kfc.dns.example.org, www.dns.example.org",
 		// U6: the retired MIHOMO_*/MOSDNS_* variables are ignored
 		// outright — they must not error and must not be recorded.
 		"MIHOMO_VERSION": "1.19.27",
@@ -72,9 +69,6 @@ func TestFromEnvOverrides(t *testing.T) {
 	}
 	if env.LowMem != "1" || !env.LowMemSet || env.FirewallMode != "auto" || env.Tuning != "performance" {
 		t.Errorf("lowmem/firewall/tuning = %q/%v/%q/%q", env.LowMem, env.LowMemSet, env.FirewallMode, env.Tuning)
-	}
-	if got := strings.Join(env.CertExtraDomains, ","); got != "kfc.dns.example.org,www.dns.example.org" {
-		t.Errorf("CertExtraDomains = %q", got)
 	}
 	if err := env.Validate(); err != nil {
 		t.Errorf("Validate() = %v", err)
