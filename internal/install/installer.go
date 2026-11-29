@@ -310,10 +310,9 @@ func New(env Env, paths Paths) *Installer {
 		Services:      service.NewManager(svcCfg, nil),
 		ServiceConfig: svcCfg,
 		Cert: cert.New(cert.Config{
-			Domain:       env.Domain,
-			ExtraDomains: env.CertExtraDomains,
-			Email:        env.Email,
-			ConfDir:      paths.ConfDir(),
+			Domain:  env.Domain,
+			Email:   env.Email,
+			ConfDir: paths.ConfDir(),
 		}),
 		Host: host.New(host.Config{
 			Tuning:       env.Tuning,
