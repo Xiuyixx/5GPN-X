@@ -20,9 +20,9 @@
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
 ```
 
-按提示输入域名；证书邮箱可通过 `EMAIL` 设置。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
+按提示输入安装信息：**网关域名**（必填，需已 A 记录指向本机；脚本先校验解析，解析到别的 IP 时会问是否继续）、**证书邮箱**（可留空，用于接收证书到期提醒）、**落地节点链接**（可留空，装完后也可在 Bot 里添加；填了会加为 `node1` 出口，默认出口仍为本机直出）、**Telegram Bot Token**（可留空，输入时不回显）与**你的 Telegram 数字 ID**（只有填了 Bot Token 时才问，多个用英文逗号分隔）。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
 
-无交互环境请在 `sudo` 后预先提供至少 `DOMAIN`（可选 `EMAIL`）：
+无交互环境请在 `sudo` 后预先提供至少 `DOMAIN`（可选 `EMAIL`、`PGW_NODE`、`TG_BOT_TOKEN`、`TG_ADMIN_IDS`；或设 `FGPN_NONINTERACTIVE=1` 跳过所有提问）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
@@ -39,7 +39,7 @@ go build -o 5gpn-ctl ./cmd/5gpn-ctl
 sudo ./5gpn-ctl
 ```
 
-按提示输入域名；证书邮箱可通过 `EMAIL` 设置。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
+按提示输入域名；证书邮箱可通过 `EMAIL` 设置。直接在终端运行 `./5gpn-ctl` 时，未设 `DOMAIN` 会在终端提示输入（安装器从标准输入读取；管道输入 EOF 时直接报 DOMAIN 缺失，不会空转）。落地节点（`PGW_NODE`）、Bot Token（`TG_BOT_TOKEN`）与管理员 ID（`TG_ADMIN_IDS`）同样可通过环境变量提供。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
 
 无交互环境请预先提供至少 `DOMAIN`（可选 `EMAIL`）：
 
@@ -49,7 +49,7 @@ sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 
 安装日志写入 `/var/log/5gpn-install.log`。源码默认放在 `/opt/5gpn-source`，运行数据放在 `/opt/5gpn`，两者分开以避免升级覆盖配置。
 
-环境变量必须写在 `sudo env ... ./5gpn-ctl` 中。交互安装从 `/dev/tty` 读取；自动化执行应确保没有交互终端，或预先提供所需设置。
+环境变量必须写在 `sudo env ... ./5gpn-ctl` 中。一键安装脚本从 `/dev/tty` 提问（即使通过管道运行）；直接运行 `./5gpn-ctl` 时安装器从标准输入提问。自动化执行应确保没有交互终端，或预先提供所需设置。
 
 ### 固定到已审核提交（可选）
 
