@@ -3,6 +3,7 @@ package install
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -20,11 +21,13 @@ import (
 // tag, and the pinned commit must be a complete 40-hex SHA.
 //
 // The script is the only shell entry point; its logic is exercised
-// by bash -n / shellcheck and by the behaviour tests the author
-// runs by hand (refusal on an existing install, DOMAIN validation,
-// git and no-git source fetch, SHA256 verification). There is no
-// end-to-end install test: a real install needs a fresh server with
-// a resolvable domain, which CI cannot provide.
+// by bash -n / shellcheck, by TestInstallScriptPtyFlow (a real pty
+// run of the interactive prompts, see testdata/pty_install_test.py),
+// and by the behaviour tests the author runs by hand (refusal on an
+// existing install, DOMAIN validation, git and no-git source fetch,
+// SHA256 verification). There is no end-to-end install test: a real
+// install needs a fresh server with a resolvable domain, which CI
+// cannot provide.
 
 func readInstallScript(t *testing.T) string {
 	t.Helper()
@@ -135,16 +138,25 @@ func TestInstallScriptArchMap(t *testing.T) {
 // (5gpn-next style): the script asks for the install inputs in
 // this order — domain (required), certificate email, landing-node
 // link, Bot token (silent), admin IDs (only when a token was
-// given) — and passes them to the installer as env vars. The token
-// prompt must be silent, and the token must never be echoed.
+// given) — and passes them to the installer as env vars. Each
+// question is a block (step header, explanation, `>` marker on its
+// own line) printed on stderr with a plain read from /dev/tty, so
+// the prompt and the typed input never share a line. The token is
+// silenced with stty (never read -p / read -s) and never echoed.
+// The admin ID is explained and a token without one is never
+// silently discarded; a summary is shown before the install.
 func TestInstallScriptPromptsInOrder(t *testing.T) {
 	script := readInstallScript(t)
+	// The domain is asked with prompt_block + read_line directly
+	// (its answer must be validated before it is confirmed, so it
+	// cannot go through ask_block, which confirms immediately);
+	// the other four go through ask_block.
 	prompts := []string{
-		`ask DOMAIN "网关域名`,
-		`ask EMAIL "证书邮箱`,
-		`ask PGW_NODE "落地节点链接`,
-		`ask TG_BOT_TOKEN "Telegram Bot Token`,
-		`ask TG_ADMIN_IDS "你的 Telegram 数字 ID`,
+		`prompt_block 1 5 "网关域名`,
+		`ask_block 2 5 EMAIL "证书邮箱`,
+		`ask_block 3 5 PGW_NODE "落地节点链接`,
+		`ask_block 4 5 TG_BOT_TOKEN "Telegram Bot Token`,
+		`ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID`,
 	}
 	prev := -1
 	for _, p := range prompts {
@@ -157,14 +169,63 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 		}
 		prev = i
 	}
-	// The Bot token is read silently (no echo) and only a masked
-	// confirmation is printed — the token value must never appear
-	// in an info/echo line.
-	if !strings.Contains(script, `ask TG_BOT_TOKEN "Telegram Bot Token（可留空跳过，装完后也可在 Bot 里配置）" "" silent`) {
-		t.Fatal("install.sh must read the Bot token silently")
+	// The domain is read with a plain read and confirmed only once
+	// a valid domain is accepted.
+	if !strings.Contains(script, `DOMAIN="$(read_line)"`) {
+		t.Fatal("install.sh must read the domain with a plain read from /dev/tty")
 	}
-	if !strings.Contains(script, "Bot Token 已填写（已隐藏显示）") {
+	if !strings.Contains(script, `confirm_line "域名" "$DOMAIN"`) {
+		t.Fatal("install.sh must confirm the domain once it is accepted")
+	}
+	// Prompts are printed as blocks on stderr and read with a plain
+	// read from /dev/tty — never `read -p` (prompt display) and
+	// never `read -s` (silence). The token is silenced with stty
+	// and its echo is restored on every exit path. The /dev/tty
+	// probe must not use `exec ... 2>/dev/null`: exec with no
+	// command applies its redirections to the shell, which would
+	// send stderr to /dev/null for the rest of the script and
+	// swallow every prompt (the bug that made the first interactive
+	// version show no prompts at all on a real phone SSH session).
+	if strings.Contains(script, "read -p") {
+		t.Fatal("install.sh must not use read -p for prompts; print the block on stderr and use a plain read from /dev/tty")
+	}
+	if strings.Contains(script, "read -s") {
+		t.Fatal("install.sh must not use read -s for the token; silence it with stty -echo")
+	}
+	if strings.Contains(script, "exec 9</dev/tty") {
+		t.Fatal("install.sh must not probe /dev/tty with exec 9</dev/tty: it redirects stderr to /dev/null for the whole script")
+	}
+	if !strings.Contains(script, "tty_stty -echo") {
+		t.Fatal("install.sh must silence the Bot token with stty -echo")
+	}
+	if !strings.Contains(script, "trap restore_echo EXIT") {
+		t.Fatal("install.sh must restore terminal echo on exit (trap restore_echo EXIT)")
+	}
+	// The Bot token is only ever confirmed masked — the token value
+	// must never appear in an info/echo line.
+	if !strings.Contains(script, "已填写（已隐藏）") {
 		t.Fatal("install.sh must confirm the token without printing it")
+	}
+	// The admin ID is explained (what it is, where to get it); a
+	// token without an admin ID is never silently discarded — the
+	// script re-prompts, then asks explicitly whether to skip the
+	// Bot (default No).
+	for _, s := range []string{
+		"@userinfobot",
+		"没有管理员 ID，Bot 不会响应任何人",
+		"确认跳过 Bot 配置",
+		"确认丢弃 Token 并跳过 Bot 配置",
+	} {
+		if !strings.Contains(script, s) {
+			t.Fatalf("install.sh does not explain/confirm the admin-ID flow: missing %q", s)
+		}
+	}
+	// A summary of everything collected is shown before the install
+	// starts, and the user confirms with one Enter.
+	for _, s := range []string{"安装信息确认", "按回车开始安装，Ctrl+C 取消"} {
+		if !strings.Contains(script, s) {
+			t.Fatalf("install.sh does not show a pre-install summary: missing %q", s)
+		}
 	}
 	// The installer invocation must pass every collected value.
 	for _, v := range []string{"PGW_NODE=", "TG_BOT_TOKEN=", "TG_ADMIN_IDS="} {
@@ -186,4 +247,36 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 	if !strings.Contains(script, "仍要继续？[y/N]") {
 		t.Fatal("install.sh does not confirm when the domain resolves to another IP")
 	}
+}
+
+// TestInstallScriptPtyFlow runs the committed pty test
+// (testdata/pty_install_test.py), which drives the real install.sh
+// exactly like the user does — the script on stdin through a pipe
+// (like `curl | bash`), a pty as the terminal — and asserts the
+// prompts are visible on the terminal, the Bot token never appears
+// there, and the collected values are confirmed and summarised.
+// It needs python3 and root (or passwordless sudo, as on the
+// ubuntu CI runners); otherwise it skips with a clear reason.
+func TestInstallScriptPtyFlow(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pty install test needs Linux /dev/ptmx")
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("pty install test needs python3")
+	}
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptyTest := filepath.Join(root, "internal", "install", "testdata", "pty_install_test.py")
+	cmd := exec.Command(py, ptyTest, filepath.Join(root, "install.sh"))
+	out, err := cmd.CombinedOutput()
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 42 {
+		t.Skipf("pty install test skipped: %s", strings.TrimSpace(string(out)))
+	}
+	if err != nil {
+		t.Fatalf("pty install test failed: %v\n%s", err, out)
+	}
+	t.Logf("pty install test passed:\n%s", out)
 }
