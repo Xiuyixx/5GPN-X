@@ -167,8 +167,9 @@ func TestLiveOpsMonitorSettingsWired(t *testing.T) {
 // (it lives in the gateway process). Settings read as the persisted
 // values (defaults when nothing was ever persisted) with an explicit
 // "not wired" note, and edits succeed by persisting into the shared
-// config — the gateway applies them on its next SIGHUP reload (P7
-// closed loop). An unwired edit is no longer an error.
+// config — the Bot then signals the gateway to reload right away
+// (P7 closed loop), so the change takes effect immediately. An
+// unwired edit is no longer an error.
 func TestLiveOpsMonitorSettingsUnwired(t *testing.T) {
 	m := manage.New(config.Default(), "")
 	ops := NewLiveOps(LiveOpsOptions{Manager: m})
@@ -180,6 +181,46 @@ func TestLiveOpsMonitorSettingsUnwired(t *testing.T) {
 	}
 	if after, cd, disabled, wired := ops.MonitorState(context.Background()); after != 5 || cd != 15 || disabled || wired {
 		t.Fatalf("unwired state = (%d, %d, %v, %v), want (5, 15, false, false)", after, cd, disabled, wired)
+	}
+}
+
+// TestLiveOpsMonitorSettingsReloadsGateway: the Bot and the gateway
+// are separate processes sharing only the config file. A monitor
+// alert edit that only writes the file leaves the live monitor
+// alerting with the old settings until some unrelated reload
+// happens — the "I turned alerts off but they keep coming" bug.
+// SetMonitorAlerts must signal the gateway to reload right after
+// writing, the same discipline as fix11's exit switch and fix12's
+// app set.
+func TestLiveOpsMonitorSettingsReloadsGateway(t *testing.T) {
+	m := manage.New(config.Default(), "")
+	m.SetMonitor(monitor.New())
+	var reloads int
+	ops := NewLiveOps(LiveOpsOptions{
+		Manager:       m,
+		ReloadGateway: func(ctx context.Context) error { reloads++; return nil },
+	})
+	off := true
+	out := ops.SetMonitorAlerts(context.Background(), 0, 0, &off)
+	if !strings.Contains(out, "✅") {
+		t.Fatalf("disable must succeed: %q", out)
+	}
+	if reloads != 1 {
+		t.Fatalf("ReloadGateway called %d times, want 1 (alert policy must reach the gateway)", reloads)
+	}
+	if _, _, disabled := m.MonitorSettings(); !disabled {
+		t.Fatal("alerts must be disabled after mon:off")
+	}
+
+	// A reload failure must be surfaced, not swallowed: the setting
+	// is saved, but the user must know it is not live yet.
+	ops = NewLiveOps(LiveOpsOptions{
+		Manager:       m,
+		ReloadGateway: func(ctx context.Context) error { return errTestReload },
+	})
+	out = ops.SetMonitorAlerts(context.Background(), 3, 30, nil)
+	if !strings.Contains(out, "✅") || !strings.Contains(out, "⚠️") {
+		t.Fatalf("reload failure must warn while keeping the save: %q", out)
 	}
 }
 
