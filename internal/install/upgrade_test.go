@@ -1,0 +1,192 @@
+package install
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Xiuyixx/5GPN-X/internal/service"
+)
+
+// TestUpgradeCodeRewritesWeeklyTimerB5 pins B5: the 1.3.0 upgrade ran
+// UpgradeCode, which only called installUnits and never
+// SetupSchedules, so the weekly timer's service kept pointing at
+// the M14-deleted /usr/local/bin/update-mosdns-rules.sh and the
+// Sunday 03:00 rules update failed with 203/EXEC. Only a later
+// installer re-run (which calls SetupSchedules) rewrote it.
+//
+// The test seeds the stale service exactly as the 1.3.0 upgrade left
+// it, runs the upgrade path, and asserts the service is rewritten to
+// the live `5gpn-ctl --update-rules` command and the timer keeps its
+// OnCalendar + Persistent schedule.
+func TestUpgradeCodeRewritesWeeklyTimerB5(t *testing.T) {
+	fx := testInstaller(t)
+	ins := fx.ins
+	ctx := context.Background()
+
+	// UpgradeCode's dns-preflight needs the stored upstreams.
+	writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".remote_dns"), "1.1.1.1\n")
+	writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".local_dns"), "101.226.4.6\n")
+	// NewUpgradeTransaction snapshots under BaseDir; make sure it exists.
+	if err := os.MkdirAll(ins.Paths.BaseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The stale pre-1.3.0 timer service, as left by the 1.3.0 upgrade.
+	stale := `[Unit]
+Description=Update gateway rules
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/update-mosdns-rules.sh
+`
+	writeFile(t, filepath.Join(ins.Paths.SystemdDir, service.UnitUpdateRulesService), stale)
+
+	if err := ins.UpgradeCode(ctx); err != nil {
+		t.Fatalf("UpgradeCode: %v", err)
+	}
+
+	svc, err := os.ReadFile(filepath.Join(ins.Paths.SystemdDir, service.UnitUpdateRulesService))
+	if err != nil {
+		t.Fatalf("weekly update service missing after upgrade: %v", err)
+	}
+	if strings.Contains(string(svc), "update-mosdns-rules.sh") {
+		t.Fatalf("weekly update service still points at the deleted script:\n%s", svc)
+	}
+	if !strings.Contains(string(svc), "ExecStart=/opt/5gpn/bin/5gpn-ctl --update-rules") {
+		t.Fatalf("weekly update service ExecStart wrong:\n%s", svc)
+	}
+	timer, err := os.ReadFile(filepath.Join(ins.Paths.SystemdDir, service.UnitUpdateRulesTimer))
+	if err != nil {
+		t.Fatalf("weekly update timer missing after upgrade: %v", err)
+	}
+	if !strings.Contains(string(timer), "OnCalendar=Sun *-*-* 03:00:00") {
+		t.Fatalf("weekly timer lost its schedule:\n%s", timer)
+	}
+	if !strings.Contains(string(timer), "Persistent=true") {
+		t.Fatalf("weekly timer lost Persistent=true:\n%s", timer)
+	}
+	// The timer must be enabled, like the fresh-install path does.
+	found := false
+	for _, c := range fx.ctl.calls {
+		if c == "enable:"+service.UnitUpdateRulesTimer {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("weekly timer was not enabled during upgrade; systemctl calls: %v", fx.ctl.calls)
+	}
+}
+
+// TestUpgradeCodeAlignsWithFreshInstall pins U5: the upgrade must
+// run the fresh-install steps it used to skip — dependencies,
+// legacy-unit removal, firewall + tuning, the iOS profile, and the
+// Bot unit refresh (without touching tgbot.env).
+func TestUpgradeCodeAlignsWithFreshInstall(t *testing.T) {
+	fx := testInstaller(t)
+	ins := fx.ins
+	ctx := context.Background()
+
+	writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".remote_dns"), "1.1.1.1\n")
+	writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".local_dns"), "101.226.4.6\n")
+	if err := os.MkdirAll(ins.Paths.BaseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A legacy unit a fresh install would remove.
+	writeFile(t, filepath.Join(ins.Paths.SystemdDir, "mosdns.service"), "[Unit]\nDescription=legacy mosdns\n")
+	// A stale Bot unit + env: the unit must be refreshed, the
+	// env file must be byte-identical afterwards.
+	writeFile(t, filepath.Join(ins.Paths.SystemdDir, service.UnitTgBot), "[Unit]\nDescription=stale bot\n")
+	fx.ctl.active[service.UnitTgBot] = true
+	envPath := filepath.Join(ins.Paths.ConfDir(), "tgbot.env")
+	writeFile(t, envPath, "TG_BOT_TOKEN=123456:SECRET\nTG_ADMIN_IDS=111\n")
+	// A stale THP unit from the /bin/sh -c era.
+	writeFile(t, filepath.Join(ins.Paths.SystemdDir, "disable-transparent-huge-pages.service"),
+		"[Service]\nExecStart=/bin/sh -c 'echo never > /sys/kernel/mm/transparent_hugepage/enabled'\n")
+
+	if err := ins.UpgradeCode(ctx); err != nil {
+		t.Fatalf("UpgradeCode: %v", err)
+	}
+
+	// Dependencies ran (packages seam) before the code deploy.
+	if eventIndex(*fx.events, "packages:") < 0 {
+		t.Fatalf("StageDependencies did not run during upgrade; events: %v", *fx.events)
+	}
+	// Legacy units removed.
+	if _, err := os.Stat(filepath.Join(ins.Paths.SystemdDir, "mosdns.service")); !os.IsNotExist(err) {
+		t.Error("legacy mosdns.service must be removed by the upgrade")
+	}
+	if !fx.ctl.saw("disable", "mosdns.service") {
+		t.Errorf("legacy unit was not disabled; calls: %v", fx.ctl.calls)
+	}
+	// Firewall + tuning applied: sysctl + pgw-exit nft + THP unit
+	// rewritten to the Go binary.
+	if _, err := os.Stat(ins.Host.Config.SysctlFile); err != nil {
+		t.Errorf("sysctl file missing after upgrade: %v", err)
+	}
+	if _, err := os.Stat(ins.Host.Config.ExitNFTFile); err != nil {
+		t.Errorf("pgw-exit.nft missing after upgrade: %v", err)
+	}
+	thp, err := os.ReadFile(filepath.Join(ins.Paths.SystemdDir, "disable-transparent-huge-pages.service"))
+	if err != nil {
+		t.Fatalf("THP unit missing after upgrade: %v", err)
+	}
+	if !strings.Contains(string(thp), "disable-thp") || strings.Contains(string(thp), "/bin/sh") {
+		t.Errorf("THP unit not rewritten to the Go binary:\n%s", thp)
+	}
+	// iOS profile socket installed and enabled.
+	if _, err := os.Stat(filepath.Join(ins.Paths.SystemdDir, "5gpn-ios-profile.socket")); err != nil {
+		t.Errorf("iOS socket missing after upgrade: %v", err)
+	}
+	if !fx.ctl.saw("enable", "5gpn-ios-profile.socket") {
+		t.Errorf("iOS socket was not enabled; calls: %v", fx.ctl.calls)
+	}
+	// Bot unit refreshed, env untouched, active Bot restarted.
+	botUnit, err := os.ReadFile(filepath.Join(ins.Paths.SystemdDir, service.UnitTgBot))
+	if err != nil {
+		t.Fatalf("tgbot unit missing after upgrade: %v", err)
+	}
+	if strings.Contains(string(botUnit), "stale bot") {
+		t.Errorf("tgbot unit not refreshed:\n%s", botUnit)
+	}
+	if got, _ := os.ReadFile(envPath); string(got) != "TG_BOT_TOKEN=123456:SECRET\nTG_ADMIN_IDS=111\n" {
+		t.Errorf("tgbot.env must not be touched by the upgrade: %q", got)
+	}
+	if !fx.ctl.saw("restart", service.UnitTgBot) {
+		t.Errorf("active tgbot was not restarted; calls: %v", fx.ctl.calls)
+	}
+}
+
+// TestCheckUpgradePrereqsAcceptsGoConfig pins U7: a fresh Go
+// install (domain + 5gpn-go.json, no mosdns legacy tree at all)
+// must pass the upgrade preflight, while the mosdns state files
+// stay accepted as a fallback for pre-Go hosts.
+func TestCheckUpgradePrereqsAcceptsGoConfig(t *testing.T) {
+	fx := testInstaller(t)
+	ins := fx.ins
+
+	// Go-only install: no /etc/mosdns tree at all.
+	writeFile(t, filepath.Join(ins.Paths.ConfDir(), ".domain"), "dns.example.com\n")
+	writeFile(t, ins.runtimeConfigPath(), "{}\n")
+	if err := ins.CheckUpgradePrereqs(); err != nil {
+		t.Errorf("Go-only install must pass the preflight: %v", err)
+	}
+
+	// Legacy fallback: no Go config, but the old DNS state files.
+	if err := os.Remove(ins.runtimeConfigPath()); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".remote_dns"), "1.1.1.1\n")
+	if err := ins.CheckUpgradePrereqs(); err != nil {
+		t.Errorf("legacy DNS state must still pass the preflight: %v", err)
+	}
+
+	// Domain only, nothing else: still refused.
+	if err := os.RemoveAll(ins.Paths.MosdnsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ins.CheckUpgradePrereqs(); err == nil {
+		t.Error("domain-only install must fail the preflight")
+	}
+}
