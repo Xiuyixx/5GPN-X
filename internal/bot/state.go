@@ -119,10 +119,14 @@ func ParseAdminIDsLenient(raw string) []int64 {
 // the last processed update_id ("offset") plus the updates whose
 // background work had not finished when the process stopped
 // ("pending"). Only ids and counters are stored, never message bodies.
+// WelcomeSent records whether the Bot already pushed the control
+// panel to the admins on first run (fresh install); it stays false
+// until the first successful send.
 type stateFile struct {
-	Offset  int64         `json:"offset"`
-	Pending map[int64]int `json:"pending"`
-	TS      int64         `json:"ts"`
+	Offset      int64         `json:"offset"`
+	Pending     map[int64]int `json:"pending"`
+	TS          int64         `json:"ts"`
+	WelcomeSent bool          `json:"welcome_sent,omitempty"`
 }
 
 // StateStore persists the getUpdates offset and pending-update counts
@@ -131,12 +135,13 @@ type stateFile struct {
 // (/var/lib/5gpn/tgbot-go.offset, PGW_GO_OFFSET) so a bot that ran the
 // Go offset store can resume without replaying updates.
 type StateStore struct {
-	mu      sync.Mutex
-	Path    string
-	Offset  string // legacy plain-offset file, "" to disable
-	last    int64
-	pending map[int64]int
-	loaded  bool
+	mu          sync.Mutex
+	Path        string
+	Offset      string // legacy plain-offset file, "" to disable
+	last        int64
+	pending     map[int64]int
+	loaded      bool
+	welcomeSent bool
 }
 
 // NewStateStore returns a store for the JSON state path, with the
@@ -181,6 +186,7 @@ func (s *StateStore) loadLocked() error {
 	if s.pending == nil {
 		s.pending = map[int64]int{}
 	}
+	s.welcomeSent = st.WelcomeSent
 	s.loaded = true
 	return nil
 }
@@ -263,12 +269,31 @@ func (s *StateStore) Finish(updateID int64) {
 }
 
 func (s *StateStore) saveLocked() error {
-	st := stateFile{Offset: s.last, Pending: s.pending, TS: time.Now().Unix()}
+	st := stateFile{Offset: s.last, Pending: s.pending, TS: time.Now().Unix(), WelcomeSent: s.welcomeSent}
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
 	return osWriteFile(s.Path, data)
+}
+
+// WelcomeSent reports whether the first-run control panel was
+// already pushed to the admins. A state file from before this
+// flag existed reads as false, so an upgrade sends the panel once.
+func (s *StateStore) WelcomeSent() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.welcomeSent
+}
+
+// MarkWelcomeSent records that the first-run control panel was
+// pushed, and persists the flag at once so a restart does not
+// resend it.
+func (s *StateStore) MarkWelcomeSent() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.welcomeSent = true
+	return s.saveLocked()
 }
 
 // updateIDKey carries the current update id through context so
