@@ -212,10 +212,15 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 	if strings.Contains(script, "stty -echo") {
 		t.Fatal("install.sh must read the Bot token visibly; do not silence the terminal with stty -echo")
 	}
-	// The Bot token is only ever confirmed masked — the token value
-	// must never appear in a confirmation or summary line.
+	// The per-answer confirmation still masks the token
+	// ("已填写（已隐藏）"), but the pre-install summary shows the
+	// token value itself (user asked 2026-11-29) so it can be
+	// checked once more before the install starts.
 	if !strings.Contains(script, "已填写（已隐藏）") {
 		t.Fatal("install.sh must confirm the token without printing it")
+	}
+	if !strings.Contains(script, `printf '  Bot Token：%s\n' "$TG_BOT_TOKEN"`) {
+		t.Fatal("install.sh must show the Bot token value in the pre-install summary")
 	}
 	// The admin ID is explained (what it is, where to get it); a
 	// token without an admin ID is never silently discarded — the
