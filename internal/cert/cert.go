@@ -310,22 +310,21 @@ func WriteDomainFile(path, domain string) error {
 // CertbotGatewayIssueArgs builds the certbot argv for issuance through
 // the Gateway: certbot certonly --manual --preferred-challenges http
 // --manual-auth-hook <auth> --manual-cleanup-hook <cleanup>
-// --manual-public-ip-logging-ok -d <domain> --agree-tos -n
-// --keep-until-expiring -m <email>.
+// -d <domain> --agree-tos -n --keep-until-expiring -m <email>.
 //
 // --manual is what makes the Gateway the validator: certbot never
 // binds :80 itself, it only asks the auth hook to publish each
 // challenge (CERTBOT_TOKEN/CERTBOT_VALIDATION) where the Gateway
-// answers it. --manual-public-ip-logging-ok is required because
-// the manual plugin otherwise prompts for consent and -n cannot
-// answer it. certbot persists these flags into
-// /etc/letsencrypt/renewal/<domain>.conf, so `certbot renew` (the
-// timer) reuses the same Gateway path.
+// answers it. There is deliberately no --manual-public-ip-logging-ok
+// here: certbot removed that flag in 2.0, and Debian 13's certbot
+// rejects it as an unrecognized argument (the 2026-11-29 fresh
+// install failed on exactly that). certbot persists these flags
+// into /etc/letsencrypt/renewal/<domain>.conf, so `certbot renew`
+// (the timer) reuses the same Gateway path.
 func CertbotGatewayIssueArgs(domain, email, authHook, cleanupHook string) []string {
 	return []string{
 		"certonly", "--manual", "--preferred-challenges", "http",
 		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
-		"--manual-public-ip-logging-ok",
 		"-d", domain,
 		"--agree-tos", "-n", "--keep-until-expiring", "-m", email,
 	}
@@ -340,7 +339,6 @@ func CertbotRenewArgs(domain, email, authHook, cleanupHook string, liveDirExists
 	args := []string{
 		"certonly", "--manual", "--preferred-challenges", "http",
 		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
-		"--manual-public-ip-logging-ok",
 		"-d", domain,
 	}
 	if liveDirExists {
