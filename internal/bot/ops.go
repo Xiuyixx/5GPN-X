@@ -637,32 +637,30 @@ type Ops struct {
 	LegacyRuleLines   func(ctx context.Context) []string
 	ExplainRule       func(ctx context.Context, sample string) (rule, effect string, err error)
 	DotStatus         func(ctx context.Context) string
+	DotDNSStatus      func(ctx context.Context) string
 	SetDotDomain      func(ctx context.Context, domain string) (string, string)
 	ForceSetDotDomain func(ctx context.Context, domain string) string
 	SetDNS            func(ctx context.Context, kind, text string) string
 	RenewCert         func(ctx context.Context) string
 	RestartServices   func(ctx context.Context) string
-	Logs              func(ctx context.Context, service string) string
-	UpdateRules       func(ctx context.Context) string
-	IOSURL            func(ctx context.Context) (string, bool)
+	// CheckUpdate / ApplyUpdate are the self-update flow: the
+	// Bot checks GitHub for a newer release and installs it.
+	// ApplyUpdate restarts the gateway and the Bot, so the Bot
+	// runs the new binary and the next update works from the
+	// Bot too.
+	CheckUpdate func(ctx context.Context) (hasUpdate bool, tag, notes string, err error)
+	ApplyUpdate func(ctx context.Context, tag string) (string, error)
+	UpdateRules func(ctx context.Context) string
+	IOSURL      func(ctx context.Context) (string, bool)
 	// P8: probe diagnosis (same layered trace as 5gpn-ctl
-	// --probe) and health-monitor alert settings. Probe runs
-	// the trace and renders it as a Bot message. MonitorState
-	// reports the live threshold / cooldown / switch; a zero
-	// after or cooldownMin in SetMonitorAlerts leaves that
-	// item unchanged, a nil disabled leaves the switch
-	// unchanged. SetMonitorAlerts persists into the shared
-	// config even when no monitor is wired in this process
-	// (P7); the gateway applies it on its next reload.
-	Probe            func(ctx context.Context, target string) string
-	MonitorSettings  func(ctx context.Context) string
-	MonitorState     func(ctx context.Context) (after, cooldownMin int, disabled, wired bool)
-	SetMonitorAlerts func(ctx context.Context, after, cooldownMin int, disabled *bool) string
-	ExitNames        func(ctx context.Context) []string
-	Targets          func(ctx context.Context) []string
-	CurrentExit      func(ctx context.Context) string
-	ExitType         func(ctx context.Context, name string) string
-	ExitIP           func(ctx context.Context) string
+	// --probe). Probe runs the trace and renders it as a
+	// Bot message.
+	Probe       func(ctx context.Context, target string) string
+	ExitNames   func(ctx context.Context) []string
+	Targets     func(ctx context.Context) []string
+	CurrentExit func(ctx context.Context) string
+	ExitType    func(ctx context.Context, name string) string
+	ExitIP      func(ctx context.Context) string
 }
 
 func sortedKeys(m map[string]bool) []string {

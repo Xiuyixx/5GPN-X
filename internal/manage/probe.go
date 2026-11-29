@@ -7,10 +7,14 @@ import (
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
-	"github.com/Xiuyixx/5GPN-X/internal/monitor"
 	"github.com/Xiuyixx/5GPN-X/internal/probe"
 	"github.com/Xiuyixx/5GPN-X/internal/trace"
 )
+
+// defaultProbeRemote is the end-to-end probe target for TestEgress
+// (a public host that answers on :80). It was monitor.DefaultProbeRemote;
+// the health monitor is gone, so the constant lives here now.
+const defaultProbeRemote = "cp.cloudflare.com:80"
 
 // Probe runs a full layered diagnosis of target (see
 // internal/probe): ingress → policy → egress → connect → app. The
@@ -40,7 +44,7 @@ func (m *Manager) TestEgress(ctx context.Context, name string) (time.Duration, e
 	start := time.Now()
 	remote := m.probeRemote
 	if remote == "" {
-		remote = monitor.DefaultProbeRemote
+		remote = defaultProbeRemote
 	}
 	if name == "" || name == egress.Direct || name == egress.Local {
 		dctx, cancel := context.WithTimeout(ctx, 6*time.Second)

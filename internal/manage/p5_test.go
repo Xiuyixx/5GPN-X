@@ -16,7 +16,6 @@ import (
 
 	"github.com/Xiuyixx/5GPN-X/internal/config"
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
-	"github.com/Xiuyixx/5GPN-X/internal/monitor"
 	"github.com/Xiuyixx/5GPN-X/internal/ruleset"
 )
 
@@ -346,70 +345,6 @@ func TestManagerProbeLoopbackGuarded(t *testing.T) {
 	}
 	if !strings.Contains(tr.String(), "self-connection guard") {
 		t.Fatalf("loopback probe must name the guard:\n%s", tr.String())
-	}
-}
-
-func TestHealthReportWithoutAndWithMonitor(t *testing.T) {
-	m, _ := newTestManager(t)
-	if _, ok := m.HealthReport(); ok {
-		t.Fatal("HealthReport with no monitor must report ok=false")
-	}
-	if _, ok := m.TrafficSummary(); ok {
-		t.Fatal("TrafficSummary with no monitor must report ok=false")
-	}
-	// P7: with no monitor wired, MonitorSettings reports the
-	// persisted settings (defaults, alerts on, when nothing was
-	// ever persisted) — the "no monitor in this process" fact is
-	// carried by Monitor() == nil, not by faking disabled=true.
-	if after, cooldown, disabled := m.MonitorSettings(); after != monitor.DefaultAlertAfter || cooldown != int(monitor.DefaultAlertCooldown/time.Minute) || disabled {
-		t.Fatalf("MonitorSettings with no monitor = %d/%d/%v, want defaults enabled", after, cooldown, disabled)
-	}
-	// P7: an edit with no monitor persists instead of failing —
-	// that is how the Bot process configures the gateway monitor.
-	if err := m.SetMonitorAlerts(3, 30, nil); err != nil {
-		t.Fatalf("SetMonitorAlerts with no monitor must persist: %v", err)
-	}
-
-	mon := monitor.New()
-	m.SetMonitor(mon)
-	mon.RecordForward("DIRECT", true, 500)
-	mon.AddEgressTraffic("node1", 100, 200)
-	h, ok := m.HealthReport()
-	if !ok {
-		t.Fatal("HealthReport with a monitor must report ok=true")
-	}
-	if len(h.Egress) != 1 || h.Egress[0].Name != "DIRECT" {
-		t.Fatalf("health must only list live exits, got %+v", h.Egress)
-	}
-	s, ok := m.TrafficSummary()
-	if !ok || s.TotalDown != 0 {
-		t.Fatalf("traffic summary = %+v, ok=%v", s, ok)
-	}
-	// A deleted exit's rows are filtered out of the report.
-	if _, err := m.AddExitURI("node1", testSSURI); err != nil {
-		t.Fatal(err)
-	}
-	mon.AddEgressTraffic("node1", 1, 1)
-	if err := m.DeleteExit(context.Background(), "node1"); err != nil {
-		t.Fatalf("DeleteExit: %v", err)
-	}
-	h, _ = m.HealthReport()
-	for _, e := range h.Egress {
-		if e.Name == "node1" {
-			t.Fatalf("deleted exit still in health report: %+v", h.Egress)
-		}
-	}
-	after, cooldown, disabled := m.MonitorSettings()
-	if after != monitor.DefaultAlertAfter || cooldown != int(monitor.DefaultAlertCooldown/time.Minute) || disabled {
-		t.Fatalf("settings = %d/%d/%v, want defaults enabled", after, cooldown, disabled)
-	}
-	off := true
-	if err := m.SetMonitorAlerts(5, 10, &off); err != nil {
-		t.Fatalf("SetMonitorAlerts: %v", err)
-	}
-	after, cooldown, disabled = m.MonitorSettings()
-	if after != 5 || cooldown != 10 || !disabled {
-		t.Fatalf("settings after set = %d/%d/%v", after, cooldown, disabled)
 	}
 }
 

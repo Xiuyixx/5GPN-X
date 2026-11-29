@@ -140,8 +140,14 @@ func stubOps() *Ops {
 		SetDNS:            func(ctx context.Context, kind, text string) string { return "✅ <b>国际 DNS 已更新</b>" },
 		RenewCert:         func(ctx context.Context) string { return "✅ <b>证书已续期</b>并重载网关" },
 		RestartServices:   func(ctx context.Context) string { return "✅ <b>服务已重启</b>" },
-		Logs:              func(ctx context.Context, svc string) string { return "LOG-LINES" },
-		UpdateRules:       func(ctx context.Context) string { return "✅ <b>规则已更新</b>" },
+		DotDNSStatus:      func(ctx context.Context) string { return "🌐 <b>DNS 设置</b>" },
+		CheckUpdate: func(ctx context.Context) (bool, string, string, error) {
+			return true, "v1.3.1", "新版本说明", nil
+		},
+		ApplyUpdate: func(ctx context.Context, tag string) (string, error) {
+			return "已更新到 " + tag, nil
+		},
+		UpdateRules: func(ctx context.Context) string { return "✅ <b>规则已更新</b>" },
 		IOSURL: func(ctx context.Context) (string, bool) {
 			return "http://dns.example.com:8111/ios-dot.mobileconfig", true
 		},
@@ -251,37 +257,11 @@ func TestHandlerRulesShowAndLogs(t *testing.T) {
 	if !f.contains("当前分流规则") {
 		t.Fatalf("rules not shown: %v", f.bodies)
 	}
-	f.bodies = nil
-	if err := h.Handle(context.Background(), cbUpdate(1, "logs:5gpn-go.service")); err != nil {
-		t.Fatal(err)
-	}
-	if !f.contains(`\u003cpre\u003eLOG-LINES\u003c/pre\u003e`) {
-		t.Fatalf("logs not rendered mono: %v", f.bodies)
-	}
 }
 
 // TestHandlerLogsMenuNewArchitecture (M14 D26): the logs menu lists
 // the gateway, one bridge instance per live exit, the iOS
 // profile service and the Bot — never the retired units.
-func TestHandlerLogsMenuNewArchitecture(t *testing.T) {
-	f, ts := newFakeTG(t)
-	defer ts.Close()
-	h := testHandler(t, f, ts, stubOps())
-	if err := h.Handle(context.Background(), cbUpdate(1, "menu:logs")); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"logs:5gpn-go.service", "logs:5gpn-singbox@us.service", "logs:5gpn-singbox@jp.service", "logs:5gpn-ios-profile", "logs:5gpn-tgbot.service"} {
-		if !f.contains(want) {
-			t.Fatalf("logs menu missing %q: %v", want, f.bodies)
-		}
-	}
-	for _, retired := range []string{"logs:mosdns", "logs:sniproxy", "logs:wa-shim", "logs:quic-proxy"} {
-		if f.contains(retired) {
-			t.Fatalf("logs menu still lists retired %q: %v", retired, f.bodies)
-		}
-	}
-}
-
 // TestHandlerCallbackWithoutMessageIsSilent (M14 D25): a callback
 // with no attached message is answered silently — the old Go text
 // "消息已失效" is gone (tgbot.py had no such string; expired and
@@ -532,5 +512,40 @@ func TestTelegramClientSendsHTML(t *testing.T) {
 	}
 	if params["parse_mode"] != "HTML" {
 		t.Fatalf("parse_mode = %v", params["parse_mode"])
+	}
+}
+
+// TestHandlerCheckUpdateFlow: the merged DNS entry (dot:dns) opens
+// the DNS screen, and check-for-updates shows the new version with
+// an apply button; applying it reports the result.
+func TestHandlerCheckUpdateFlow(t *testing.T) {
+	f, ts := newFakeTG(t)
+	defer ts.Close()
+	h := testHandler(t, f, ts, stubOps())
+
+	// dot:dns opens the merged DNS screen (both upstreams, one entry).
+	if err := h.Handle(context.Background(), cbUpdate(1, "dot:dns")); err != nil {
+		t.Fatal(err)
+	}
+	if !f.contains("DNS 设置") || !f.contains("dot:dns_remote") || !f.contains("dot:dns_local") {
+		t.Fatalf("merged DNS screen missing: %v", f.bodies)
+	}
+
+	// act:check_update finds v1.3.1 and offers the apply button.
+	f.bodies = nil
+	if err := h.Handle(context.Background(), cbUpdate(1, "act:check_update")); err != nil {
+		t.Fatal(err)
+	}
+	if !f.contains("v1.3.1") || !f.contains("act:apply_update:v1.3.1") {
+		t.Fatalf("check-update must offer v1.3.1: %v", f.bodies)
+	}
+
+	// act:apply_update:v1.3.1 applies it.
+	f.bodies = nil
+	if err := h.Handle(context.Background(), cbUpdate(1, "act:apply_update:v1.3.1")); err != nil {
+		t.Fatal(err)
+	}
+	if !f.contains("已更新到 v1.3.1") {
+		t.Fatalf("apply-update must report the new version: %v", f.bodies)
 	}
 }

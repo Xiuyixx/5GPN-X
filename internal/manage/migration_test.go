@@ -5,11 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/config"
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
-	"github.com/Xiuyixx/5GPN-X/internal/monitor"
 )
 
 // legacyTree lays out a minimal pre-1.3.0 text config in dir and
@@ -192,108 +190,5 @@ func TestOpenMigratesGatewayIPInExistingJSON(t *testing.T) {
 	}
 	if got.DNS.GatewayIP != "172.22.0.9" {
 		t.Fatalf("operator gateway_ip overwritten: %q", got.DNS.GatewayIP)
-	}
-}
-
-func TestSetMonitorAlertsPersistsWithoutMonitor(t *testing.T) {
-	m, _ := newTestManager(t)
-	// The Bot process has no monitor: the edit must still succeed
-	// and land in the config file.
-	disabled := false
-	if err := m.SetMonitorAlerts(5, 45, &disabled); err != nil {
-		t.Fatalf("SetMonitorAlerts without monitor = %v", err)
-	}
-	after, cooldown, dis := m.MonitorSettings()
-	if after != 5 || cooldown != 45 || dis {
-		t.Fatalf("MonitorSettings = (%d, %d, %v), want (5, 45, false)", after, cooldown, dis)
-	}
-	// A fresh manager over the same file sees the persisted values.
-	paths := Paths{Config: m.paths.Config, Legacy: m.paths.Legacy}
-	m2, err := Open(paths)
-	if err != nil {
-		t.Fatalf("re-Open = %v", err)
-	}
-	after, cooldown, dis = m2.MonitorSettings()
-	if after != 5 || cooldown != 45 || dis {
-		t.Fatalf("re-opened MonitorSettings = (%d, %d, %v), want (5, 45, false)", after, cooldown, dis)
-	}
-}
-
-func TestSetMonitorAlertsAppliesLiveAndPersists(t *testing.T) {
-	m, _ := newTestManager(t)
-	mon := monitor.New()
-	m.SetMonitor(mon)
-	disabled := true
-	if err := m.SetMonitorAlerts(7, 10, &disabled); err != nil {
-		t.Fatalf("SetMonitorAlerts = %v", err)
-	}
-	after, cooldown := mon.AlertPolicy()
-	if after != 7 || cooldown != 10*time.Minute || !mon.Disabled {
-		t.Fatalf("live monitor = (%d, %v, disabled=%v), want (7, 10m, true)", after, cooldown, mon.Disabled)
-	}
-	// Zero values leave that item unchanged, in memory and on disk.
-	if err := m.SetMonitorAlerts(0, 0, nil); err != nil {
-		t.Fatalf("SetMonitorAlerts(0,0,nil) = %v", err)
-	}
-	after, cooldown = mon.AlertPolicy()
-	if after != 7 || cooldown != 10*time.Minute {
-		t.Fatalf("zero edit changed live monitor to (%d, %v)", after, cooldown)
-	}
-	cfg, err := config.Load(m.paths.Config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Monitor.AlertAfter != 7 || cfg.Monitor.CooldownMin != 10 || !cfg.Monitor.AlertsDisabled {
-		t.Fatalf("persisted monitor = %+v", cfg.Monitor)
-	}
-}
-
-func TestReloadAppliesPersistedMonitorSettings(t *testing.T) {
-	// The Bot -> gateway loop: the Bot process persists settings
-	// into the shared config file; the gateway picks them up on
-	// SIGHUP reload (Reload) with no restart.
-	m, _ := newTestManager(t)
-	mon := monitor.New()
-	m.SetMonitor(mon)
-	if after, _ := mon.AlertPolicy(); after != monitor.DefaultAlertAfter {
-		t.Fatalf("initial alertAfter = %d, want default %d", after, monitor.DefaultAlertAfter)
-	}
-	// Simulate the Bot process: a second manager over the same
-	// file persists new settings (no monitor in that process).
-	botPaths := Paths{Config: m.paths.Config, Legacy: m.paths.Legacy}
-	bot, err := Open(botPaths)
-	if err != nil {
-		t.Fatalf("bot Open = %v", err)
-	}
-	disabled := false
-	if err := bot.SetMonitorAlerts(9, 120, &disabled); err != nil {
-		t.Fatalf("bot SetMonitorAlerts = %v", err)
-	}
-	// The gateway's live monitor is still on the old values until
-	// the reload.
-	if after, _ := mon.AlertPolicy(); after != monitor.DefaultAlertAfter {
-		t.Fatalf("monitor changed before reload: alertAfter = %d", after)
-	}
-	if err := m.Reload(); err != nil {
-		t.Fatalf("Reload = %v", err)
-	}
-	after, cooldown := mon.AlertPolicy()
-	if after != 9 || cooldown != 120*time.Minute || mon.Disabled {
-		t.Fatalf("after reload monitor = (%d, %v, disabled=%v), want (9, 120m, false)", after, cooldown, mon.Disabled)
-	}
-}
-
-func TestSetMonitorInheritsPersistedSettings(t *testing.T) {
-	m, _ := newTestManager(t)
-	// Persist first (no monitor yet), then attach: the monitor
-	// must start with the persisted policy, not the defaults.
-	if err := m.SetMonitorAlerts(4, 20, nil); err != nil {
-		t.Fatalf("SetMonitorAlerts = %v", err)
-	}
-	mon := monitor.New()
-	m.SetMonitor(mon)
-	after, cooldown := mon.AlertPolicy()
-	if after != 4 || cooldown != 20*time.Minute {
-		t.Fatalf("attached monitor = (%d, %v), want (4, 20m)", after, cooldown)
 	}
 }

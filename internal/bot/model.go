@@ -10,12 +10,12 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/Xiuyixx/5GPN-X/internal/apps"
 	"github.com/Xiuyixx/5GPN-X/internal/config"
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
+	"github.com/Xiuyixx/5GPN-X/internal/version"
 )
 
 type Button struct{ Text, Data, IconID string }
@@ -116,15 +116,6 @@ func SingBoxServices(exitNames []string) []string {
 	return out
 }
 
-// LogServices is the full log-tail list for exitNames: the gateway,
-// one bridge instance per bridge exit, the iOS profile service and
-// the Bot itself.
-func LogServices(exitNames []string) []string {
-	out := []string{GatewayService}
-	out = append(out, SingBoxServices(BridgeExitNames(exitNames))...)
-	return append(out, IOSProfileService, TgBotService)
-}
-
 // StatusItems is the status-card service list: the gateway, the iOS
 // profile socket and the Bot itself.
 //
@@ -154,22 +145,6 @@ func RestartServiceUnits(current string) []string {
 	return append(units, IOSProfileSocket)
 }
 
-// IsLogService reports whether name is a service the Bot may tail:
-// a fixed unit, or a 5gpn-singbox@<exit>.service instance whose exit
-// name is valid. The check is allowlist-only — a callback-supplied
-// name never reaches journalctl unvalidated.
-func IsLogService(name string) bool {
-	switch name {
-	case GatewayService, IOSProfileService, TgBotService:
-		return true
-	}
-	if strings.HasPrefix(name, "5gpn-singbox@") && strings.HasSuffix(name, ".service") {
-		inst := strings.TrimSuffix(strings.TrimPrefix(name, "5gpn-singbox@"), ".service")
-		return inst != "local" && ValidExitAddName(inst)
-	}
-	return false
-}
-
 // RuleTypes is tgbot.py RULE_TYPES, with the Chinese labels from
 // RULE_TYPE_LABELS.
 var RuleTypes = []string{"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "GEOSITE", "GEOIP", "IP-CIDR"}
@@ -193,7 +168,6 @@ var BotCommands = [][2]string{
 	// P8: new entries only — the five tgbot.py commands above are
 	// untouched, in order.
 	{"probe", "诊断目标连通性（逐层 trace）"},
-	{"monitor", "健康监控设置"},
 }
 
 func MainMenuText() string { return "5GPN-X\n选择一个操作：" }
@@ -225,29 +199,39 @@ func RulesMenu() Screen {
 func DotMenu() Screen {
 	return Screen{Rows: [][]Button{
 		{{Text: "🌐 更改域名", Data: "dot:domain"}},
-		{{Text: "🌍 更改国际 DNS", Data: "dot:dns_remote"}},
-		{{Text: "🇨🇳 更改国内 DNS", Data: "dot:dns_local"}},
+		{{Text: "🌐 更改 DNS", Data: "dot:dns"}},
 		{{Text: "🔄 续期证书", Data: "act:renew"}},
-		{{Text: "♻️ 重启服务", Data: "act:restart"}, {Text: "📜 日志", Data: "menu:logs"}},
+		{{Text: "♻️ 重启服务", Data: "act:restart"}, {Text: "🔄 检查更新", Data: "act:check_update"}},
 		{{Text: "« 返回", Data: "menu:main"}},
 	}}
 }
 
-// ServicesMenu renders one button per log-tail service for the
-// given live exit list (the new-architecture replacement for
-// tgbot.py services_menu, which iterated the retired SERVICES).
-func ServicesMenu(prefix string, exitNames []string) Screen {
-	var rows [][]Button
-	for _, s := range LogServices(exitNames) {
-		rows = append(rows, []Button{{Text: s, Data: prefix + ":" + s}})
-	}
-	rows = append(rows, []Button{{Text: "« 返回", Data: "menu:dot"}})
-	return Screen{Rows: rows}
+// DotDNSMenu is the merged DNS settings screen: one entry for both
+// the international and the domestic upstream, each changed by its
+// own flow (dot:dns_remote / dot:dns_local).
+func DotDNSMenu() Screen {
+	return Screen{Rows: [][]Button{
+		{{Text: "🌍 更改国际 DNS", Data: "dot:dns_remote"}},
+		{{Text: "🇨🇳 更改国内 DNS", Data: "dot:dns_local"}},
+		{{Text: "« 返回", Data: "menu:dot"}},
+	}}
 }
 
+// UpdateMenu is the self-update confirmation screen: one button
+// installs the given release tag (act:apply_update:<tag>).
+func UpdateMenu(tag string) Screen {
+	return Screen{Rows: [][]Button{
+		{{Text: "⬆️ 立即更新到 " + tag, Data: "act:apply_update:" + tag}},
+		{{Text: "« 返回", Data: "menu:dot"}},
+	}}
+}
 func BackKB(target string) Screen {
 	return Screen{Rows: [][]Button{{{Text: "« 返回", Data: target}}}}
 }
+
+// versionString is the running version shown in the update screen
+// ("1.2.2", no leading v).
+func versionString() string { return version.Version }
 
 func CancelKB(section string) Screen {
 	return Screen{Rows: [][]Button{{{Text: "✖ 取消", Data: "cancel:" + section}}}}
@@ -265,47 +249,9 @@ func StatusKB() Screen {
 		{{Text: "🔄 刷新", Data: "act:status_refresh"}},
 		// P8: new entries only — the refresh row above is the
 		// tgbot.py status keyboard, unchanged.
-		{{Text: "🩺 诊断", Data: "menu:probe"}, {Text: "💓 健康监控", Data: "menu:monitor"}},
+		{{Text: "🩺 诊断", Data: "menu:probe"}},
 		{{Text: "« 返回", Data: "menu:main"}},
 	}}
-}
-
-// MonitorMenu renders the health-monitor settings screen (P8).
-// after is the consecutive-failure threshold, cooldownMin the
-// alert cooldown in minutes; disabled suppresses alerts only
-// (sampling keeps running). Buttons that do not apply when the
-// monitor is not wired are still shown — tapping one reports
-// that explicitly instead of silently doing nothing.
-func MonitorMenu(after, cooldownMin int, disabled bool) Screen {
-	toggle := Button{Text: "🔕 关闭告警", Data: "mon:off"}
-	if disabled {
-		toggle = Button{Text: "🔔 开启告警", Data: "mon:on"}
-	}
-	return Screen{Rows: [][]Button{
-		{{Text: "阈值 2 次", Data: "mon:thr:2"}, {Text: "阈值 3 次", Data: "mon:thr:3"}, {Text: "阈值 5 次", Data: "mon:thr:5"}},
-		{{Text: "冷却 15 分钟", Data: "mon:cd:15"}, {Text: "冷却 30 分钟", Data: "mon:cd:30"}, {Text: "冷却 60 分钟", Data: "mon:cd:60"}},
-		{toggle},
-		{{Text: "« 返回", Data: "menu:main"}},
-	}}
-}
-
-// MonitorStateText renders the current alert settings for the
-// monitor screen. wired=false means the Bot process has no
-// monitor attached (it lives in the gateway process): the values
-// shown are the defaults, and edits will fail explicitly.
-func MonitorStateText(after, cooldownMin int, disabled, wired bool) string {
-	state := "开启"
-	if disabled {
-		state = "关闭（仅禁告警，采样继续）"
-	}
-	text := "💓 <b>健康监控设置</b>\n\n" +
-		"告警阈值：连续 <b>" + strconv.Itoa(after) + "</b> 次探测失败\n" +
-		"冷却期：<b>" + strconv.Itoa(cooldownMin) + "</b> 分钟\n" +
-		"告警：<b>" + state + "</b>"
-	if !wired {
-		text += "\n\n⚠️ 当前 Bot 进程未接入健康监控（监控在网关进程内采样），此处显示的是已写入配置的值；修改后 Bot 会立即通知网关热重载（SIGHUP）应用。"
-	}
-	return text
 }
 
 func ForceDotDomainKB() Screen {

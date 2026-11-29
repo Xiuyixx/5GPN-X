@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"html"
 	"net/url"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,9 +26,6 @@ type LiveOpsOptions struct {
 	Manager   *manage.Manager
 	Rules     *rules.Store
 	Systemctl service.Systemctl
-	// LogReader tails a service log; nil runs journalctl with a fixed
-	// argv for an allowlisted service name (no shell, no interpolation).
-	LogReader func(ctx context.Context, serviceName string) (string, error)
 	MosdnsDir string
 	ConfDir   string
 	WWWDir    string
@@ -46,18 +42,6 @@ type LiveOpsOptions struct {
 	// the production systemctl reload (falling back to a
 	// restart), mirroring the CLI's reloadGatewayForExit.
 	ReloadGateway func(ctx context.Context) error
-}
-
-// LogReaderFunc is the default log reader: journalctl -u <svc> -n 30
-// --no-pager -o short-iso. The service name is allowlisted by
-// IsLogService (fixed units + 5gpn-singbox@<exit>.service), never
-// taken from raw user input.
-func LogReaderFunc(ctx context.Context, serviceName string) (string, error) {
-	if !IsLogService(serviceName) {
-		return "", fmt.Errorf("unknown service %q", serviceName)
-	}
-	out, err := exec.CommandContext(ctx, "journalctl", "-u", serviceName, "-n", "30", "--no-pager", "-o", "short-iso").CombinedOutput()
-	return StripANSI(string(out)), err
 }
 
 func (o LiveOpsOptions) mosdnsDir() string {
@@ -89,12 +73,6 @@ func (o LiveOpsOptions) rulesStore() *rules.Store {
 		return o.Rules
 	}
 	return rules.NewStore()
-}
-func (o LiveOpsOptions) logReader() func(context.Context, string) (string, error) {
-	if o.LogReader != nil {
-		return o.LogReader
-	}
-	return LogReaderFunc
 }
 
 // exitIPCache caches one probed egress IP per exit name (60s):
@@ -475,12 +453,6 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 				lines = append(lines, "", "（服务器指标获取失败："+html.EscapeString(err.Error())+"）")
 			} else {
 				lines = append(lines, "", metrics)
-			}
-			// P5: the monitor health block (read from the
-			// snapshot the gateway persists). Empty until the
-			// first snapshot lands — never an error line.
-			if health := HealthText(); health != "" {
-				lines = append(lines, "", health)
 			}
 			return strings.Join(lines, "\n")
 		},
@@ -936,6 +908,54 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			}, "\n")
 		},
 
+		// DotDNSStatus is the merged DNS settings screen: the
+		// current international + domestic upstreams, changed
+		// by the two buttons below it (dot:dns_remote /
+		// dot:dns_local).
+		DotDNSStatus: func(ctx context.Context) string {
+			remote := readRemoteDNS()
+			if remote == "" {
+				remote = "?"
+			}
+			local := readLocalDNS()
+			if local == "" {
+				local = "?"
+			}
+			return strings.Join([]string{
+				"🌐 <b>DNS 设置</b>",
+				"国际 DNS：<code>" + html.EscapeString(remote) + "</code>",
+				"国内 DNS：<code>" + html.EscapeString(local) + "</code>",
+			}, "\n")
+		},
+
+		// CheckUpdate / ApplyUpdate are the self-update flow:
+		// CheckUpdate asks GitHub for the latest release and
+		// compares it with the running version; ApplyUpdate
+		// downloads, verifies, swaps the binaries, restarts
+		// the gateway and the Bot, and rolls back on a failed
+		// health check. The Bot restarts to the new binary, so
+		// the next update can be applied from the Bot too.
+		CheckUpdate: func(ctx context.Context) (bool, string, string, error) {
+			if m == nil {
+				return false, "", "", fmt.Errorf("出口管理器未配置")
+			}
+			has, rel, err := m.CheckUpdate(ctx)
+			if err != nil {
+				return false, "", "", err
+			}
+			if rel == nil {
+				return has, "", "", nil
+			}
+			return has, rel.Tag, rel.Notes, nil
+		},
+
+		ApplyUpdate: func(ctx context.Context, tag string) (string, error) {
+			if m == nil {
+				return "", fmt.Errorf("出口管理器未配置")
+			}
+			return m.ApplyUpdate(ctx, tag)
+		},
+
 		SetDotDomain: func(ctx context.Context, domain string) (string, string) {
 			domain = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(domain, ".")))
 			if !ValidDomain(domain) {
@@ -1025,19 +1045,6 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			return head + "\n" + strings.Join(results, "\n")
 		},
 
-		Logs: func(ctx context.Context, svc string) string {
-			// Allowlist is the new-architecture log list (D26):
-			// fixed units plus any 5gpn-singbox@<exit>.service.
-			if !IsLogService(svc) {
-				return "未知服务。"
-			}
-			out, err := opts.logReader()(ctx, svc)
-			if err != nil && strings.TrimSpace(out) == "" {
-				return "[error: " + err.Error() + "]"
-			}
-			return strings.TrimSpace(out)
-		},
-
 		UpdateRules: func(ctx context.Context) string {
 			// P2: the builtin rule sets (Loyalsoldier cn-domain /
 			// geoip:cn) are the lists now; the Bot reports the
@@ -1077,58 +1084,6 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 				head = "❌ <b>诊断未通过</b>"
 			}
 			return head + "\n<pre>" + html.EscapeString(strings.TrimRight(tr.String(), "\n")) + "</pre>"
-		},
-
-		// P8: health-monitor alert settings (manage
-		// MonitorSettings / SetMonitorAlerts). The monitor
-		// lives in the gateway process; in the Bot process
-		// there is none wired, so edits are persisted into
-		// the shared config file (P7) and the Bot signals
-		// the gateway to reload right after writing, so the
-		// change takes effect immediately. Settings shown
-		// here are the persisted values, not defaults.
-		MonitorSettings: func(ctx context.Context) string {
-			if m == nil {
-				return "❌ <b>健康监控设置失败</b>\n出口管理器未配置。"
-			}
-			after, cooldown, disabled := m.MonitorSettings()
-			return MonitorStateText(after, cooldown, disabled, m.Monitor() != nil)
-		},
-
-		MonitorState: func(ctx context.Context) (int, int, bool, bool) {
-			if m == nil {
-				return 3, 30, true, false
-			}
-			after, cooldown, disabled := m.MonitorSettings()
-			return after, cooldown, disabled, m.Monitor() != nil
-		},
-
-		SetMonitorAlerts: func(ctx context.Context, after, cooldownMin int, disabled *bool) string {
-			if m == nil {
-				return "❌ <b>健康监控设置失败</b>\n出口管理器未配置。"
-			}
-			if after < 0 || after > 30 {
-				return "阈值无效（1-30 次）。"
-			}
-			if cooldownMin < 0 || cooldownMin > 1440 {
-				return "冷却期无效（1-1440 分钟）。"
-			}
-			if err := m.SetMonitorAlerts(after, cooldownMin, disabled); err != nil {
-				return "❌ <b>健康监控设置失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
-			}
-			// The gateway is a separate process sharing only the
-			// config file; without a reload the new alert policy
-			// sits in the file and the live monitor keeps alerting
-			// with the old settings — the "I turned alerts off but
-			// they keep coming" bug. Same discipline as fix11's
-			// exit switch and fix12's app set: signal the gateway
-			// after writing, so the change takes effect now.
-			result := "✅ <b>健康监控设置已更新</b>（已写入配置并通知网关重载）\n\n"
-			if err := reloadGateway(ctx); err != nil {
-				result += "⚠️ 设置已保存，但网关重载失败（" + html.EscapeString(Reason(err.Error(), 4)) + "），告警设置尚未生效，请稍后重试。\n\n"
-			}
-			a, c, d := m.MonitorSettings()
-			return result + MonitorStateText(a, c, d, true)
 		},
 
 		IOSURL: func(ctx context.Context) (string, bool) {

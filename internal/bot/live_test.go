@@ -77,7 +77,6 @@ func testLiveOps(t *testing.T) (*Ops, string, *fakeCtl, *rules.Store) {
 	ops := NewLiveOps(LiveOpsOptions{
 		Rules:     store,
 		Systemctl: ctl,
-		LogReader: func(ctx context.Context, svc string) (string, error) { return "fake log for " + svc, nil },
 		MosdnsDir: mosdnsDir,
 		ConfDir:   confDir,
 		WWWDir:    wwwDir,
@@ -191,7 +190,7 @@ func TestLiveOpsDotDomainValidation(t *testing.T) {
 	}
 }
 
-func TestLiveOpsRestartAndLogs(t *testing.T) {
+func TestLiveOpsRestart(t *testing.T) {
 	ops, _, ctl, _ := testLiveOps(t)
 	ctx := context.Background()
 	// No manager is wired in testLiveOps, so the current exit is
@@ -203,19 +202,6 @@ func TestLiveOpsRestartAndLogs(t *testing.T) {
 	}
 	if want := RestartServiceUnits("local"); len(ctl.restarts) != len(want) {
 		t.Fatalf("restarts = %v, want %v", ctl.restarts, want)
-	}
-	if got := ops.Logs(ctx, "5gpn-go.service"); got != "fake log for 5gpn-go.service" {
-		t.Fatalf("Logs = %q", got)
-	}
-	if got := ops.Logs(ctx, "5gpn-singbox@us.service"); got != "fake log for 5gpn-singbox@us.service" {
-		t.Fatalf("Logs sing-box = %q", got)
-	}
-	// Retired units are no longer log targets (D26).
-	if got := ops.Logs(ctx, "mosdns"); got != "未知服务。" {
-		t.Fatalf("Logs retired = %q", got)
-	}
-	if got := ops.Logs(ctx, "nope"); got != "未知服务。" {
-		t.Fatalf("Logs unknown = %q", got)
 	}
 }
 

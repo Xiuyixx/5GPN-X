@@ -17,7 +17,6 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/dns"
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
-	"github.com/Xiuyixx/5GPN-X/internal/monitor"
 	"github.com/Xiuyixx/5GPN-X/internal/node"
 	"github.com/Xiuyixx/5GPN-X/internal/policy"
 	"github.com/Xiuyixx/5GPN-X/internal/rules"
@@ -73,9 +72,6 @@ type Manager struct {
 	// plane uses. Nil until wired; Registry() falls back to a
 	// DIRECT-only registry.
 	registry atomic.Pointer[egress.Registry]
-	// monitor is the attached health monitor (P5); nil when the
-	// gateway process did not wire one (ctl, tests).
-	monitor *monitor.Monitor
 	// migrationNotes records what the one-time text-config
 	// migration (P7) did on Open: gateway_ip rewrite, diff
 	// verification skips, backups. Empty on a normal open of an
@@ -601,13 +597,6 @@ func (m *Manager) reloadLocked() error {
 	if err := m.refreshRulesLocked(); err != nil {
 		return err
 	}
-	// P7: pick up monitor alert settings the Bot process may have
-	// persisted into the shared config file since the last reload
-	// (or startup). Runs before the bridge bring-up below so a
-	// reload never reports success while the alert settings are
-	// stale; best-effort inside (a bad config file keeps the
-	// running settings).
-	m.reloadMonitorSettingsLocked()
 	m.refreshBuiltinSetsLocked()
 	if err := m.bringUpDefaultExitLocked(); err != nil {
 		return err

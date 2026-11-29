@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -80,6 +81,13 @@ type UpdaterConfig struct {
 	// HealthTimeout bounds the post-restart health poll. Default
 	// 30s.
 	HealthTimeout time.Duration
+	// UpdateNotifyPath is where Apply writes the update-complete
+	// marker ({"version": "1.2.3"}) after a successful update,
+	// so the restarted Bot can tell the admins the new version.
+	// "" means /var/lib/5gpn/update-notify.json. The Bot reads
+	// and deletes it on startup; without it the Bot would die
+	// mid-update and the user would never see the result.
+	UpdateNotifyPath string
 }
 
 // Updater is the manage.Updater backend.
@@ -502,8 +510,58 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 		notifyOnce(msg)
 		return msg, fmt.Errorf("update to %s failed health check; %s", rel.TagName, strings.ToLower(msg))
 	}
+	// Gateway is healthy on the new binaries. Write the
+	// update-complete marker BEFORE restarting the Bot: the
+	// restarted Bot (new binary) reads it on startup and tells
+	// the admins the new version, then deletes it. Without the
+	// marker the Bot would die mid-update and the user would
+	// never see the result.
+	if err := u.writeUpdateNotify(rel.TagName); err != nil {
+		log.Printf("update: write notify marker: %v", err)
+	}
+	// Restart the Bot so it runs the new binary — this is what
+	// makes the NEXT update work from the Bot too. Best-effort:
+	// a failed restart leaves the old Bot running (it still
+	// serves the old binary), and the marker tells the next
+	// Bot start to report the update.
+	u.restartBot(ctx)
 	return fmt.Sprintf("已更新到 %s", rel.TagName), nil
 }
+
+// restartBot restarts the Telegram Bot service so it runs the
+// binaries now on disk. Best-effort and log-only on failure.
+func (u *Updater) restartBot(ctx context.Context) {
+	if err := u.systemctl().Restart(ctx, UnitTgBot); err != nil {
+		log.Printf("update: restart %s: %v", UnitTgBot, err)
+	}
+}
+
+// updateNotifyPath is where the update-complete marker lives.
+func (u *Updater) updateNotifyPath() string {
+	if u.cfg.UpdateNotifyPath != "" {
+		return u.cfg.UpdateNotifyPath
+	}
+	return "/var/lib/5gpn/update-notify.json"
+}
+
+// writeUpdateNotify records the new version so the restarted Bot
+// can report it. Best-effort: a write failure only loses the
+// notification, never the update itself.
+func (u *Updater) writeUpdateNotify(tag string) error {
+	path := u.updateNotifyPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(map[string]string{"version": tag})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// UpdateNotifyPath returns the update-complete marker path (the
+// Bot reads and deletes it on startup).
+func UpdateNotifyPath() string { return "/var/lib/5gpn/update-notify.json" }
 
 // Rollback restores the backed-up binaries for tag, restarts, and
 // health-checks. Notify fires at most once, only on failure.
@@ -519,6 +577,9 @@ func (u *Updater) Rollback(ctx context.Context, tag string) (string, error) {
 		}
 		return "", fmt.Errorf("rollback to %s failed health check: %w", tag, err)
 	}
+	// The Bot was running the newer binary in memory; restart it
+	// to the restored binaries on disk (same reason as Apply).
+	u.restartBot(ctx)
 	return fmt.Sprintf("已回退到 %s", tag), nil
 }
 

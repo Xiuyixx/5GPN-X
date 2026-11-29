@@ -49,26 +49,6 @@ type Config struct {
 	// exit names or DIRECT / REJECT (normalised, see
 	// migrate.LoadLegacy).
 	Policy map[string]string `json:"policy_map,omitempty"`
-	// Monitor carries the health-monitor alert settings (P7): the
-	// Bot process (run-bot) has no monitor of its own, so it
-	// persists the threshold / cooldown / switch here; the
-	// gateway applies them at startup and on every SIGHUP reload
-	// (Manager.Reload), which closes the Bot -> gateway loop.
-	Monitor MonitorConfig `json:"monitor,omitempty"`
-}
-
-// MonitorConfig is the persisted health-monitor alert policy.
-// Zero values mean "unset": the monitor defaults apply
-// (alert after 3 failed cycles, 30-minute cooldown, alerts on).
-type MonitorConfig struct {
-	// AlertAfter is how many consecutive failed probe cycles
-	// trigger an alert. 0 = default (3).
-	AlertAfter int `json:"alert_after,omitempty"`
-	// CooldownMin is the minimum gap between alerts for the same
-	// exit, in minutes. 0 = default (30).
-	CooldownMin int `json:"cooldown_min,omitempty"`
-	// AlertsDisabled turns monitor alerts off entirely.
-	AlertsDisabled bool `json:"alerts_disabled,omitempty"`
 }
 
 // GatewayConfig is the TCP takeover ingress listen addresses

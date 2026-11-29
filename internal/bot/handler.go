@@ -246,23 +246,21 @@ func (h *Handler) ops() *Ops {
 	if out.RestartServices == nil {
 		out.RestartServices = fail
 	}
-	if out.Logs == nil {
-		out.Logs = func(ctx context.Context, svc string) string { return opFailedText }
+	if out.CheckUpdate == nil {
+		out.CheckUpdate = func(ctx context.Context) (bool, string, string, error) {
+			return false, "", "", fmt.Errorf("更新未启用")
+		}
+	}
+	if out.ApplyUpdate == nil {
+		out.ApplyUpdate = func(ctx context.Context, tag string) (string, error) {
+			return "", fmt.Errorf("更新未启用")
+		}
 	}
 	if out.UpdateRules == nil {
 		out.UpdateRules = fail
 	}
 	if out.Probe == nil {
 		out.Probe = func(ctx context.Context, target string) string { return opFailedText }
-	}
-	if out.MonitorSettings == nil {
-		out.MonitorSettings = fail
-	}
-	if out.MonitorState == nil {
-		out.MonitorState = func(ctx context.Context) (int, int, bool, bool) { return 3, 30, true, false }
-	}
-	if out.SetMonitorAlerts == nil {
-		out.SetMonitorAlerts = func(ctx context.Context, after, cooldownMin int, disabled *bool) string { return opFailedText }
 	}
 	if out.IOSURL == nil {
 		out.IOSURL = func(context.Context) (string, bool) { return "", false }
@@ -688,9 +686,6 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 				h.setPending(chatID, pendingFlow{Action: pendingProbe, PromptMID: 0})
 				h.reanchorConsole(ctx, chatID, "🩺 <b>诊断</b>\n\n发送要诊断的目标域名或 IP，可带端口（默认 443）。\n示例：<code>example.com</code> 或 <code>example.com:443</code>\n\n逐层检查：入口 → 策略 → 出口 → 连接 → 应用层。", CancelKB("probe"))
 			}
-		case strings.HasPrefix(text, "/monitor"), strings.HasPrefix(text, "/health"):
-			after, cooldown, disabled, _ := h.ops().MonitorState(ctx)
-			h.reanchorConsole(ctx, chatID, h.ops().MonitorSettings(ctx), MonitorMenu(after, cooldown, disabled))
 		default:
 			_ = h.Client.SendMessage(ctx, chatID, "未知命令。发送 /menu 打开操作面板。", Screen{})
 		}
@@ -1001,14 +996,9 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		edit("选择要删除的出口：", ExitsDelMenu(ops.ExitNames(ctx)))
 	case data == "menu:dot":
 		edit(ops.DotStatus(ctx), DotMenu())
-	case data == "menu:logs":
-		edit("选择要查看日志的服务：", ServicesMenu("logs", ops.ExitNames(ctx)))
 	case data == "menu:probe":
 		h.setPending(chatID, pendingFlow{Action: pendingProbe, PromptMID: cbMID})
 		edit("🩺 <b>诊断</b>\n\n发送要诊断的目标域名或 IP，可带端口（默认 443）。\n示例：<code>example.com</code> 或 <code>example.com:443</code>\n\n逐层检查：入口 → 策略 → 出口 → 连接 → 应用层。", CancelKB("probe"))
-	case data == "menu:monitor":
-		after, cooldown, disabled, _ := ops.MonitorState(ctx)
-		edit(ops.MonitorSettings(ctx), MonitorMenu(after, cooldown, disabled))
 
 	// ---- conversational starts ----
 	case data == "rules:set":
@@ -1088,6 +1078,8 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 	case data == "dot:domain":
 		h.setPending(chatID, pendingFlow{Action: pendingDotDomain, PromptMID: cbMID})
 		edit("🌐 <b>更改 DoT 域名</b>\n\n发送新的完整域名。\n示例：<code>dns.example.com</code>\n\n域名 A 记录必须已经指向本机公网 IP，否则不会修改当前配置。", CancelKB("dot"))
+	case data == "dot:dns":
+		edit(ops.DotDNSStatus(ctx), DotDNSMenu())
 	case data == "dot:dns_remote":
 		h.setPending(chatID, pendingFlow{Action: pendingDotDNSRemote, PromptMID: cbMID})
 		edit("🌍 <b>更改国际 DNS</b>\n\n发送新的 DNS 地址，多个地址用空格或逗号分隔。\n\n示例：<pre>1.1.1.1 8.8.8.8</pre>", CancelKB("dot"))
@@ -1130,11 +1122,39 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		edit("⏳ 正在刷新状态…", Screen{})
 		h.editAsync(ctx, cb, func() string { return ops.Status(ctx) },
 			func() Screen { return StatusKB() }, false)
-	case strings.HasPrefix(data, "logs:"):
-		svc := strings.TrimPrefix(data, "logs:")
-		edit("📜 正在取 <b>"+html.EscapeString(svc)+"</b> 日志…", Screen{})
-		h.editAsync(ctx, cb, func() string { return ops.Logs(ctx, svc) },
-			func() Screen { return BackKB("menu:logs") }, true)
+	case data == "act:check_update":
+		edit("🔄 正在检查更新…", Screen{})
+		var foundTag string
+		h.editAsync(ctx, cb, func() string {
+			has, tag, notes, err := ops.CheckUpdate(ctx)
+			if err != nil {
+				return "❌ <b>检查更新失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
+			}
+			if !has {
+				return "✅ <b>已是最新版本</b>\n当前版本：" + html.EscapeString(versionString()) + "\n没有可用的新版本。"
+			}
+			foundTag = tag
+			text := "🆕 <b>发现新版本 " + html.EscapeString(tag) + "</b>\n当前版本：" + html.EscapeString(versionString())
+			if strings.TrimSpace(notes) != "" {
+				text += "\n\n" + html.EscapeString(notes)
+			}
+			return text
+		}, func() Screen {
+			if foundTag != "" {
+				return UpdateMenu(foundTag)
+			}
+			return BackKB("menu:dot")
+		}, false)
+	case strings.HasPrefix(data, "act:apply_update:"):
+		tag := strings.TrimPrefix(data, "act:apply_update:")
+		edit("⏳ 正在更新到 <code>"+html.EscapeString(tag)+"</code>…\n下载、校验、换二进制、重启网关与 Bot，完成后 Bot 会发一条更新完成的消息。", Screen{})
+		h.editAsync(ctx, cb, func() string {
+			result, err := ops.ApplyUpdate(ctx, tag)
+			if err != nil {
+				return "❌ <b>更新失败</b>\n" + html.EscapeString(Reason(err.Error(), 4)) + "\n\n" + html.EscapeString(result)
+			}
+			return "✅ <b>" + html.EscapeString(result) + "</b>\nBot 正在重启到新版本，稍后会发一条更新完成的消息。"
+		}, func() Screen { return BackKB("menu:dot") }, false)
 	case data == "exits:check":
 		edit("⏳ 正在检查出口连通性…", Screen{})
 		h.editAsync(ctx, cb, func() string { return ops.CheckExits(ctx) },
@@ -1175,39 +1195,6 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		edit("⏳ 正在重启服务…", Screen{})
 		h.editAsync(ctx, cb, func() string { return ops.RestartServices(ctx) },
 			func() Screen { return BackKB("menu:dot") }, false)
-	// ---- P8: health-monitor settings ----
-	case strings.HasPrefix(data, "mon:thr:"):
-		n, err := strconv.Atoi(strings.TrimPrefix(data, "mon:thr:"))
-		if err != nil || n < 1 || n > 30 {
-			edit("阈值无效，请重新打开健康监控。", MonitorMenu(3, 30, false))
-		} else {
-			edit("⏳ 正在设置告警阈值…", Screen{})
-			h.editAsync(ctx, cb, func() string { return ops.SetMonitorAlerts(ctx, n, 0, nil) },
-				func() Screen {
-					after, cooldown, disabled, _ := ops.MonitorState(ctx)
-					return MonitorMenu(after, cooldown, disabled)
-				}, false)
-		}
-	case strings.HasPrefix(data, "mon:cd:"):
-		n, err := strconv.Atoi(strings.TrimPrefix(data, "mon:cd:"))
-		if err != nil || n < 1 || n > 1440 {
-			edit("冷却期无效，请重新打开健康监控。", MonitorMenu(3, 30, false))
-		} else {
-			edit("⏳ 正在设置告警冷却期…", Screen{})
-			h.editAsync(ctx, cb, func() string { return ops.SetMonitorAlerts(ctx, 0, n, nil) },
-				func() Screen {
-					after, cooldown, disabled, _ := ops.MonitorState(ctx)
-					return MonitorMenu(after, cooldown, disabled)
-				}, false)
-		}
-	case data == "mon:on" || data == "mon:off":
-		disabled := data == "mon:off"
-		edit("⏳ 正在切换告警开关…", Screen{})
-		h.editAsync(ctx, cb, func() string { return ops.SetMonitorAlerts(ctx, 0, 0, &disabled) },
-			func() Screen {
-				after, cooldown, dis, _ := ops.MonitorState(ctx)
-				return MonitorMenu(after, cooldown, dis)
-			}, false)
 	case strings.HasPrefix(data, "exit:"):
 		name := strings.TrimPrefix(data, "exit:")
 		if name == "smart" {

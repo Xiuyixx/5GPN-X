@@ -18,7 +18,6 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/hint"
 	"github.com/Xiuyixx/5GPN-X/internal/ingress"
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
-	"github.com/Xiuyixx/5GPN-X/internal/monitor"
 	"github.com/Xiuyixx/5GPN-X/internal/policy"
 	"github.com/Xiuyixx/5GPN-X/internal/quic"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
@@ -70,10 +69,6 @@ type RuntimeConfig struct {
 	// (tests, or a gateway run without a Bot). Production wires
 	// the Telegram sender in runtimeConfigFor.
 	Notify func(text string)
-	// MonitorPersistPath overrides where the health snapshot is
-	// stored. "" means monitor.HealthFilePath() (PGW_HEALTH_FILE
-	// or /var/lib/5gpn/health.json).
-	MonitorPersistPath string
 	// Logf receives gateway and QUIC server diagnostics. Nil
 	// means log.Printf (never discard: N2 showed a nil gateway
 	// Logf silently swallowing the unknown-egress line while
@@ -94,7 +89,6 @@ type Runtime struct {
 	engine     *SingBoxEngine
 	registry   *egress.Registry
 	manager    *manage.Manager
-	monitor    *monitor.Monitor
 	logf       func(format string, args ...any)
 	// fw* carries the firewall reconciliation inputs (P4): the
 	// client CIDR and the TCP/UDP ports the fgpn table must allow
@@ -168,10 +162,6 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	// are visible in the gateway log instead of silent. Nil
 	// silences it (WithLogf treats nil as no sink).
 	engine.Manager().WithLogf(cfg.Logf)
-	// P5: the health monitor, built in the Manager block below
-	// (it needs the bridge engine) and attached to the Runtime
-	// literal after the gateway is built.
-	var monitorInstance *monitor.Monitor
 	// Best effort: a bridge config left on disk by an earlier
 	// process reserves its port, so this process never hands the
 	// same port to a second instance of the same exit (N2).
@@ -267,57 +257,6 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 			}
 			return nil
 		})
-		// P5: the health monitor. DIRECT is probed as a Node
-		// (direct TCP to the remote); each named exit with a
-		// running bridge is probed end-to-end (SOCKS5 CONNECT +
-		// real HTTP GET). Targets is re-read every round, so a
-		// SIGHUP or an exit switch changes what is probed
-		// without restarting the monitor. The self-guard keeps
-		// probe traffic from looping back into the gateway
-		// itself (a guarded remote downgrades the target to a
-		// Bridge probe inside the monitor).
-		mon := monitor.New()
-		mon.PersistPath = cfg.MonitorPersistPath
-		if mon.PersistPath == "" {
-			mon.PersistPath = monitor.HealthFilePath()
-		}
-		mon.ProbeTarget = monitor.DefaultProbeRemote
-		mon.Notify = cfg.Notify
-		mon.Guard = func(addr string) error {
-			if egress.IsSelfTakeover(addr) {
-				return fmt.Errorf("probe target %q is the gateway itself", addr)
-			}
-			return nil
-		}
-		mon.Targets = func() []monitor.Target {
-			targets := []monitor.Target{{
-				Name: egress.Direct,
-				Addr: monitor.DefaultProbeRemote,
-				Kind: monitor.ProbeKindNode,
-			}}
-			names, err := cfg.Manager.ExitStore().Names()
-			if err != nil {
-				return targets
-			}
-			for _, name := range names {
-				addr, ok := engine.SocksAddr(name)
-				if !ok {
-					continue
-				}
-				targets = append(targets, monitor.Target{
-					Name:   name,
-					Addr:   addr,
-					Socks5: true,
-					Remote: monitor.DefaultProbeRemote,
-					Path:   monitor.DefaultProbePath,
-					Kind:   monitor.ProbeKindEndToEnd,
-				})
-			}
-			return targets
-		}
-		mon.Load()
-		cfg.Manager.SetMonitor(mon)
-		monitorInstance = mon
 	}
 	if cfg.Manager != nil && cfg.Services != nil {
 		// Legacy migration stops the old per-exit sing-box
@@ -400,7 +339,6 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		engine:     engine,
 		registry:   registry,
 		manager:    cfg.Manager,
-		monitor:    monitorInstance,
 		logf:       logf,
 	}
 
@@ -513,12 +451,6 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		}
 		srv.OnResponse = func(qname, action string) {
 			logf("dns: response %s -> %s", qname, action)
-		}
-		if rt.monitor != nil {
-			mon := rt.monitor
-			srv.OnUpstream = func(ok bool, ms int64) {
-				mon.RecordDNS(ok, ms*1000) // RecordDNS takes microseconds
-			}
 		}
 		srv.OnRateLimit = func(clientIP net.IP) {
 			logf("dns: public rate limit hit for %s (limited=%d)", clientIP, srv.PublicRateLimited())
@@ -678,10 +610,6 @@ func (d managerDecider) MatchContext(ctx context.Context, t policy.Target) polic
 // Hints returns the shared hint store.
 func (r *Runtime) Hints() *hint.Store { return r.hints }
 
-// Monitor returns the health monitor (nil when no manager was
-// wired, e.g. a bare gateway-only test runtime).
-func (r *Runtime) Monitor() *monitor.Monitor { return r.monitor }
-
 // Challenges returns the shared ACME challenge store.
 func (r *Runtime) Challenges() *ingress.ACMEChallenges { return r.challenges }
 
@@ -765,15 +693,6 @@ func (r *Runtime) Serve(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	// P5: the health monitor probes on its own schedule (10s
-	// startup delay, then every 60s) and persists its aggregate
-	// snapshot every 10 minutes. Both loops end with ctx; a
-	// nil monitor (no manager wired) means no monitoring.
-	if r.monitor != nil {
-		go r.monitor.Run(ctx)
-		go r.monitor.SaveLoop(ctx)
-	}
 
 	// P4: reconcile the fgpn firewall table before any listener
 	// starts (best-effort: nft missing or unprivileged must never

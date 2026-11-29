@@ -91,15 +91,25 @@ func TestRulesMenuGolden(t *testing.T) {
 	})
 }
 
-// TestDotMenuGolden compares the dot menu verbatim with tgbot.py dot_menu().
+// TestDotMenuGolden compares the dot menu: the merged DNS entry
+// (dot:dns) replaces the two separate DNS buttons, and the logs
+// button is replaced by check-for-updates.
 func TestDotMenuGolden(t *testing.T) {
 	assertButtons(t, DotMenu(), [][2]string{
 		{"🌐 更改域名", "dot:domain"},
+		{"🌐 更改 DNS", "dot:dns"},
+		{"🔄 续期证书", "act:renew"},
+		{"♻️ 重启服务", "act:restart"}, {"🔄 检查更新", "act:check_update"},
+		{"« 返回", "menu:main"},
+	})
+}
+
+// TestDotDNSMenuGolden compares the merged DNS settings screen.
+func TestDotDNSMenuGolden(t *testing.T) {
+	assertButtons(t, DotDNSMenu(), [][2]string{
 		{"🌍 更改国际 DNS", "dot:dns_remote"},
 		{"🇨🇳 更改国内 DNS", "dot:dns_local"},
-		{"🔄 续期证书", "act:renew"},
-		{"♻️ 重启服务", "act:restart"}, {"📜 日志", "menu:logs"},
-		{"« 返回", "menu:main"},
+		{"« 返回", "menu:dot"},
 	})
 }
 
@@ -113,65 +123,6 @@ func TestExitsMenuGolden(t *testing.T) {
 		{"检查出口连通性", "exits:check"},
 		{"« 返回", "menu:main"},
 	})
-}
-
-// TestLogServicesGolden (M14 D26): the log-service list is built
-// for the route-ii architecture, not copied from tgbot.py — the
-// verbatim tgbot.py comparison for SERVICES ends here. mosdns,
-// sniproxy, wa-shim and quic-proxy are retired (all inside
-// 5gpn-go.service); bridge instances are derived from the live exit
-// list, never hard-coded. There is no "smart" router bridge anymore
-// (the single policy engine lives in the gateway).
-func TestLogServicesGolden(t *testing.T) {
-	got := LogServices([]string{"local", "us", "jp"})
-	want := []string{"5gpn-go.service", "5gpn-singbox@us.service", "5gpn-singbox@jp.service", "5gpn-ios-profile", "5gpn-tgbot.service"}
-	if len(got) != len(want) {
-		t.Fatalf("LogServices = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("LogServices[%d] = %q want %q", i, got[i], want[i])
-		}
-	}
-	assertButtons(t, ServicesMenu("logs", []string{"local", "us", "jp"}), [][2]string{
-		{"5gpn-go.service", "logs:5gpn-go.service"},
-		{"5gpn-singbox@us.service", "logs:5gpn-singbox@us.service"},
-		{"5gpn-singbox@jp.service", "logs:5gpn-singbox@jp.service"},
-		{"5gpn-ios-profile", "logs:5gpn-ios-profile"},
-		{"5gpn-tgbot.service", "logs:5gpn-tgbot.service"},
-		{"« 返回", "menu:dot"},
-	})
-	// No retired unit may appear anywhere in the new lists.
-	for _, s := range LogServices([]string{"us"}) {
-		if s == "mosdns" || s == "sniproxy" || s == "wa-shim" || s == "quic-proxy" {
-			t.Fatalf("retired service %q in LogServices", s)
-		}
-	}
-}
-
-// TestSingBoxServicesDerivesFromExits: instance names come from the
-// exit list — "local" has no bridge, duplicates collapse, order is
-// preserved.
-func TestSingBoxServicesDerivesFromExits(t *testing.T) {
-	got := SingBoxServices([]string{"jp", "local", "us", "jp", ""})
-	want := []string{"5gpn-singbox@jp.service", "5gpn-singbox@us.service"}
-	if len(got) != len(want) {
-		t.Fatalf("SingBoxServices = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("SingBoxServices[%d] = %q want %q", i, got[i], want[i])
-		}
-	}
-	if SingBoxServiceName("tokyo") != "5gpn-singbox@tokyo.service" {
-		t.Fatalf("SingBoxServiceName = %q", SingBoxServiceName("tokyo"))
-	}
-	if got := BridgeExitNames([]string{"us", "local"}); len(got) != 1 || got[0] != "us" {
-		t.Fatalf("BridgeExitNames = %v", got)
-	}
-	if IsBridgeExit("local") || !IsBridgeExit("us") {
-		t.Fatal("IsBridgeExit wrong for local/us")
-	}
 }
 
 // TestStatusItemsGolden: the status card shows the gateway, the iOS
@@ -220,21 +171,6 @@ func TestRestartServiceUnitsGolden(t *testing.T) {
 			if u == "5gpn-tgbot.service" || u == "mosdns" || u == "sniproxy" || u == "wa-shim" || u == "quic-proxy" {
 				t.Fatalf("RestartServiceUnits must not contain %q: %v", u, units)
 			}
-		}
-	}
-}
-
-// TestIsLogServiceAllowlist: only the new-architecture units (plus a
-// valid sing-box instance) may reach journalctl.
-func TestIsLogServiceAllowlist(t *testing.T) {
-	for _, ok := range []string{"5gpn-go.service", "5gpn-ios-profile", "5gpn-tgbot.service", "5gpn-singbox@us.service", "5gpn-singbox@smart.service"} {
-		if !IsLogService(ok) {
-			t.Fatalf("IsLogService(%q) = false", ok)
-		}
-	}
-	for _, bad := range []string{"mosdns", "sniproxy", "wa-shim", "quic-proxy", "5gpn-singbox@local.service", "5gpn-singbox@../etc.service", "5gpn-singbox@.service", "evil.service", ""} {
-		if IsLogService(bad) {
-			t.Fatalf("IsLogService(%q) = true", bad)
 		}
 	}
 }

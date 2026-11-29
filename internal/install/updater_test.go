@@ -117,10 +117,11 @@ func testUpdaterEnv(t *testing.T) (binDir, backupDir string) {
 	return binDir, backupDir
 }
 
-func newTestUpdater(t *testing.T, srv *httptest.Server, binDir, backupDir string, healthy func() error) (*Updater, *fakeUpdaterSystemctl, *[]string) {
+func newTestUpdater(t *testing.T, srv *httptest.Server, binDir, backupDir string, healthy func() error) (*Updater, *fakeUpdaterSystemctl, *[]string, string) {
 	t.Helper()
 	ctl := &fakeUpdaterSystemctl{}
 	var notified []string
+	notifyPath := filepath.Join(t.TempDir(), "update-notify.json")
 	u := NewUpdater(UpdaterConfig{
 		Repo:           "Xiuyixx/5GPN-X",
 		APIBase:        srv.URL,
@@ -134,10 +135,11 @@ func newTestUpdater(t *testing.T, srv *httptest.Server, binDir, backupDir string
 			}
 			return nil
 		},
-		HealthTimeout: 50 * time.Millisecond,
-		Notify:        func(msg string) { notified = append(notified, msg) },
+		HealthTimeout:    50 * time.Millisecond,
+		Notify:           func(msg string) { notified = append(notified, msg) },
+		UpdateNotifyPath: notifyPath,
 	})
-	return u, ctl, &notified
+	return u, ctl, &notified, notifyPath
 }
 
 func readFile(t *testing.T, path string) string {
@@ -153,7 +155,7 @@ func TestUpdaterHasUpdate(t *testing.T) {
 	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
 	srv := fakeGitHub(t, tarball, checksums, name)
 	binDir, backupDir := testUpdaterEnv(t)
-	u, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	u, _, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
 	ok, rel, err := u.HasUpdate(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +179,7 @@ func TestUpdaterApplySuccess(t *testing.T) {
 	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
 	srv := fakeGitHub(t, tarball, checksums, name)
 	binDir, backupDir := testUpdaterEnv(t)
-	u, ctl, notified := newTestUpdater(t, srv, binDir, backupDir, nil)
+	u, ctl, notified, notifyPath := newTestUpdater(t, srv, binDir, backupDir, nil)
 	res, err := u.Apply(context.Background(), "")
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
@@ -194,8 +196,16 @@ func TestUpdaterApplySuccess(t *testing.T) {
 	if got := readFile(t, filepath.Join(backupDir, "5gpn-go.1.3.0")); got != "old-go\n" {
 		t.Fatalf("backup 5gpn-go.1.3.0 = %q", got)
 	}
-	if len(ctl.restarts) != 1 || ctl.restarts[0] != "5gpn-go.service" {
-		t.Fatalf("restarts = %v, want one gateway restart", ctl.restarts)
+	// Gateway restarts first, then the Bot restarts to the new
+	// binary — that is what makes the next update work from the
+	// Bot too.
+	if len(ctl.restarts) != 2 || ctl.restarts[0] != "5gpn-go.service" || ctl.restarts[1] != "5gpn-tgbot.service" {
+		t.Fatalf("restarts = %v, want [gateway bot]", ctl.restarts)
+	}
+	// The update-complete marker lets the restarted Bot report
+	// the new version (the old Bot died mid-update).
+	if got := readFile(t, notifyPath); !strings.Contains(got, "v1.3.1") {
+		t.Fatalf("update-notify = %q, want v1.3.1", got)
 	}
 	if len(*notified) != 0 {
 		t.Fatalf("success must not notify: %v", *notified)
@@ -220,7 +230,7 @@ func TestUpdaterApplyHealthFailureRollsBack(t *testing.T) {
 		}
 		return nil
 	}
-	u, ctl, notified := newTestUpdater(t, srv, binDir, backupDir, healthy)
+	u, ctl, notified, _ := newTestUpdater(t, srv, binDir, backupDir, healthy)
 	res, err := u.Apply(context.Background(), "")
 	if err == nil {
 		t.Fatal("Apply with a failing health check must fail")
@@ -254,7 +264,7 @@ func TestUpdaterApplyBadChecksumRefuses(t *testing.T) {
 	tarball[len(tarball)-1] ^= 0xff
 	srv := fakeGitHub(t, tarball, "deadbeef  "+name+"\n", name)
 	binDir, backupDir := testUpdaterEnv(t)
-	u, ctl, notified := newTestUpdater(t, srv, binDir, backupDir, nil)
+	u, ctl, notified, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
 	if _, err := u.Apply(context.Background(), ""); err == nil {
 		t.Fatal("Apply with a bad checksum must fail")
 	}
@@ -273,7 +283,7 @@ func TestUpdaterRollback(t *testing.T) {
 	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
 	srv := fakeGitHub(t, tarball, checksums, name)
 	binDir, backupDir := testUpdaterEnv(t)
-	u, ctl, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
 	if _, err := u.Apply(context.Background(), ""); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
@@ -287,8 +297,10 @@ func TestUpdaterRollback(t *testing.T) {
 	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "old-go\n" {
 		t.Fatalf("5gpn-go = %q after rollback", got)
 	}
-	if len(ctl.restarts) != 2 {
-		t.Fatalf("restarts = %v, want update + rollback", ctl.restarts)
+	// Apply restarts gateway + Bot, rollback restarts gateway +
+	// Bot (the Bot must run the restored binaries too).
+	if len(ctl.restarts) != 4 {
+		t.Fatalf("restarts = %v, want update + rollback (gateway+bot each)", ctl.restarts)
 	}
 	// Unknown version: no backup, clean error.
 	if _, err := u.Rollback(context.Background(), "9.9.9"); err == nil {
