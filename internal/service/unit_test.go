@@ -4,7 +4,7 @@ import "testing"
 
 func TestUnitContainsRuntimeEntrypoint(t *testing.T) {
 	unit := Unit("/opt/5gpn/bin/5gpn-go", "/opt/5gpn/etc/5gpn-go.json", "/var/lib/5gpn/tgbot-go.offset", "root")
-	for _, want := range []string{"ExecStart=/opt/5gpn/bin/5gpn-go run", "PGW_GO_CONFIG=", "Restart=on-failure", "NoNewPrivileges=true"} {
+	for _, want := range []string{"ExecStart=/opt/5gpn/bin/5gpn-go run", "PGW_GO_CONFIG=", "Restart=on-failure", "NoNewPrivileges=true", "ExecReload=/bin/kill -HUP $MAINPID"} {
 		if !contains(unit, want) {
 			t.Fatalf("unit missing %q", want)
 		}
