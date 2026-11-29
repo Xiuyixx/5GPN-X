@@ -325,7 +325,7 @@ EMAIL="$ASK_BLOCK_VALUE"
 # The Bot token is read visibly (echo on, so a typo can be spotted)
 # but never printed in a confirmation or the summary — only a
 # masked "已填写（已隐藏）".
-ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过；输入时会显示，请核对）" "" "silent" "将跳过 Bot 配置"
+ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过）" "" "silent" "将跳过 Bot 配置"
 TG_BOT_TOKEN="$ASK_BLOCK_VALUE"
 
 # The admin ID is the Bot's allow-list: without it the Bot answers

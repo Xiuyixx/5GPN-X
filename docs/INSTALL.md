@@ -80,17 +80,7 @@ sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 
 ## 4. 常用管理命令
 
-```bash
-sudo /opt/5gpn/bin/5gpn-ctl --status
-sudo /opt/5gpn/bin/5gpn-ctl --update-rules
-sudo /opt/5gpn/bin/5gpn-ctl --renew-cert
-sudo /opt/5gpn/bin/5gpn-ctl -ios
-sudo /opt/5gpn/bin/5gpn-ctl --list-exits
-sudo /opt/5gpn/bin/5gpn-ctl --check-exits
-sudo /opt/5gpn/bin/5gpn-ctl --uninstall
-```
-
-需要变更 DNS、出口、规则或 Telegram Bot 时，请看 [日常管理与配置参考](GUIDE.md)。不要直接编辑生成配置；优先使用 `5gpn-ctl`。
+日常管理命令（状态、规则、出口、DNS、Bot）见 [日常管理与配置参考](GUIDE.md#命令参考)，`5gpn-ctl --help` 为准。不要直接编辑生成配置；优先使用 `5gpn-ctl` 或 Telegram Bot 管理。
 
 ## 5. 失败排查
 
