@@ -129,7 +129,13 @@ prompt_block() {
 #   Reads one line from /dev/tty (plain read, no -p). With "silent",
 #   terminal echo is disabled with stty (not the read builtin's
 #   silent flag) and restored afterwards; echo is also restored by
-#   the EXIT trap. Prints the value on stdout.
+#   the EXIT trap. The value is returned in READ_LINE_VALUE, NOT on
+#   stdout: reading from /dev/tty inside a command-substitution
+#   subshell blocks forever under sudo's use_pty on the GitHub
+#   runner (CI #696/#698/#700/#702 — a direct read in the main
+#   shell works, a substitution-wrapped read never returns), so
+#   callers must call this as a plain statement and read
+#   READ_LINE_VALUE, never capture it with $(...).
 read_line() {
 	local val=""
 	if [ "${1:-}" = "silent" ]; then
@@ -140,7 +146,7 @@ read_line() {
 	else
 		read -r val </dev/tty || true
 	fi
-	printf '%s' "$val"
+	READ_LINE_VALUE="$val"
 }
 
 # confirm_line <title> <value> [empty_note] [silent]
@@ -164,28 +170,32 @@ confirm_line() {
 }
 
 # ask_block <step> <total> <var> <title> <detail> [default] [silent] [empty_note]
-#   Asks one question as a block and prints the value on stdout.
-#   Precedence: environment variable > non-interactive default >
-#   interactive read from /dev/tty. An environment value is used
-#   as-is and only confirmed, never re-asked.
+#   Asks one question as a block and returns the value in
+#   ASK_BLOCK_VALUE (not on stdout — same reason as read_line:
+#   the interactive read must run in the main shell, never inside
+#   a command substitution). Precedence: environment variable >
+#   non-interactive default > interactive read from /dev/tty. An
+#   environment value is used as-is and only confirmed, never
+#   re-asked.
 ask_block() {
 	local step="$1" total="$2" var="$3" title="$4" detail="$5"
 	local default="${6:-}" silent="${7:-}" empty_note="${8:-}" val
 	val="${!var:-}"
 	if [ -n "$val" ]; then
 		confirm_line "$title" "$val" "" "$silent"
-		printf '%s' "$val"
+		ASK_BLOCK_VALUE="$val"
 		return 0
 	fi
 	if [ "$NONINTERACTIVE" = "1" ]; then
 		confirm_line "$title" "$default" "$empty_note" "$silent"
-		printf '%s' "$default"
+		ASK_BLOCK_VALUE="$default"
 		return 0
 	fi
 	prompt_block "$step" "$total" "$title" "$detail"
-	val="$(read_line "$silent")"
+	read_line "$silent"
+	val="$READ_LINE_VALUE"
 	confirm_line "$title" "${val:-$default}" "$empty_note" "$silent"
-	printf '%s' "${val:-$default}"
+	ASK_BLOCK_VALUE="${val:-$default}"
 }
 
 # --- Preconditions --------------------------------------------------------
@@ -248,7 +258,8 @@ while :; do
 			die "DOMAIN is not set; run interactively or re-run with DOMAIN set, e.g.: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo DOMAIN=dns.example.com bash"
 		fi
 		prompt_block 1 5 "网关域名" "需已 A 记录指向本机（必填）"
-		DOMAIN="$(read_line)"
+		read_line
+		DOMAIN="$READ_LINE_VALUE"
 		if [ -z "$DOMAIN" ]; then
 			printf '域名不能为空，请重新输入。\n' >&2
 			continue
@@ -336,13 +347,16 @@ else
 	info "本机无 getent/dig，跳过域名解析预检；安装器会再次验证"
 fi
 
-EMAIL="$(ask_block 2 5 EMAIL "证书邮箱" "用于接收证书到期提醒（可留空）" "" "" "将用 admin@$DOMAIN")"
+ask_block 2 5 EMAIL "证书邮箱" "用于接收证书到期提醒（可留空）" "" "" "将用 admin@$DOMAIN"
+EMAIL="$ASK_BLOCK_VALUE"
 
-PGW_NODE="$(ask_block 3 5 PGW_NODE "落地节点链接" "装完后将添加为 node1 出口（可留空，装完后也可在 Bot 里添加）" "" "" "")"
+ask_block 3 5 PGW_NODE "落地节点链接" "装完后将添加为 node1 出口（可留空，装完后也可在 Bot 里添加）" "" "" ""
+PGW_NODE="$ASK_BLOCK_VALUE"
 
 # The Bot token is a secret: read it silently (stty, never echoed)
 # and never print it — only a masked confirmation.
-TG_BOT_TOKEN="$(ask_block 4 5 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过；输入时不显示）" "" "silent" "将跳过 Bot 配置")"
+ask_block 4 5 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过；输入时不显示）" "" "silent" "将跳过 Bot 配置"
+TG_BOT_TOKEN="$ASK_BLOCK_VALUE"
 
 # The admin ID is the Bot's allow-list: without it the Bot answers
 # nobody. If a token was given but the ID is empty, do not silently
@@ -352,7 +366,8 @@ TG_BOT_TOKEN="$(ask_block 4 5 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通
 TG_ADMIN_IDS=""
 if [ -n "$TG_BOT_TOKEN" ]; then
 	if [ "$NONINTERACTIVE" = "1" ]; then
-		TG_ADMIN_IDS="$(ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "你的 Telegram 数字 ID（不是用户名）" "" "" "")"
+		ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "你的 Telegram 数字 ID（不是用户名）" "" "" ""
+		TG_ADMIN_IDS="$ASK_BLOCK_VALUE"
 		if [ -z "$TG_ADMIN_IDS" ]; then
 			info "未填写管理员 ID，Bot 不会响应任何人，已跳过 Bot 配置"
 			TG_BOT_TOKEN=""
@@ -361,7 +376,8 @@ if [ -n "$TG_BOT_TOKEN" ]; then
 		ADMIN_DETAIL="你的 Telegram 数字 ID（不是用户名）。获取方法：给 @userinfobot 发 /id，或问 @getmyid_bot"
 		ADMIN_EXPLAINED=0
 		while :; do
-			TG_ADMIN_IDS="$(ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "$ADMIN_DETAIL")"
+			ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "$ADMIN_DETAIL"
+			TG_ADMIN_IDS="$ASK_BLOCK_VALUE"
 			[ -n "$TG_ADMIN_IDS" ] && break
 			if [ "$ADMIN_EXPLAINED" = "0" ]; then
 				ADMIN_DETAIL="没有管理员 ID，Bot 不会响应任何人。请填写你的 Telegram 数字 ID（给 @userinfobot 发 /id 获取）"
