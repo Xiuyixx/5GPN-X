@@ -125,6 +125,9 @@ func newFix13LiveOps(t *testing.T, dir string) (*Ops, *manage.Manager, *rules.St
 	store.RulesPath = filepath.Join(dir, "rules.conf")
 	store.DefaultPath = ""
 	store.LockFile = filepath.Join(dir, "routing.lock")
+	// The builtin remote RULE-SET in DefaultRulesText must resolve
+	// offline, or every SetRules/AddRuleSet fails on the fetch.
+	store.Client = fakeRulesetClient()
 	ops := NewLiveOps(LiveOpsOptions{
 		Manager:       m,
 		Rules:         store,
