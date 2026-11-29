@@ -38,7 +38,11 @@ func NewProductionCLI() (*CLI, error) {
 		Rules:        envOr("PGW_LEGACY_RULES", "/etc/5gpn/rules.conf"),
 		WireGuardDir: envOr("PGW_LEGACY_WG", "/etc/wireguard"),
 	}
-	paths := manage.Paths{Config: configPath, Legacy: legacy}
+	paths := manage.Paths{
+		Config:   configPath,
+		ExitsDir: envOr("PGW_EXITS_DIR", ""),
+		Legacy:   legacy,
+	}
 
 	store := rules.NewStore()
 	svcCfg := service.Defaults()
@@ -128,9 +132,11 @@ func NewProductionCLI() (*CLI, error) {
 		// Keep the store's exit knowledge in sync with the exit tree.
 		store.ExitExists = func(name string) bool {
 			return manage.NewExitStore(manage.ExitPaths{
-				// Live exits moved to /var/lib (fix10): leave
-				// ExitsDir empty so it resolves to the new
-				// default, instead of the legacy dir below.
+				// Live exits moved to /var/lib (fix10); the
+				// PGW_EXITS_DIR override (empty in production,
+				// so it still resolves to the new default)
+				// keeps tests off the real dir.
+				ExitsDir:     envOr("PGW_EXITS_DIR", ""),
 				WireGuardDir: legacy.WireGuardDir,
 				ConfDir:      legacy.ConfDir,
 				RulesFile:    legacy.Rules,
