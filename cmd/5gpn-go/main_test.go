@@ -600,12 +600,13 @@ func TestNotifyUpdateCompleteReopensPanel(t *testing.T) {
 	defer ts.Close()
 	client := bot.NewTelegramClient("test")
 	client.BaseURL = ts.URL
+	h := &bot.Handler{Client: client, Admins: map[int64]bool{123: true}, Sync: true}
 
 	marker := filepath.Join(t.TempDir(), "update-notify.json")
 	if err := os.WriteFile(marker, []byte(`{"version":"1.2.8"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	notifyUpdateComplete(context.Background(), client, map[int64]bool{123: true}, marker)
+	notifyUpdateComplete(context.Background(), h, marker)
 	if len(bodies) != 1 {
 		t.Fatalf("sent %d messages, want 1", len(bodies))
 	}
@@ -630,7 +631,7 @@ func TestNotifyUpdateCompleteReopensPanel(t *testing.T) {
 	}
 
 	// No marker: no message at all.
-	notifyUpdateComplete(context.Background(), client, map[int64]bool{123: true}, filepath.Join(t.TempDir(), "absent.json"))
+	notifyUpdateComplete(context.Background(), h, filepath.Join(t.TempDir(), "absent.json"))
 	if len(bodies) != 1 {
 		t.Errorf("sent %d messages after the no-marker call, want still 1", len(bodies))
 	}

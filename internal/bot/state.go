@@ -122,11 +122,17 @@ func ParseAdminIDsLenient(raw string) []int64 {
 // WelcomeSent records whether the Bot already pushed the control
 // panel to the admins on first run (fresh install); it stays false
 // until the first successful send.
+// Console records the per-chat console (live panel) message id, so
+// the panel survives a Bot restart: without it the new process has
+// no idea which message the old one was using, and a restart (e.g.
+// a self-update) leaves the stale "updating…" text and the previous
+// notification behind instead of replacing them.
 type stateFile struct {
-	Offset      int64         `json:"offset"`
-	Pending     map[int64]int `json:"pending"`
-	TS          int64         `json:"ts"`
-	WelcomeSent bool          `json:"welcome_sent,omitempty"`
+	Offset      int64           `json:"offset"`
+	Pending     map[int64]int   `json:"pending"`
+	TS          int64           `json:"ts"`
+	WelcomeSent bool            `json:"welcome_sent,omitempty"`
+	Console     map[int64]int64 `json:"console,omitempty"`
 }
 
 // StateStore persists the getUpdates offset and pending-update counts
@@ -140,6 +146,7 @@ type StateStore struct {
 	Offset      string // legacy plain-offset file, "" to disable
 	last        int64
 	pending     map[int64]int
+	console     map[int64]int64
 	loaded      bool
 	welcomeSent bool
 }
@@ -147,7 +154,7 @@ type StateStore struct {
 // NewStateStore returns a store for the JSON state path, with the
 // legacy offset file as fallback seed.
 func NewStateStore(statePath, legacyOffsetPath string) *StateStore {
-	return &StateStore{Path: statePath, Offset: legacyOffsetPath, pending: map[int64]int{}}
+	return &StateStore{Path: statePath, Offset: legacyOffsetPath, pending: map[int64]int{}, console: map[int64]int64{}}
 }
 
 // Load reads the state file. A missing file seeds from the legacy
@@ -172,6 +179,7 @@ func (s *StateStore) loadLocked() error {
 		if os.IsNotExist(err) {
 			s.last = 0
 			s.pending = map[int64]int{}
+			s.console = map[int64]int64{}
 			if s.Offset != "" {
 				if n := LoadLegacyOffset(s.Offset); n > 0 {
 					s.last = n - 1
@@ -191,6 +199,7 @@ func (s *StateStore) loadLocked() error {
 		}
 		s.last = 0
 		s.pending = map[int64]int{}
+		s.console = map[int64]int64{}
 		if s.Offset != "" {
 			if n := LoadLegacyOffset(s.Offset); n > 0 {
 				s.last = n - 1
@@ -204,6 +213,10 @@ func (s *StateStore) loadLocked() error {
 	s.pending = st.Pending
 	if s.pending == nil {
 		s.pending = map[int64]int{}
+	}
+	s.console = st.Console
+	if s.console == nil {
+		s.console = map[int64]int64{}
 	}
 	s.welcomeSent = st.WelcomeSent
 	s.loaded = true
@@ -300,12 +313,56 @@ func (s *StateStore) Finish(updateID int64) {
 }
 
 func (s *StateStore) saveLocked() error {
-	st := stateFile{Offset: s.last, Pending: s.pending, TS: time.Now().Unix(), WelcomeSent: s.welcomeSent}
+	st := stateFile{Offset: s.last, Pending: s.pending, TS: time.Now().Unix(), WelcomeSent: s.welcomeSent, Console: s.console}
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
 	return osWriteFile(s.Path, data)
+}
+
+// Console returns a copy of the persisted per-chat console
+// (live panel) message ids.
+func (s *StateStore) Console() map[int64]int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int64]int64, len(s.console))
+	for k, v := range s.console {
+		out[k] = v
+	}
+	return out
+}
+
+// SetConsole records the console message id for a chat and
+// persists it, so the panel survives a Bot restart. A no-op
+// (same id already stored) does not touch the disk: setConsole
+// runs on every console edit.
+func (s *StateStore) SetConsole(chatID, mid int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.console == nil {
+		s.console = map[int64]int64{}
+	}
+	if s.console[chatID] == mid {
+		return nil
+	}
+	s.console[chatID] = mid
+	return s.saveLocked()
+}
+
+// PopConsole removes and returns the console message id for a
+// chat, persisting the removal. It reports false when the chat
+// has no recorded console.
+func (s *StateStore) PopConsole(chatID int64) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mid, ok := s.console[chatID]
+	if !ok {
+		return 0, false
+	}
+	delete(s.console, chatID)
+	_ = s.saveLocked()
+	return mid, true
 }
 
 // WelcomeSent reports whether the first-run control panel was

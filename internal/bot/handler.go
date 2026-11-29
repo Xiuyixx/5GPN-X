@@ -119,6 +119,17 @@ func (h *Handler) init() {
 	h.initOnce.Do(func() {
 		h.pending = map[int64]pendingFlow{}
 		h.console = map[int64]int64{}
+		// Restore the console across restarts: the state file
+		// remembers which message is the live panel for each
+		// chat, so a new process can replace (and delete) the
+		// old one instead of leaving it behind. A Handler
+		// without a store (tests, or a caller that never wired
+		// one) simply starts with no console.
+		if h.State != nil {
+			for chatID, mid := range h.State.Console() {
+				h.console[chatID] = mid
+			}
+		}
 		h.generation = map[int64]int{}
 		h.iosPages = map[iosKey]any{}
 		h.iosOrder = nil
@@ -536,6 +547,13 @@ func (h *Handler) setConsole(chatID, mid int64) {
 	defer h.mu.Unlock()
 	h.init()
 	h.console[chatID] = mid
+	// Persist the panel so it survives a restart (the state
+	// store is the durable record; a Handler without one keeps
+	// the console in memory only). Best-effort: a failed write
+	// only loses the cross-restart cleanup, never the panel.
+	if h.State != nil {
+		_ = h.State.SetConsole(chatID, mid)
+	}
 }
 
 func (h *Handler) popConsole(chatID int64) (int64, bool) {
@@ -544,6 +562,9 @@ func (h *Handler) popConsole(chatID int64) (int64, bool) {
 	h.init()
 	mid, ok := h.console[chatID]
 	delete(h.console, chatID)
+	if h.State != nil {
+		_, _ = h.State.PopConsole(chatID)
+	}
 	return mid, ok
 }
 
@@ -606,6 +627,22 @@ func (h *Handler) reanchorConsole(ctx context.Context, chatID int64, text string
 	}
 	h.mu.Unlock()
 	return newMID
+}
+
+// NotifyUpdateComplete sends the self-update completion notice to
+// every admin, replacing the stale console message (the old Bot
+// died mid-update and left its "updating…" text behind) so the
+// chat keeps a single live panel. The notice carries the main
+// menu keyboard, so the panel is open again as soon as the update
+// lands. Best-effort per admin; a send failure is logged, not
+// fatal — the panel stays available via /menu.
+func (h *Handler) NotifyUpdateComplete(ctx context.Context, version string) {
+	text := "✅ <b>5GPN-X 已更新到 " + html.EscapeString(version) + "</b>\n网关与 Bot 均已重启到新版本。"
+	for id := range h.Admins {
+		if mid := h.reanchorConsole(ctx, id, text, MainMenu()); mid == 0 {
+			fmt.Fprintf(os.Stderr, "bot: update-complete notice to admin %d failed\n", id)
+		}
+	}
 }
 
 // editCallback edits the message a button belongs to, falling back to

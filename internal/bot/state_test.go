@@ -228,3 +228,43 @@ func TestStateAndOffsetPaths(t *testing.T) {
 		t.Fatal("PGW_GO_OFFSET did not win")
 	}
 }
+
+// TestStateStoreConsolePersists is the 1.2.8 → 1.2.9 regression
+// test: the live-panel (console) message id must survive a Bot
+// restart, or the new process cannot replace the old panel and a
+// self-update leaves the stale "updating…" text and the previous
+// notification behind.
+func TestStateStoreConsolePersists(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tgbot-state.json")
+	s := NewStateStore(path, "")
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetConsole(123, 100); err != nil {
+		t.Fatal(err)
+	}
+	// Reload from disk: the console survives.
+	s2 := NewStateStore(path, "")
+	if err := s2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s2.Console(); got[123] != 100 {
+		t.Fatalf("reloaded console = %v, want chat 123 -> 100", got)
+	}
+	// Pop removes it and persists the removal.
+	if mid, ok := s2.PopConsole(123); !ok || mid != 100 {
+		t.Fatalf("PopConsole = (%d, %v), want (100, true)", mid, ok)
+	}
+	s3 := NewStateStore(path, "")
+	if err := s3.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if len(s3.Console()) != 0 {
+		t.Fatalf("console after pop = %v, want empty", s3.Console())
+	}
+	// Popping an unknown chat is a no-op.
+	if _, ok := s3.PopConsole(999); ok {
+		t.Fatal("PopConsole reported a console for an unknown chat")
+	}
+}

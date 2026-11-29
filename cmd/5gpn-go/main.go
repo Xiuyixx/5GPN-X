@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"log"
 	"net"
 	"os"
@@ -625,13 +624,21 @@ func runBotContext(ctx context.Context, m *manage.Manager) error {
 		go w.RunRenewal(ctx, 30*time.Minute)
 	}
 	store := bot.NewStateStore(bot.StateFilePath(), bot.OffsetFilePath())
+	// Load the persisted state up front (PollState loads it again
+	// and fails hard there if unreadable) and wire it into the
+	// Handler, so the live-panel message id survives a restart:
+	// without it a new process cannot replace the old console
+	// and a self-update leaves the stale "updating…" text and
+	// the previous notification behind.
+	loadErr := store.Load()
+	h.State = store
 	// First run (fresh install): proactively push the control
 	// panel to every admin, so nobody has to find the Bot and
 	// type /menu first. The flag persists in the state file, so
 	// restarts never resend it; a state file from before this
 	// flag existed sends it once after upgrade. A send failure
 	// is logged, not fatal — the panel stays available via /menu.
-	if err := store.Load(); err == nil && !store.WelcomeSent() {
+	if loadErr == nil && !store.WelcomeSent() {
 		sent := false
 		for id := range adminsMap {
 			if err := client.SendMessage(ctx, id, bot.MainMenuText(), bot.MainMenu()); err == nil {
@@ -651,17 +658,17 @@ func runBotContext(ctx context.Context, m *manage.Manager) error {
 	// mid-update and could not), then deletes the marker.
 	// Best-effort and log-only on failure — the update itself
 	// already succeeded.
-	notifyUpdateComplete(ctx, client, adminsMap, install.UpdateNotifyPath())
+	notifyUpdateComplete(ctx, h, install.UpdateNotifyPath())
 	return bot.Run(ctx, client, store, h.Handle)
 }
 
 // notifyUpdateComplete reads the update-complete marker the
-// Updater wrote ({"version": "1.2.3"}), tells every admin the
-// new version, reopens the main panel on the same message (the
-// panel the old Bot had is gone with it — without the keyboard
-// the admin is left with a dead-end text message and must type
-// /menu), and deletes the marker. No-op when absent.
-func notifyUpdateComplete(ctx context.Context, client *bot.TelegramClient, admins map[int64]bool, markerPath string) {
+// Updater wrote ({"version": "1.2.3"}) and, when present, has the
+// Handler send the completion notice to every admin — replacing
+// the stale console message (the old Bot died mid-update and left
+// its "updating…" text behind) so the chat keeps a single live
+// panel — then deletes the marker. No-op when absent.
+func notifyUpdateComplete(ctx context.Context, h *bot.Handler, markerPath string) {
 	data, err := os.ReadFile(markerPath)
 	if err != nil {
 		return
@@ -673,11 +680,7 @@ func notifyUpdateComplete(ctx context.Context, client *bot.TelegramClient, admin
 		_ = os.Remove(markerPath)
 		return
 	}
-	for id := range admins {
-		if err := client.SendMessage(ctx, id, "✅ <b>5GPN-X 已更新到 "+html.EscapeString(marker.Version)+"</b>\n网关与 Bot 均已重启到新版本。", bot.MainMenu()); err != nil {
-			log.Printf("bot: update-complete notice to admin %d failed: %v", id, err)
-		}
-	}
+	h.NotifyUpdateComplete(ctx, marker.Version)
 	_ = os.Remove(markerPath)
 }
 

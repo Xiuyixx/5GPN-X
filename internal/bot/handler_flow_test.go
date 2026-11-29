@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -549,5 +550,52 @@ func TestHandlerCheckUpdateFlow(t *testing.T) {
 	}
 	if !f.contains("已更新到 v1.3.1") {
 		t.Fatalf("apply-update must report the new version: %v", f.bodies)
+	}
+}
+
+// TestNotifyUpdateCompleteDeletesOldConsole is the 1.2.8 → 1.2.9
+// regression test: after a self-update the new Bot sent the
+// completion notice as a fresh message, so the stale "updating…"
+// console text (and the previous notification, which is the
+// console since 1.2.8) stayed in the chat. The notice must
+// reanchor the console — delete the old panel, send the new one
+// as the console.
+func TestNotifyUpdateCompleteDeletesOldConsole(t *testing.T) {
+	f, ts := newFakeTG(t)
+	defer ts.Close()
+	client := NewTelegramClient("test")
+	client.BaseURL = ts.URL
+	store := NewStateStore(filepath.Join(t.TempDir(), "tgbot-state.json"), "")
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	// The old Bot's console (the "updating…" message) was
+	// persisted before it died.
+	if err := store.SetConsole(123, 100); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{Client: client, Admins: map[int64]bool{123: true}, State: store, Sync: true}
+	h.NotifyUpdateComplete(context.Background(), "1.2.9")
+	// The new notice carries the main menu and names the version.
+	if !f.contains("已更新到 1.2.9") {
+		t.Fatalf("notice not sent: %v", f.bodies)
+	}
+	if !f.contains("📊 状态") {
+		t.Fatalf("notice has no main menu keyboard: %v", f.bodies)
+	}
+	// The old console message is deleted.
+	deleted := false
+	for i, p := range f.paths {
+		if strings.HasSuffix(p, "/deleteMessage") && strings.Contains(f.bodies[i], `"message_id":100`) {
+			deleted = true
+		}
+	}
+	if !deleted {
+		t.Fatalf("old console (100) was not deleted: paths=%v bodies=%v", f.paths, f.bodies)
+	}
+	// The new notice becomes the console (persisted), so the next
+	// restart can replace it too.
+	if got := store.Console(); got[123] != 42 {
+		t.Fatalf("console after notice = %v, want chat 123 -> 42 (the new message id)", got)
 	}
 }
