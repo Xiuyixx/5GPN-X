@@ -1,6 +1,7 @@
-// Package service generates the Go runtime's systemd unit without touching the host.
 package service
 
+// Unit generates the Go runtime's systemd unit without touching the host.
+// It is the Go form of the unit scripts/install-go-runtime.sh writes.
 import "fmt"
 
 func Unit(binary, config, offset, user string) string {
@@ -18,6 +19,7 @@ User=%s
 ExecStart=%s run
 Environment=PGW_GO_CONFIG=%s
 Environment=PGW_GO_OFFSET=%s
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
