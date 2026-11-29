@@ -110,7 +110,6 @@ func TestCertbotArgs(t *testing.T) {
 	wantGatewayIssue := []string{
 		"certonly", "--manual", "--preferred-challenges", "http",
 		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
-		"--manual-public-ip-logging-ok",
 		"-d", "dns.example.com",
 		"--agree-tos", "-n", "--keep-until-expiring", "-m", "admin@dns.example.com",
 	}
@@ -123,7 +122,6 @@ func TestCertbotArgs(t *testing.T) {
 	wantRenew := []string{
 		"certonly", "--manual", "--preferred-challenges", "http",
 		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
-		"--manual-public-ip-logging-ok",
 		"-d", "dns.example.com", "--force-renewal",
 		"--agree-tos", "-n", "-m", "ops@example.com",
 	}
@@ -133,7 +131,6 @@ func TestCertbotArgs(t *testing.T) {
 	wantFresh := []string{
 		"certonly", "--manual", "--preferred-challenges", "http",
 		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
-		"--manual-public-ip-logging-ok",
 		"-d", "dns.example.com",
 		"--agree-tos", "-n", "-m", "ops@example.com",
 	}
