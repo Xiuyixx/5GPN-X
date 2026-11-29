@@ -1,18 +1,31 @@
 package manage
 
 import (
-	"github.com/Xiuyixx/5GPN-X/internal/config"
+	"path/filepath"
 	"testing"
+
+	"github.com/Xiuyixx/5GPN-X/internal/ruleset"
 )
 
 func TestEgressLifecycle(t *testing.T) {
-	m := New(config.Default(), "")
-	e, err := m.AddURI("socks5://node.example:1080#WTT")
+	// D36: SetDefault now goes through SwitchEgress, so the test
+	// manager must be store-backed (AddExitURI, not the
+	// config-only AddURI) and the domestic rule sets must be
+	// ready, or the switch is refused by gate 1.
+	cacheDir := filepath.Join(t.TempDir(), "rulesets")
+	t.Setenv("PGW_RULESET_CACHE", cacheDir)
+	seedBuiltinCache(t, cacheDir, "example.cn\n", "10.0.0.0/8\n")
+	m, _ := newTestManager(t)
+	m.SetBuiltinSets(ruleset.LoadBuiltinSetsCached(ruleset.NewFetcher(cacheDir)).Sets)
+	if !m.Engine().DomesticRulesReady() {
+		t.Fatal("test setup: domestic rules must be ready")
+	}
+	info, err := m.AddExitURI("WTT", "socks5://node.example:1080")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.Name != "WTT" {
-		t.Fatal(e.Name)
+	if info.Name != "WTT" {
+		t.Fatal(info.Name)
 	}
 	if err := m.SetDefault("WTT"); err != nil {
 		t.Fatal(err)
