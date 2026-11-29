@@ -412,7 +412,7 @@ func (u *Updater) swapBinaries(newFiles map[string]string, fromVer string) error
 				return err
 			}
 		}
-		if err := os.Rename(newFiles[binary], current); err != nil {
+		if err := renameFile(newFiles[binary], current); err != nil {
 			// Best-effort restore of what already moved. A
 			// failed restore must not be silent: BinDir would
 			// be left half-swapped with no record of it.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/Xiuyixx/5GPN-X/internal/service"
@@ -136,5 +137,54 @@ func TestUpgradeSnapshotPathsCoversLegacyUnits(t *testing.T) {
 		if !found {
 			t.Errorf("snapshot paths missing legacy unit %s: %v", want, paths)
 		}
+	}
+}
+
+// The self-update stages new binaries in /tmp (a tmpfs) and renames
+// them into BinDir on the root filesystem: os.Rename fails with
+// EXDEV ("invalid cross-device link") and the update aborts.
+// renameFile must fall back to copy + rename-in-destination on
+// EXDEV, and pass other errors through unchanged.
+func TestRenameFileCrossDeviceFallback(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "new-binary")
+	dst := filepath.Join(t.TempDir(), "bin", "5gpn-go")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, src, "new-go\n")
+	orig := rename
+	rename = func(oldpath, newpath string) error {
+		// Only a move between directories crosses devices; the
+		// fallback's own rename is inside the destination dir.
+		if filepath.Dir(oldpath) == filepath.Dir(newpath) {
+			return orig(oldpath, newpath)
+		}
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+	}
+	defer func() { rename = orig }()
+	if err := renameFile(src, dst); err != nil {
+		t.Fatalf("renameFile with EXDEV: %v", err)
+	}
+	if got := readFile(t, dst); got != "new-go\n" {
+		t.Fatalf("dst = %q, want the new binary", got)
+	}
+	if info, err := os.Stat(dst); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("dst mode = %v, err = %v, want 0755", info.Mode().Perm(), err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("src still exists after renameFile, err = %v", err)
+	}
+	// A non-EXDEV error must pass through, not trigger the copy.
+	rename = func(oldpath, newpath string) error {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+	}
+	src2 := filepath.Join(t.TempDir(), "other")
+	dst2 := filepath.Join(t.TempDir(), "bin", "other")
+	writeFile(t, src2, "x\n")
+	if err := renameFile(src2, dst2); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("renameFile with EPERM = %v, want EPERM", err)
+	}
+	if _, err := os.Stat(dst2); !os.IsNotExist(err) {
+		t.Fatalf("dst must not exist after a failed rename, err = %v", err)
 	}
 }

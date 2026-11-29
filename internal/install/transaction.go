@@ -2,10 +2,13 @@ package install
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"syscall"
 
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
@@ -201,6 +204,37 @@ func copyFile(src, dst string, perm os.FileMode) error {
 	// OpenFile only applies the mode on creation; force it so a
 	// pre-existing destination does not keep stale permissions.
 	return os.Chmod(dst, perm)
+}
+
+// rename is os.Rename, indirected so tests can simulate a
+// cross-device rename failure (EXDEV) without two filesystems.
+var rename = os.Rename
+
+// renameFile moves src to dst. os.Rename is atomic but fails with
+// EXDEV when src and dst are on different filesystems: the
+// self-update stages new binaries in /tmp (a tmpfs) and renames
+// them into BinDir on the root filesystem, which fails with
+// "invalid cross-device link" and aborts the update. On EXDEV,
+// copy to a temp file in the destination directory and rename
+// that into place — the rename stays atomic within the
+// destination filesystem — then remove the source.
+func renameFile(src, dst string) error {
+	if err := rename(src, dst); err == nil {
+		return nil
+	} else if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	tmp := dst + ".tmp-" + strconv.Itoa(os.Getpid())
+	if err := copyFile(src, tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Remove(src)
+	return nil
 }
 
 // UpgradeSnapshotPaths returns the paths an upgrade snapshots,

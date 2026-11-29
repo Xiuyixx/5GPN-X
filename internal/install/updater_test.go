@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -318,6 +319,73 @@ func TestUpdaterApplyBadChecksumRefuses(t *testing.T) {
 	if len(*notified) != 0 {
 		t.Fatalf("refused update must not notify: %v", *notified)
 	}
+}
+
+// The 1.2.5 update failed on the server with "rename
+// /tmp/5gpn-update-*/5gpn-go /opt/5gpn/bin/5gpn-go: invalid
+// cross-device link": /tmp is a tmpfs, BinDir is on the root
+// filesystem, and os.Rename cannot cross them. This test puts
+// BinDir on a genuinely different filesystem than the /tmp
+// staging dir (no rename injection), so it fails for real if
+// the swap ever goes back to a bare os.Rename.
+func TestUpdaterApplyCrossDeviceRename(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHub(t, tarball, checksums, name)
+	root := crossDeviceDir(t, os.TempDir())
+	if root == "" {
+		t.Skip("no second filesystem available for a cross-device rename test")
+	}
+	binDir := filepath.Join(root, "bin")
+	backupDir := filepath.Join(root, "backups")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(binDir, "5gpn-go"), []byte("old-go\n"), 0o755)
+	os.WriteFile(filepath.Join(binDir, "5gpn-ctl"), []byte("old-ctl\n"), 0o755)
+	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	res, err := u.Apply(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Apply with a cross-device rename: %v", err)
+	}
+	if !strings.Contains(res, "v1.3.1") {
+		t.Fatalf("Apply result = %q", res)
+	}
+	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "new-go\n" {
+		t.Fatalf("5gpn-go = %q after update", got)
+	}
+	if got := readFile(t, filepath.Join(binDir, "5gpn-ctl")); got != "new-ctl\n" {
+		t.Fatalf("5gpn-ctl = %q after update", got)
+	}
+	if len(ctl.restarts) != 2 {
+		t.Fatalf("restarts = %v, want gateway + Bot", ctl.restarts)
+	}
+}
+
+// crossDeviceDir returns a fresh directory on a different
+// filesystem than base, or "" when none is available. /dev/shm
+// is a tmpfs on Linux, separate from /tmp.
+func crossDeviceDir(t *testing.T, base string) string {
+	t.Helper()
+	var baseSt syscall.Stat_t
+	if err := syscall.Stat(base, &baseSt); err != nil {
+		t.Fatal(err)
+	}
+	for _, cand := range []string{"/dev/shm", "/run/shm"} {
+		var st syscall.Stat_t
+		if err := syscall.Stat(cand, &st); err != nil {
+			continue
+		}
+		if st.Dev == baseSt.Dev {
+			continue
+		}
+		dir, err := os.MkdirTemp(cand, "5gpn-crossdev-*")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		return dir
+	}
+	return ""
 }
 
 func TestUpdaterRollback(t *testing.T) {
