@@ -271,20 +271,49 @@ confirm_line "域名" "$DOMAIN"
 # Domain pre-flight (5gpn-next style): it must resolve, and ideally
 # to this machine. The installer re-validates it; this is only an
 # early warning so a typo fails before the download and build.
+# Both network probes are hard-bounded (curl --max-time, `timeout`
+# on the resolver) so a slow network can never stall the install:
+# on a resolver timeout we cannot tell whether the domain resolves,
+# so we warn and continue (the installer re-validates DNS anyway)
+# instead of dying. A lookup that completes with no answer still
+# dies early — the domain has no A record yet. (CI run #696: the
+# unbounded getent hung the pty test for 40s+ on the runner.)
 PUBIP="$(curl -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
 RESOLVED=""
 LOOKUP_TRIED=0
+LOOKUP_TIMED_OUT=0
+LOOKUP_OUT="$(mktemp)"
 if command -v getent >/dev/null 2>&1; then
 	LOOKUP_TRIED=1
-	RESOLVED="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk 'NR==1{print $1}')"
+	if command -v timeout >/dev/null 2>&1; then
+		LOOKUP_RC=0
+		timeout 10 getent ahostsv4 "$DOMAIN" >"$LOOKUP_OUT" 2>/dev/null || LOOKUP_RC=$?
+		if [ "$LOOKUP_RC" = "124" ]; then
+			LOOKUP_TIMED_OUT=1
+		fi
+	else
+		getent ahostsv4 "$DOMAIN" >"$LOOKUP_OUT" 2>/dev/null || true
+	fi
+	RESOLVED="$(awk 'NR==1{print $1}' "$LOOKUP_OUT")"
 elif command -v dig >/dev/null 2>&1; then
 	LOOKUP_TRIED=1
-	RESOLVED="$(dig +short A "$DOMAIN" 2>/dev/null | head -1)"
+	if command -v timeout >/dev/null 2>&1; then
+		LOOKUP_RC=0
+		timeout 10 dig +short A "$DOMAIN" >"$LOOKUP_OUT" 2>/dev/null || LOOKUP_RC=$?
+		if [ "$LOOKUP_RC" = "124" ]; then
+			LOOKUP_TIMED_OUT=1
+		fi
+	else
+		dig +short A "$DOMAIN" >"$LOOKUP_OUT" 2>/dev/null || true
+	fi
+	RESOLVED="$(head -1 "$LOOKUP_OUT")"
 fi
-if [ "$LOOKUP_TRIED" = "1" ] && [ -z "$RESOLVED" ]; then
+rm -f "$LOOKUP_OUT"
+if [ "$LOOKUP_TIMED_OUT" = "1" ]; then
+	info "域名解析预检超时（解析器 10 秒无响应），跳过预检；安装器会再次验证域名解析"
+elif [ "$LOOKUP_TRIED" = "1" ] && [ -z "$RESOLVED" ]; then
 	die "域名 $DOMAIN 无法解析。请先添加 A 记录指向本机（Cloudflare 须用「仅 DNS / 灰云」）"
-fi
-if [ -n "$RESOLVED" ]; then
+elif [ -n "$RESOLVED" ]; then
 	if [ -n "$PUBIP" ] && [ "$RESOLVED" != "$PUBIP" ]; then
 		if [ "$NONINTERACTIVE" = "1" ]; then
 			info "警告：域名解析到 $RESOLVED，与本机公网 IP $PUBIP 不一致（Cloudflare 须关闭橙云代理，证书签发需要）；非交互模式，继续安装（安装器会再次验证域名解析）"
