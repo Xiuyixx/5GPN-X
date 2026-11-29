@@ -28,7 +28,21 @@
 
 ### 2. 首次安装
 
-把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装（五阶段：环境、依赖、证书、部署、收尾）：
+一键安装（推荐）：单条命令完成安装，不需要事先装 Go。脚本从 GitHub Release 下载预构建的 `5gpn-ctl` 做启动器并校验 SHA256，再把同版本的源码拉到 `/opt/5gpn-source`，随后由安装器自己装 Go 工具链、从源码构建 `5gpn-go` 并完成安装（五阶段：环境、依赖、证书、部署、收尾）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
+```
+
+按提示输入 DoT 域名。自动化安装请在 `sudo` 后提供 `DOMAIN`（可选 `EMAIL`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
+```
+
+脚本固定安装 Release `v1.2.1`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
+
+手动安装（备选）：把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
 
 ```bash
 git clone https://github.com/Xiuyixx/5GPN-X.git /opt/5gpn-source
@@ -43,7 +57,7 @@ sudo ./5gpn-ctl
 sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 ```
 
-安装器在服务器上从源码构建 `5gpn-go`、`5gpn-ctl` 与 `quic-proxy`（Go 工具链 1.23.12 由安装器安装，`go.mod` 要求 Go 1.23）。旧的一键管道 `curl .../install.sh | sudo bash` 已退役为安装入口，不要再用它安装。
+安装器在服务器上从源码构建 `5gpn-go`、`5gpn-ctl` 与 `quic-proxy`（Go 工具链 1.23.12 由安装器安装，`go.mod` 要求 Go 1.23）。旧的一键管道 `curl .../install.sh | sudo bash` 已退役为安装入口，不要再用它安装——上面的一键命令是新的 Go 时代安装器，与旧 Shell 安装器无关。
 
 - 安装日志：`/var/log/5gpn-install.log`
 - 源码目录：`/opt/5gpn-source`
