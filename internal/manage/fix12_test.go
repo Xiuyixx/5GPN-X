@@ -160,6 +160,9 @@ func TestFix12CustomRulePickedUpOnReload(t *testing.T) {
 		s.DefaultPath = ""
 		s.LockFile = filepath.Join(dir, "routing.lock")
 		s.CurrentExit = ""
+		// The builtin remote RULE-SET in DefaultRulesText must
+		// resolve offline, or SetRules fails on the fetch.
+		s.Client = fakeRulesetClient()
 		return s
 	}
 	// One store per process, both on the same files.
