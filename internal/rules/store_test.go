@@ -2,11 +2,48 @@ package rules
 
 import (
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// fakeRulesetRoundTripper serves a minimal valid rule list for the
+// one remote rule set the built-in defaults merge (the Speedtest
+// list), and 404s every other URL, so rule compilation never
+// touches the network. The built-in defaults always merge that
+// remote RULE-SET, so a nil store Client would fetch it over the
+// real network and every rule write would fail offline. No rules
+// test depends on the fetched content, so one canned domain
+// suffices — and an arbitrary remote URL must still fail, the way
+// it does with no network, so a user-added remote RULE-SET is
+// still rejected (TestStoreAddRuleSet pins this).
+type fakeRulesetRoundTripper struct{}
+
+func (fakeRulesetRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.String() == "https://clashios.app/static/rules/speedtest-domain-set.yaml" {
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("DOMAIN-SUFFIX,speedtest.net\n")),
+			Request:    req,
+		}, nil
+	}
+	return &http.Response{
+		Status:     "404 Not Found",
+		StatusCode: http.StatusNotFound,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("not found")),
+		Request:    req,
+	}, nil
+}
+
+func fakeRulesetClient() *http.Client {
+	return &http.Client{Transport: fakeRulesetRoundTripper{}}
+}
 
 // testStore builds a Store rooted at dir with a no-op Apply and a
 // fake exit set.
@@ -18,6 +55,7 @@ func testStore(t *testing.T, exits ...string) (*Store, string) {
 		DefaultPath:  filepath.Join(dir, "rules-default.conf"),
 		KeepPath:     filepath.Join(dir, "keep-categories"),
 		DirectPath:   filepath.Join(dir, "direct-categories"),
+		Client:       fakeRulesetClient(),
 		LockFile:     filepath.Join(dir, "lock", "5gpn-routing.lock"),
 		RulesetCache: filepath.Join(dir, "rulesets"),
 		CurrentExit:  "", // no FINAL synthesis
