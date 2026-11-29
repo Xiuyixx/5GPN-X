@@ -296,3 +296,35 @@ func TestInstallScriptPtyFlow(t *testing.T) {
 	}
 	t.Logf("pty install test passed:\n%s", out)
 }
+
+// TestPtyReadFromTtyMinimal isolates the exact step that stalls on the
+// GitHub runner (CI #696/#698): after the domain is typed, install.sh
+// never prints the ✓ confirmation. It drives a minimal script through
+// the same pty + sudo path (testdata/pty_minimal_test.py), doing the
+// same read + grep validation + tr lowercasing as the domain loop, so
+// the CI log shows which step blocks. If this passes on CI, the
+// read/sudo/pty path works and the stall is specific to install.sh;
+// if it fails, the read itself is the problem.
+func TestPtyReadFromTtyMinimal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pty minimal test needs Linux /dev/ptmx")
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("pty minimal test needs python3")
+	}
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	minTest := filepath.Join(root, "internal", "install", "testdata", "pty_minimal_test.py")
+	cmd := exec.Command(py, minTest)
+	out, err := cmd.CombinedOutput()
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 42 {
+		t.Skipf("pty minimal test skipped: %s", strings.TrimSpace(string(out)))
+	}
+	if err != nil {
+		t.Fatalf("pty minimal test failed: %v\n%s", err, out)
+	}
+	t.Logf("pty minimal test passed:\n%s", out)
+}
