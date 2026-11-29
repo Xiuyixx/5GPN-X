@@ -92,29 +92,10 @@ download() {
 # marker on its own line. The prompt text and the typed input never
 # share a line, so on a small phone screen it is always clear where
 # you are and what to type. All prompt output goes to stderr (the
-# terminal even when piped); only the collected value is printed on
-# stdout, so it can be captured with $(...). Secrets are silenced
-# with stty, not with the read builtin's silent flag: echo is
-# disabled before the read and restored after, and the EXIT trap
-# restores it on every exit path.
-
-# restore_echo: re-enable terminal echo (used while reading the Bot
-# token). Installed on EXIT so a Ctrl+C or error during the silent
-# read never leaves the terminal without echo.
-restore_echo() {
-	tty_stty echo
-}
-
-# tty_stty <args>: run stty on /dev/tty, silently doing nothing when
-# there is no terminal. The subshell keeps a failed /dev/tty open
-# from ever printing an error: the redirect is attempted only after
-# stderr is already /dev/null inside the subshell. (A plain
-# `stty ... </dev/tty 2>/dev/null` does NOT suppress it — the open
-# fails before the 2>/dev/null takes effect.)
-tty_stty() {
-	( stty "$@" </dev/tty ) 2>/dev/null || true
-}
-trap restore_echo EXIT
+# terminal even when piped). Every answer is read visibly (echo on),
+# including the Bot token, so a typo can be spotted while typing;
+# only the confirmation and summary mask the token
+# ("已填写（已隐藏）"), never its value.
 
 # prompt_block <step> <total> <title> <detail>
 #   Prints one question block on the terminal (stderr).
@@ -125,27 +106,18 @@ prompt_block() {
 	printf '>\n' >&2
 }
 
-# read_line [silent]
-#   Reads one line from /dev/tty (plain read, no -p). With "silent",
-#   terminal echo is disabled with stty (not the read builtin's
-#   silent flag) and restored afterwards; echo is also restored by
-#   the EXIT trap. The value is returned in READ_LINE_VALUE, NOT on
-#   stdout: reading from /dev/tty inside a command-substitution
-#   subshell blocks forever under sudo's use_pty on the GitHub
-#   runner (CI #696/#698/#700/#702 — a direct read in the main
-#   shell works, a substitution-wrapped read never returns), so
-#   callers must call this as a plain statement and read
-#   READ_LINE_VALUE, never capture it with $(...).
+# read_line
+#   Reads one line from /dev/tty (plain read, no -p), always with
+#   echo on so the typed value is visible. The value is returned in
+#   READ_LINE_VALUE, NOT on stdout: reading from /dev/tty inside a
+#   command-substitution subshell blocks forever under sudo's
+#   use_pty on the GitHub runner (CI #696/#698/#700/#702 — a direct
+#   read in the main shell works, a substitution-wrapped read never
+#   returns), so callers must call this as a plain statement and
+#   read READ_LINE_VALUE, never capture it with $(...).
 read_line() {
 	local val=""
-	if [ "${1:-}" = "silent" ]; then
-		tty_stty -echo
-		read -r val </dev/tty || true
-		tty_stty echo
-		printf '\n' >&2
-	else
-		read -r val </dev/tty || true
-	fi
+	read -r val </dev/tty || true
 	READ_LINE_VALUE="$val"
 }
 
@@ -192,7 +164,7 @@ ask_block() {
 		return 0
 	fi
 	prompt_block "$step" "$total" "$title" "$detail"
-	read_line "$silent"
+	read_line
 	val="$READ_LINE_VALUE"
 	confirm_line "$title" "${val:-$default}" "$empty_note" "$silent"
 	ASK_BLOCK_VALUE="${val:-$default}"
@@ -244,7 +216,7 @@ fi
 # only the environment is used. Collected here (reading /dev/tty),
 # not in the installer: the installer's stdin is this script when
 # piped in, so it could never prompt.
-info "5GPN-X 一键安装：下面逐项问你 5 个安装信息（可留空的项会注明；Ctrl+C 随时退出）"
+info "5GPN-X 一键安装：下面逐项问你 4 个安装信息（可留空的项会注明；Ctrl+C 随时退出）"
 
 # DOMAIN is required. Re-prompt until a plausible domain is entered
 # (the installer re-validates it against DNS afterwards). A bad
@@ -257,7 +229,7 @@ while :; do
 		if [ "$NONINTERACTIVE" = "1" ]; then
 			die "DOMAIN is not set; run interactively or re-run with DOMAIN set, e.g.: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo DOMAIN=dns.example.com bash"
 		fi
-		prompt_block 1 5 "网关域名" "需已 A 记录指向本机（必填）"
+		prompt_block 1 4 "网关域名" "需已 A 记录指向本机（必填）"
 		read_line
 		DOMAIN="$READ_LINE_VALUE"
 		if [ -z "$DOMAIN" ]; then
@@ -347,15 +319,13 @@ else
 	info "本机无 getent/dig，跳过域名解析预检；安装器会再次验证"
 fi
 
-ask_block 2 5 EMAIL "证书邮箱" "用于接收证书到期提醒（可留空）" "" "" "将用 admin@$DOMAIN"
+ask_block 2 4 EMAIL "证书邮箱" "用于接收证书到期提醒（可留空）" "" "" "将用 admin@$DOMAIN"
 EMAIL="$ASK_BLOCK_VALUE"
 
-ask_block 3 5 PGW_NODE "落地节点链接" "装完后将添加为 node1 出口（可留空，装完后也可在 Bot 里添加）" "" "" ""
-PGW_NODE="$ASK_BLOCK_VALUE"
-
-# The Bot token is a secret: read it silently (stty, never echoed)
-# and never print it — only a masked confirmation.
-ask_block 4 5 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过；输入时不显示）" "" "silent" "将跳过 Bot 配置"
+# The Bot token is read visibly (echo on, so a typo can be spotted)
+# but never printed in a confirmation or the summary — only a
+# masked "已填写（已隐藏）".
+ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过；输入时会显示，请核对）" "" "silent" "将跳过 Bot 配置"
 TG_BOT_TOKEN="$ASK_BLOCK_VALUE"
 
 # The admin ID is the Bot's allow-list: without it the Bot answers
@@ -366,7 +336,7 @@ TG_BOT_TOKEN="$ASK_BLOCK_VALUE"
 TG_ADMIN_IDS=""
 if [ -n "$TG_BOT_TOKEN" ]; then
 	if [ "$NONINTERACTIVE" = "1" ]; then
-		ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "你的 Telegram 数字 ID（不是用户名）" "" "" ""
+		ask_block 4 4 TG_ADMIN_IDS "Telegram 管理员 ID" "你的 Telegram 数字 ID（不是用户名）" "" "" ""
 		TG_ADMIN_IDS="$ASK_BLOCK_VALUE"
 		if [ -z "$TG_ADMIN_IDS" ]; then
 			info "未填写管理员 ID，Bot 不会响应任何人，已跳过 Bot 配置"
@@ -376,7 +346,7 @@ if [ -n "$TG_BOT_TOKEN" ]; then
 		ADMIN_DETAIL="你的 Telegram 数字 ID（不是用户名）。获取方法：给 @userinfobot 发 /id，或问 @getmyid_bot"
 		ADMIN_EXPLAINED=0
 		while :; do
-			ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "$ADMIN_DETAIL"
+			ask_block 4 4 TG_ADMIN_IDS "Telegram 管理员 ID" "$ADMIN_DETAIL"
 			TG_ADMIN_IDS="$ASK_BLOCK_VALUE"
 			[ -n "$TG_ADMIN_IDS" ] && break
 			if [ "$ADMIN_EXPLAINED" = "0" ]; then
@@ -410,11 +380,6 @@ if [ "$NONINTERACTIVE" = "0" ]; then
 	else
 		printf '  证书邮箱：未填（将用 admin@%s）\n' "$DOMAIN" >&2
 	fi
-	if [ -n "$PGW_NODE" ]; then
-		printf '  落地节点：%s\n' "$PGW_NODE" >&2
-	else
-		printf '  落地节点：未填\n' >&2
-	fi
 	if [ -n "$TG_BOT_TOKEN" ]; then
 		printf '  Bot Token：已填写（已隐藏）\n' >&2
 		printf '  管理员 ID：%s\n' "$TG_ADMIN_IDS" >&2
@@ -431,7 +396,7 @@ WORK="$(mktemp -d /tmp/5gpn-install-XXXXXX)"
 cleanup() {
 	rm -rf "$WORK"
 }
-trap 'cleanup; restore_echo' EXIT
+trap cleanup EXIT
 
 # --- Source tree ----------------------------------------------------------
 # The installer builds 5gpn-go (and re-builds 5gpn-ctl) from the
@@ -494,12 +459,14 @@ tar -xzf "$WORK/$TARBALL" -C "$WORK" || die "could not extract $TARBALL"
 
 # --- Run the installer ----------------------------------------------------
 info "starting the 5GPN-X installer (version $VERSION, commit $COMMIT)"
-# DOMAIN / EMAIL / PGW_NODE / TG_BOT_TOKEN / TG_ADMIN_IDS pass
-# through from this script's environment (collected above, or set
-# by the caller); PGW_COMMIT pins the installed-commit marker to
-# the release the source tree and the bootstrap binary came from.
-# The token is passed by environment, never on the command line
-# (so it does not show in the process list).
+# DOMAIN / EMAIL / TG_BOT_TOKEN / TG_ADMIN_IDS pass through from
+# this script's environment (collected above, or set by the
+# caller). PGW_NODE is passed through too, but only from the
+# environment now — there is no landing-node prompt; exits are
+# added later in the Bot. PGW_COMMIT pins the installed-commit
+# marker to the release the source tree and the bootstrap binary
+# came from. The token is passed by environment, never on the
+# command line (so it does not show in the process list).
 # (RC is captured with || so `set -e` does not exit before the
 # failure message below can print.)
 RC=0
