@@ -3,7 +3,7 @@
 服务器端透明代理网关：客户端无需安装代理软件，通过加密 DNS 和服务端分流访问网络。
 
 - 默认透明代理客户端网段：`172.22.0.0/16`
-- 项目版本：**1.2.1**（见 [CHANGELOG](CHANGELOG.md)）
+- 项目版本：**1.2.2**（见 [CHANGELOG](CHANGELOG.md)）
 
 > 当前架构：全量 Go 实现，单模块单二进制部署。Go 网关直接接管入站流量（TCP/QUIC），sing-box 只做每出口一个 SOCKS5 协议桥，不用 TUN、不用 mihomo；管理层与安装器全部是 Go（`cmd/5gpn-ctl`、`cmd/5gpn-go`、`internal/`）。旧 `install.sh`、`go-install.sh`、`lib/` 与 `scripts/` 已随 M14 移除；安装入口为 Go `5gpn-ctl`。Web 面板和广告拦截不属于本次 Go 重构范围。
 - 支持：Ubuntu 20.04+、Debian 11+、RHEL 系 8+、Fedora 39+；`amd64` / `arm64`
@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
 ```
 
-脚本固定安装 Release `v1.2.1`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
+脚本固定安装 Release `v1.2.2`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
 
 手动安装（备选）：把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
 
