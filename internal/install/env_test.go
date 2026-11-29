@@ -75,6 +75,41 @@ func TestFromEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestFromEnvNodeURI(t *testing.T) {
+	env := mustEnv(t, map[string]string{
+		"DOMAIN":   "dns.example.com",
+		"PGW_NODE": "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@10.0.0.1:8388#Tokyo",
+	})
+	if env.NodeURI != "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@10.0.0.1:8388#Tokyo" {
+		t.Fatalf("NodeURI = %q", env.NodeURI)
+	}
+	if err := env.Validate(); err != nil {
+		t.Errorf("Validate() = %v", err)
+	}
+}
+
+// TestValidateDomainAfterPrompt: the DOMAIN check moved out of the
+// early validation so the interactive prompt can fill it in
+// (Install enforces DOMAIN after collectParams). Validate() still
+// rejects an empty DOMAIN; ValidateOptions() (the early check) does
+// not, and ValidateDomain() is the post-prompt enforcement.
+func TestValidateDomainAfterPrompt(t *testing.T) {
+	env := mustEnv(t, map[string]string{})
+	if err := env.Validate(); err == nil || !strings.Contains(err.Error(), "DOMAIN is required") {
+		t.Errorf("Validate() without DOMAIN = %v, want the DOMAIN-required error", err)
+	}
+	if err := env.ValidateOptions(); err != nil {
+		t.Errorf("ValidateOptions() without DOMAIN = %v, want nil (DOMAIN is enforced after the prompt)", err)
+	}
+	if err := env.ValidateDomain(); err == nil || !strings.Contains(err.Error(), "DOMAIN is required") {
+		t.Errorf("ValidateDomain() without DOMAIN = %v, want the DOMAIN-required error", err)
+	}
+	env.Domain = "dns.example.com"
+	if err := env.ValidateDomain(); err != nil {
+		t.Errorf("ValidateDomain() with DOMAIN = %v, want nil", err)
+	}
+}
+
 func TestFromEnvValidationErrors(t *testing.T) {
 	cases := []struct {
 		name string
