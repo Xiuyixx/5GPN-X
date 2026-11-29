@@ -56,7 +56,7 @@ set -euo pipefail
 # installed-commit marker the installer writes always matches what
 # was built. Do NOT follow "latest": the self-update backend keys
 # off tags, and latest can move under the user.
-VERSION="1.2.1"
+VERSION="1.2.2"
 COMMIT="ef69352e31e52786f5135a826787cbbe810ed291"
 REPO="Xiuyixx/5GPN-X"
 
@@ -407,7 +407,20 @@ if [ -f "$SRC_DIR/go.mod" ]; then
 		if [ "$HEAD" = "$COMMIT" ]; then
 			info "source tree already at $COMMIT; reusing $SRC_DIR"
 		else
-			die "source directory $SRC_DIR exists but is at commit ${HEAD:-unknown}, not the pinned release commit $COMMIT; remove it (or set PGW_SRC_DIR to another path) and re-run"
+			# A leftover source tree (e.g. from a manual install
+			# of main) sits at another commit: bring it to the
+			# pinned release commit instead of refusing. A dirty
+			# tree is left alone — it may hold local work.
+			if [ -n "$(git -C "$SRC_DIR" status --porcelain 2>/dev/null)" ]; then
+				die "source directory $SRC_DIR has uncommitted changes; commit or remove it (or set PGW_SRC_DIR to another path) and re-run"
+			fi
+			info "source tree at ${HEAD:-unknown}; updating to pinned release commit $COMMIT"
+			git -C "$SRC_DIR" fetch --quiet --depth 1 origin "refs/tags/v$VERSION" 2>/dev/null \
+				|| git -C "$SRC_DIR" fetch --quiet origin "refs/tags/v$VERSION" \
+				|| die "could not fetch the pinned release tag v$VERSION"
+			git -C "$SRC_DIR" checkout --quiet "$COMMIT" \
+				|| die "could not check out the pinned release commit $COMMIT; remove $SRC_DIR and re-run"
+			info "source tree updated to $COMMIT"
 		fi
 	else
 		die "source directory $SRC_DIR exists but is not a git checkout at the pinned release commit $COMMIT; remove it (or set PGW_SRC_DIR to another path) and re-run"
