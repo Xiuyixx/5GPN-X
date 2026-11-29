@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,37 @@ import (
 )
 
 var errTestReload = errors.New("reload failed (test)")
+
+// fakeRulesetRoundTripper serves a minimal valid rule list for the
+// one remote rule set the built-in defaults merge (the Speedtest
+// list), and 404s every other URL, so rule compilation never
+// touches the network. No bot test depends on the fetched content,
+// so one canned domain suffices — and an arbitrary remote URL must
+// still fail, the way it does with no network.
+type fakeRulesetRoundTripper struct{}
+
+func (fakeRulesetRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.String() == "https://clashios.app/static/rules/speedtest-domain-set.yaml" {
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("DOMAIN-SUFFIX,speedtest.net\n")),
+			Request:    req,
+		}, nil
+	}
+	return &http.Response{
+		Status:     "404 Not Found",
+		StatusCode: http.StatusNotFound,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("not found")),
+		Request:    req,
+	}, nil
+}
+
+func fakeRulesetClient() *http.Client {
+	return &http.Client{Transport: fakeRulesetRoundTripper{}}
+}
 
 // fix12: the 02:29 AI-app split bug. The Bot wrote app targets and
 // rules into the shared files but never signalled the gateway, so
@@ -34,6 +66,9 @@ func newFix12LiveOps(t *testing.T, dir string) (*Ops, *rules.Store, *int) {
 	store.RulesPath = filepath.Join(dir, "rules.conf")
 	store.DefaultPath = ""
 	store.LockFile = filepath.Join(dir, "routing.lock")
+	// The builtin remote RULE-SET in DefaultRulesText must resolve
+	// offline, or every SetRules/AddRuleSet fails on the fetch.
+	store.Client = fakeRulesetClient()
 	var reloads int
 	ops := NewLiveOps(LiveOpsOptions{
 		Manager:       m,
