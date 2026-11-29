@@ -20,7 +20,7 @@
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
 ```
 
-按提示输入安装信息：**网关域名**（必填，需已 A 记录指向本机；脚本先校验解析，解析到别的 IP 时会问是否继续）、**证书邮箱**（可留空，用于接收证书到期提醒）、**落地节点链接**（可留空，装完后也可在 Bot 里添加；填了会加为 `node1` 出口，默认出口仍为本机直出）、**Telegram Bot Token**（可留空，输入时不回显）与**你的 Telegram 数字 ID**（只有填了 Bot Token 时才问，多个用英文逗号分隔）。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
+按提示输入安装信息：每个问题都是一块独立内容（步骤编号、说明、`>` 输入标记各占一行），每答一项都会确认一次，留空的可选项会明确显示“未填”，最后显示汇总、按回车开始安装：**网关域名**（必填，需已 A 记录指向本机；脚本先校验解析，解析到别的 IP 时会问是否继续）、**证书邮箱**（可留空，用于接收证书到期提醒；不填则用 `admin@域名`）、**落地节点链接**（可留空，装完后也可在 Bot 里添加；填了会加为 `node1` 出口，默认出口仍为本机直出）、**Telegram Bot Token**（可留空，输入时不显示，只显示“已填写（已隐藏）”）与**你的 Telegram 数字 ID**（只有填了 Bot Token 时才问，多个用英文逗号分隔；这是你的 Telegram 数字 ID，不是用户名，给 @userinfobot 发 `/id` 即可获取。填了 Token 但没填 ID 时会重新问，并明确问你是否确认跳过 Bot 配置）。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
 
 无交互环境请在 `sudo` 后预先提供至少 `DOMAIN`（可选 `EMAIL`、`PGW_NODE`、`TG_BOT_TOKEN`、`TG_ADMIN_IDS`；或设 `FGPN_NONINTERACTIVE=1` 跳过所有提问）：
 
