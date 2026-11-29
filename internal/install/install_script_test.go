@@ -328,3 +328,33 @@ func TestPtyReadFromTtyMinimal(t *testing.T) {
 	}
 	t.Logf("pty minimal test passed:\n%s", out)
 }
+
+// TestPtyReadFromTtyMinimal2 isolates the next suspect after the first
+// minimal test passed on CI (#700): the exact domain-loop shape —
+// read_line as a function called in command substitution, prompt_block
+// before it, confirm_line after it, and the trap + stty helpers.
+// If this fails on CI while the first minimal test passes, the stall
+// is in the function / $(...) / trap / confirm_line shape.
+func TestPtyReadFromTtyMinimal2(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("pty minimal2 test needs Linux /dev/ptmx")
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("pty minimal2 test needs python3")
+	}
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	minTest := filepath.Join(root, "internal", "install", "testdata", "pty_minimal2_test.py")
+	cmd := exec.Command(py, minTest)
+	out, err := cmd.CombinedOutput()
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 42 {
+		t.Skipf("pty minimal2 test skipped: %s", strings.TrimSpace(string(out)))
+	}
+	if err != nil {
+		t.Fatalf("pty minimal2 test failed: %v\n%s", err, out)
+	}
+	t.Logf("pty minimal2 test passed:\n%s", out)
+}
