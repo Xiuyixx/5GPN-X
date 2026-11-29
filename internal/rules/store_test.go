@@ -183,6 +183,34 @@ func TestStoreSetRulesRejectsLegacyCategory(t *testing.T) {
 	}
 }
 
+// TestStoreCompileTableWithoutRulesFile pins the 2026-11-29
+// outage: a fresh install that never wrote a custom rule has no
+// rules.conf, and CompileTable must still succeed (defaults +
+// a FINAL synthesised from the current exit). The old os.Stat
+// gate failed every SIGHUP reload on such a host ("no rules
+// yet"), so an exit added through the Bot never took effect
+// until a full gateway restart — and the gateway dropped the
+// new exit's traffic fail-closed in the meantime.
+func TestStoreCompileTableWithoutRulesFile(t *testing.T) {
+	s, dir := testStore(t, "WTT")
+	// Never write the rules file: RulesPath must not exist.
+	if _, err := os.Stat(s.RulesPath); !os.IsNotExist(err) {
+		t.Fatalf("setup: rules file unexpectedly exists: %v", err)
+	}
+	exitFile := filepath.Join(dir, "current-exit")
+	if err := os.WriteFile(exitFile, []byte("WTT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.CurrentExit = exitFile
+	table, _, err := s.CompileTable()
+	if err != nil {
+		t.Fatalf("CompileTable without a rules file: %v", err)
+	}
+	if table.Final != "proxy:WTT" {
+		t.Fatalf("table.Final = %q, want proxy:WTT", table.Final)
+	}
+}
+
 func TestStoreAddRulePrepends(t *testing.T) {
 	s, _ := testStore(t, "WTT")
 	if err := s.SetRules([]string{"DOMAIN-SUFFIX,example.com,proxy:WTT"}); err != nil {

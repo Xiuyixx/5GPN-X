@@ -354,13 +354,20 @@ func (s *Store) exitExists(name string) bool {
 // line exists, and resolves the table into a Model. It returns both
 // the resolved table (the single source of truth for live decisions,
 // D21) and the compiled model.
+//
+// A missing rules file is a legitimate state, not an error: a fresh
+// install that never wrote a custom rule has no rules.conf, and
+// the table is still well-defined (built-in defaults + a FINAL
+// synthesised from the current exit). Requiring the file here used
+// to fail every SIGHUP reload on such a host ("no rules yet"),
+// so an exit added through the Bot never took effect until a full
+// gateway restart — the reload died before it could bring the new
+// exit's bridge up, and the gateway dropped the exit's traffic
+// fail-closed (2026-11-29: HKBN-WTT, 10766 drops in 30 minutes).
 func (s *Store) CompileTable() (*Table, *Model, error) {
 	lines, err := s.effectiveLines()
 	if err != nil {
 		return nil, nil, err
-	}
-	if _, err := os.Stat(s.RulesPath); err != nil {
-		return nil, nil, fmt.Errorf("no rules yet: use SetRules or ImportRules first")
 	}
 	// Synthesise FINAL from the current concrete exit (regen_smart).
 	hasFinal := false

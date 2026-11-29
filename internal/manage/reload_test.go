@@ -191,3 +191,44 @@ func TestManagerReloadBringsUpNamedExit(t *testing.T) {
 		t.Fatalf("after Reload: Decision = %+v, want FINAL node1", d)
 	}
 }
+
+func TestManagerReloadWithoutRulesFile(t *testing.T) {
+	// 2026-11-29 outage: a fresh install that never wrote a
+	// custom rule has no rules.conf, and every SIGHUP reload
+	// failed in CompileTable ("no rules yet") — so an exit added
+	// through the Bot never took effect until a full gateway
+	// restart, and the gateway dropped the new exit's traffic
+	// fail-closed (HKBN-WTT, 10766 drops in 30 minutes). The
+	// reload must succeed with defaults + a synthesised FINAL,
+	// and must bring the new default's bridge up in this process.
+	tree := newD21Tree(t, "local")
+	m := tree.mgr
+	m.SetRulesStore(tree.store)
+	// Simulate the fresh install: the rules file does not exist.
+	if err := os.Remove(tree.store.RulesPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RefreshRules(); err != nil {
+		t.Fatalf("RefreshRules without a rules file: %v", err)
+	}
+	// Another process (the Bot) adds a named exit and switches
+	// the default to it; the reload it triggers must succeed.
+	if _, err := m.AddExitURI("node1", testSSURI); err != nil {
+		t.Fatal(err)
+	}
+	tree.store.ExitExists = func(name string) bool { return name == "node1" }
+	eng := &mockEngine{}
+	m.SetExitEngine(eng)
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("node1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload without a rules file: %v", err)
+	}
+	if len(eng.ups) != 1 || eng.ups[0] != "node1" {
+		t.Fatalf("engine ups after Reload to node1 = %v, want [node1]", eng.ups)
+	}
+	if d := m.Decision("", "unmatched.example"); d.Action != "node1" || d.Rule != "FINAL" {
+		t.Fatalf("after Reload: Decision(unmatched) = %+v, want FINAL node1", d)
+	}
+}
