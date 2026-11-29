@@ -137,8 +137,11 @@ func (m *Manager) MonitorSettings() (alertAfter, cooldownMin int, disabled bool)
 // applied in memory. The Bot process has no monitor wired, and
 // its edits are exactly what must survive: they are written here,
 // and the gateway applies them on its next SIGHUP reload
-// (Reload / reloadMonitorSettingsLocked). With a monitor wired in
-// this process the live values change immediately as well.
+// (Reload / reloadMonitorSettingsLocked) — the Bot triggers that
+// reload right after writing (bot.LiveOps SetMonitorAlerts), so
+// the change takes effect immediately instead of waiting for an
+// unrelated reload. With a monitor wired in this process the live
+// values change immediately as well.
 func (m *Manager) SetMonitorAlerts(alertAfter, cooldownMin int, disabled *bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
