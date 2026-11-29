@@ -39,6 +39,10 @@ type Env struct {
 	Domain string
 	// Email is EMAIL (ACME contact; "" means admin@<domain>).
 	Email string
+	// NodeURI is PGW_NODE (an initial landing-node proxy URI,
+	// e.g. ss://...; "" means no node at install time — one can
+	// be added later in the Bot).
+	NodeURI string
 	// RemoteDNS / LocalDNS are REMOTE_DNS / LOCAL_DNS (comma or
 	// space separated upstreams; empty means the defaults).
 	RemoteDNS []string
@@ -87,13 +91,32 @@ func (e Env) EmailOrDefault() string {
 	return "admin@" + e.Domain
 }
 
-// Validate reports a missing DOMAIN and malformed numeric values.
-// DOMAIN is required for a fresh install (the shell prompted
-// interactively; non-interactive installs fail without it).
+// Validate reports a missing DOMAIN and malformed option values.
+// DOMAIN is required for a fresh install; non-interactive installs
+// fail without it. The interactive prompt fills it in first —
+// Installer.Install enforces DOMAIN after collectParams, not
+// here — so this stays the full check for callers that need it.
 func (e Env) Validate() error {
+	if err := e.ValidateDomain(); err != nil {
+		return err
+	}
+	return e.ValidateOptions()
+}
+
+// ValidateDomain reports a missing DOMAIN.
+func (e Env) ValidateDomain() error {
 	if e.Domain == "" {
 		return fmt.Errorf("DOMAIN is required: set the DOMAIN environment variable to your fully-qualified domain")
 	}
+	return nil
+}
+
+// ValidateOptions reports malformed install option values
+// (firewall mode, tuning). It does not check DOMAIN: Install
+// enforces DOMAIN after the parameter-collection prompt has had
+// its chance to fill it in, so an interactive run is not rejected
+// before it can ask.
+func (e Env) ValidateOptions() error {
 	switch e.FirewallMode {
 	case "", "preserve", "auto", "managed":
 	default:
@@ -124,6 +147,7 @@ func FromEnv(lookup lookupFunc) (Env, error) {
 	env := Env{
 		Domain:       get("DOMAIN"),
 		Email:        get("EMAIL"),
+		NodeURI:      get("PGW_NODE"),
 		LowMem:       get("LOWMEM"),
 		TgBotToken:   get("TG_BOT_TOKEN"),
 		TgAdminIDs:   get("TG_ADMIN_IDS"),
