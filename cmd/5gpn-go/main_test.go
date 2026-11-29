@@ -355,6 +355,64 @@ func TestNilOnCancel(t *testing.T) {
 	}
 }
 
+// seedDomesticCache writes minimal valid domestic rule sets
+// (cn-domain + geoip:cn) into dir, the same files the other
+// hermetic tests seed. Enough for the gateway startup hook
+// (refreshBuiltinSets) to load the sets from cache instead of
+// reporting "not ready" and trying a network refresh.
+func seedDomesticCache(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cn-domain.list"), []byte("example.cn\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geoip_cn.list"), []byte("10.0.0.0/8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// runAllManager builds a Manager over temp-dir paths with cfg
+// saved to disk, and seeds a minimal domestic ruleset cache
+// (PGW_RULESET_CACHE) for the gateway startup hook.
+//
+// runAllContext otherwise reads the production current-exit
+// file (/opt/5gpn/etc/current-exit) and — through the config —
+// binds the production listeners (:80/:443, QUIC UDP :443),
+// which a non-root CI runner cannot do. The config must
+// therefore carry loopback ephemeral listeners (HTTP, TLS and
+// QUIC); DoT stays unset so DNS is skipped.
+func runAllManager(t *testing.T, cfg config.Config) *manage.Manager {
+	t.Helper()
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(dir, "rulesets")
+	seedDomesticCache(t, cacheDir)
+	t.Setenv("PGW_RULESET_CACHE", cacheDir)
+	cfgPath := filepath.Join(confDir, "5gpn-go.json")
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manage.Open(manage.Paths{
+		Config:   cfgPath,
+		ExitsDir: filepath.Join(dir, "exits"),
+		Legacy: migrate.Paths{
+			ConfDir:      confDir,
+			ExitsDir:     filepath.Join(dir, "exits"),
+			Rules:        filepath.Join(dir, "rules.conf"),
+			WireGuardDir: filepath.Join(dir, "wg"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("manage.Open: %v", err)
+	}
+	return m
+}
+
 // TestRunAllCleanShutdownReturnsNil is the end-to-end half of N7
 // item 1: a gateway-only run stopped by cancelling its context (the
 // SIGINT/SIGTERM path — runAll builds the same context from signals)
@@ -363,8 +421,9 @@ func TestNilOnCancel(t *testing.T) {
 // Failed.
 func TestRunAllCleanShutdownReturnsNil(t *testing.T) {
 	cfg := config.Default()
-	cfg.Gateway = config.GatewayConfig{HTTPListen: "127.0.0.1:0"}
-	m := manage.New(cfg, "")
+	cfg.Gateway = config.GatewayConfig{HTTPListen: "127.0.0.1:0", TLSListen: "127.0.0.1:0"}
+	cfg.QUIC.Listen = "127.0.0.1:0"
+	m := runAllManager(t, cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
@@ -406,9 +465,10 @@ func TestRunAllDoesNotStartBotPoll(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.Gateway = config.GatewayConfig{HTTPListen: "127.0.0.1:0", TLSListen: "127.0.0.1:0"}
+	cfg.QUIC.Listen = "127.0.0.1:0"
 	cfg.Bot.Token = "123456:ABC-def"
 	cfg.Bot.Admins = []int64{111}
-	m := manage.New(cfg, "")
+	m := runAllManager(t, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
