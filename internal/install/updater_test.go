@@ -1,0 +1,317 @@
+package install
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Xiuyixx/5GPN-X/internal/service"
+)
+
+// fakeSystemctl records restarts and answers Status from a fixed
+// state; every other method is a no-op success.
+type fakeUpdaterSystemctl struct {
+	restarts []string
+	status   string
+}
+
+func (f *fakeUpdaterSystemctl) DaemonReload(ctx context.Context) error { return nil }
+func (f *fakeUpdaterSystemctl) Enable(ctx context.Context, unit string, now bool) error {
+	return nil
+}
+func (f *fakeUpdaterSystemctl) Disable(ctx context.Context, unit string, now bool) error {
+	return nil
+}
+func (f *fakeUpdaterSystemctl) Start(ctx context.Context, unit string) error { return nil }
+func (f *fakeUpdaterSystemctl) Stop(ctx context.Context, unit string) error  { return nil }
+func (f *fakeUpdaterSystemctl) Restart(ctx context.Context, unit string) error {
+	f.restarts = append(f.restarts, unit)
+	return nil
+}
+func (f *fakeUpdaterSystemctl) Reload(ctx context.Context, unit string) error { return nil }
+func (f *fakeUpdaterSystemctl) Status(ctx context.Context, unit string) string {
+	if f.status == "" {
+		return "active"
+	}
+	return f.status
+}
+func (f *fakeUpdaterSystemctl) UnitFileExists(ctx context.Context, unit string) bool { return true }
+
+var _ service.Systemctl = (*fakeUpdaterSystemctl)(nil)
+
+// makeReleaseTarball builds a tar.gz with 5gpn-go/5gpn-ctl
+// contents and the matching sha256sum-format checksums line.
+func makeReleaseTarball(t *testing.T, goContent, ctlContent string) (tarball []byte, checksums string, name string) {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range []struct {
+		name, body string
+	}{
+		{"5gpn-go", goContent},
+		{"5gpn-ctl", ctlContent},
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o755, Size: int64(len(e.body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	name, _ = assetNames("v1.3.1")
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), hex.EncodeToString(sum[:]) + "  " + name + "\n", name
+}
+
+// fakeGitHub serves one release (v1.3.1) with the tarball and
+// checksums as assets.
+func fakeGitHub(t *testing.T, tarball []byte, checksums, tarballName string) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/Xiuyixx/5GPN-X/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"tag_name":"v1.3.1","body":"test release","assets":[
+			{"name":%q,"browser_download_url":%q},
+			{"name":%q,"browser_download_url":%q}]}`,
+			tarballName, srv.URL+"/dl/"+tarballName,
+			"5gpn-x-1.3.1-checksums.txt", srv.URL+"/dl/5gpn-x-1.3.1-checksums.txt")
+	})
+	mux.HandleFunc("/dl/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".tar.gz") {
+			w.Write(tarball)
+			return
+		}
+		fmt.Fprint(w, checksums)
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func testUpdaterEnv(t *testing.T) (binDir, backupDir string) {
+	t.Helper()
+	root := t.TempDir()
+	binDir = filepath.Join(root, "bin")
+	backupDir = filepath.Join(root, "backups")
+	os.MkdirAll(binDir, 0o755)
+	os.WriteFile(filepath.Join(binDir, "5gpn-go"), []byte("old-go\n"), 0o755)
+	os.WriteFile(filepath.Join(binDir, "5gpn-ctl"), []byte("old-ctl\n"), 0o755)
+	return binDir, backupDir
+}
+
+func newTestUpdater(t *testing.T, srv *httptest.Server, binDir, backupDir string, healthy func() error) (*Updater, *fakeUpdaterSystemctl, *[]string) {
+	t.Helper()
+	ctl := &fakeUpdaterSystemctl{}
+	var notified []string
+	u := NewUpdater(UpdaterConfig{
+		Repo:           "Xiuyixx/5GPN-X",
+		APIBase:        srv.URL,
+		CurrentVersion: "1.3.0",
+		BinDir:         binDir,
+		BackupDir:      backupDir,
+		Systemctl:      ctl,
+		HealthCheck: func(ctx context.Context) error {
+			if healthy != nil {
+				return healthy()
+			}
+			return nil
+		},
+		HealthTimeout: 50 * time.Millisecond,
+		Notify:        func(msg string) { notified = append(notified, msg) },
+	})
+	return u, ctl, &notified
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestUpdaterHasUpdate(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHub(t, tarball, checksums, name)
+	binDir, backupDir := testUpdaterEnv(t)
+	u, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	ok, rel, err := u.HasUpdate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || rel.Tag != "v1.3.1" {
+		t.Fatalf("HasUpdate = %v, %+v", ok, rel)
+	}
+
+	// Same version: no update.
+	u2 := NewUpdater(UpdaterConfig{Repo: "Xiuyixx/5GPN-X", APIBase: srv.URL, CurrentVersion: "1.3.1", BinDir: binDir, BackupDir: backupDir})
+	ok, _, err = u2.HasUpdate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Error("HasUpdate must be false at the latest version")
+	}
+}
+
+func TestUpdaterApplySuccess(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHub(t, tarball, checksums, name)
+	binDir, backupDir := testUpdaterEnv(t)
+	u, ctl, notified := newTestUpdater(t, srv, binDir, backupDir, nil)
+	res, err := u.Apply(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !strings.Contains(res, "v1.3.1") {
+		t.Fatalf("Apply result = %q", res)
+	}
+	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "new-go\n" {
+		t.Fatalf("5gpn-go = %q after update", got)
+	}
+	if got := readFile(t, filepath.Join(binDir, "5gpn-ctl")); got != "new-ctl\n" {
+		t.Fatalf("5gpn-ctl = %q after update", got)
+	}
+	if got := readFile(t, filepath.Join(backupDir, "5gpn-go.1.3.0")); got != "old-go\n" {
+		t.Fatalf("backup 5gpn-go.1.3.0 = %q", got)
+	}
+	if len(ctl.restarts) != 1 || ctl.restarts[0] != "5gpn-go.service" {
+		t.Fatalf("restarts = %v, want one gateway restart", ctl.restarts)
+	}
+	if len(*notified) != 0 {
+		t.Fatalf("success must not notify: %v", *notified)
+	}
+	if vers := u.Versions(); len(vers) != 1 || vers[0] != "1.3.0" {
+		t.Fatalf("Versions = %v, want [1.3.0]", vers)
+	}
+}
+
+func TestUpdaterApplyHealthFailureRollsBack(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHub(t, tarball, checksums, name)
+	binDir, backupDir := testUpdaterEnv(t)
+	// Health checks fail for the whole post-update poll window
+	// (two polls at the test's short timeout), then succeed after
+	// the rollback.
+	calls := 0
+	healthy := func() error {
+		calls++
+		if calls <= 2 {
+			return fmt.Errorf("DoT :853 unreachable")
+		}
+		return nil
+	}
+	u, ctl, notified := newTestUpdater(t, srv, binDir, backupDir, healthy)
+	res, err := u.Apply(context.Background(), "")
+	if err == nil {
+		t.Fatal("Apply with a failing health check must fail")
+	}
+	if !strings.Contains(res, "回退到 1.3.0") {
+		t.Fatalf("Apply result = %q, want a rollback note", res)
+	}
+	// Old binaries are back in place.
+	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "old-go\n" {
+		t.Fatalf("5gpn-go = %q after rollback, want the old binary", got)
+	}
+	if got := readFile(t, filepath.Join(binDir, "5gpn-ctl")); got != "old-ctl\n" {
+		t.Fatalf("5gpn-ctl = %q after rollback, want the old binary", got)
+	}
+	// Two restarts: update, then rollback.
+	if len(ctl.restarts) != 2 {
+		t.Fatalf("restarts = %v, want update + rollback restarts", ctl.restarts)
+	}
+	// Notify exactly once, naming the rollback.
+	if len(*notified) != 1 {
+		t.Fatalf("notified %d times, want exactly once: %v", len(*notified), *notified)
+	}
+	if !strings.Contains((*notified)[0], "回退到 1.3.0") {
+		t.Fatalf("notify = %q", (*notified)[0])
+	}
+}
+
+func TestUpdaterApplyBadChecksumRefuses(t *testing.T) {
+	tarball, _, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	// Corrupt the tarball after the checksums were computed.
+	tarball[len(tarball)-1] ^= 0xff
+	srv := fakeGitHub(t, tarball, "deadbeef  "+name+"\n", name)
+	binDir, backupDir := testUpdaterEnv(t)
+	u, ctl, notified := newTestUpdater(t, srv, binDir, backupDir, nil)
+	if _, err := u.Apply(context.Background(), ""); err == nil {
+		t.Fatal("Apply with a bad checksum must fail")
+	}
+	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "old-go\n" {
+		t.Fatalf("5gpn-go = %q, must be untouched after a refused update", got)
+	}
+	if len(ctl.restarts) != 0 {
+		t.Fatalf("restarts = %v, want none after a refused update", ctl.restarts)
+	}
+	if len(*notified) != 0 {
+		t.Fatalf("refused update must not notify: %v", *notified)
+	}
+}
+
+func TestUpdaterRollback(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHub(t, tarball, checksums, name)
+	binDir, backupDir := testUpdaterEnv(t)
+	u, ctl, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	if _, err := u.Apply(context.Background(), ""); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	res, err := u.Rollback(context.Background(), "1.3.0")
+	if err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if !strings.Contains(res, "1.3.0") {
+		t.Fatalf("Rollback result = %q", res)
+	}
+	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "old-go\n" {
+		t.Fatalf("5gpn-go = %q after rollback", got)
+	}
+	if len(ctl.restarts) != 2 {
+		t.Fatalf("restarts = %v, want update + rollback", ctl.restarts)
+	}
+	// Unknown version: no backup, clean error.
+	if _, err := u.Rollback(context.Background(), "9.9.9"); err == nil {
+		t.Error("Rollback to a version with no backup must fail")
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"v1.3.1", "1.3.0", 1},
+		{"1.3.0", "v1.3.0", 0},
+		{"1.2.0", "1.3.0", -1},
+		{"1.10.0", "1.9.9", 1},
+	} {
+		got, err := compareVersions(tc.a, tc.b)
+		if err != nil || got != tc.want {
+			t.Errorf("compareVersions(%q, %q) = %d, %v, want %d", tc.a, tc.b, got, err, tc.want)
+		}
+	}
+	if _, err := compareVersions("banana", "1.0.0"); err == nil {
+		t.Error("unparsable version must be an error")
+	}
+}
