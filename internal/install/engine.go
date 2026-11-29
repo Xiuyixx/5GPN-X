@@ -1,0 +1,310 @@
+package install
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
+	"github.com/Xiuyixx/5GPN-X/internal/egress"
+	"github.com/Xiuyixx/5GPN-X/internal/manage"
+)
+
+// SingBoxEngine is the production manage.ExitEngine (M13): it runs
+// one sing-box SOCKS5 bridge instance per exit through
+// process.Manager and keeps the TCP dialer registry in sync, so the
+// Gateway can dial through the exit it was told to use.
+//
+//   - Up starts (or restarts) the bridge for a proxy/WireGuard exit,
+//     registers its loopback SOCKS5 dialer in the registry under the
+//     exit name, and registers its upstream endpoint with the
+//     bridge-backed prober so --check-exits probes through the
+//     bridge instead of at the bare endpoint.
+//   - Down stops the bridge but keeps its config and SOCKS port, so
+//     a later Up is a plain Start (exits.sh exit_down semantics).
+//   - Apply brings the named exit up. "local"/"direct" need no
+//     bridge and are no-ops; anything else is loaded through
+//     LoadExit. The policy engine itself is not a bridge (a legacy
+//     router-typed exit is a no-op too).
+//
+// A nil registry means "no Gateway to keep in sync" (the engine
+// still manages instances); a nil LoadExit means Apply only supports
+// local/direct.
+type SingBoxEngine struct {
+	mgr      *process.Manager
+	registry *egress.Registry
+	prober   *BridgeProber
+
+	// preferIPv4 mirrors config.PreferIPv4 (D50): nil means true
+	// (upstream default). Set by the runtime from the live
+	// config; registerDialer reads it when a bridge comes up.
+	preferIPv4 *bool
+
+	// LoadExit resolves an exit by name for Apply. The runtime
+	// wires it to the exit store's loader; tests inject a stub.
+	LoadExit func(ctx context.Context, name string) (*egress.Exit, error)
+}
+
+// SetPreferIPv4 records the prefer_ipv4 setting registerDialer
+// applies to newly registered SOCKS5 dialers.
+func (e *SingBoxEngine) SetPreferIPv4(v bool) { e.preferIPv4 = &v }
+
+// ipv4Preferred reports whether IPv6 literals must fail fast
+// (D50): unset means true.
+func (e *SingBoxEngine) ipv4Preferred() bool {
+	if e.preferIPv4 == nil {
+		return true
+	}
+	return *e.preferIPv4
+}
+
+// NewSingBoxEngine returns an engine for mgr. registry may be nil.
+func NewSingBoxEngine(mgr *process.Manager, registry *egress.Registry) *SingBoxEngine {
+	return &SingBoxEngine{mgr: mgr, registry: registry, prober: NewBridgeProber()}
+}
+
+var _ manage.ExitEngine = (*SingBoxEngine)(nil)
+
+// Manager returns the underlying bridge manager.
+func (e *SingBoxEngine) Manager() *process.Manager { return e.mgr }
+
+// Prober returns the bridge-backed prober: install it on the exit
+// store with manage.ExitStore.SetProber (or
+// manage.Manager.SetExitProber) so --check-exits probes through the
+// registered bridges.
+func (e *SingBoxEngine) Prober() *BridgeProber { return e.prober }
+
+// SocksAddr returns the loopback SOCKS5 address of the running
+// bridge for name ("", false when there is none).
+func (e *SingBoxEngine) SocksAddr(name string) (string, bool) {
+	if e.mgr == nil {
+		return "", false
+	}
+	inst, ok := e.mgr.Get(name)
+	if !ok {
+		return "", false
+	}
+	addr := inst.SocksAddr()
+	if addr == "" {
+		return "", false
+	}
+	return addr, true
+}
+
+// Up implements manage.ExitEngine.
+func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
+	if exit == nil {
+		return fmt.Errorf("exit is required")
+	}
+	switch exit.Type {
+	case egress.TypeDirect:
+		return nil
+	case egress.TypeRouter:
+		// A legacy router-typed exit has no bridge: the policy
+		// engine lives in the gateway process, not in sing-box.
+		// Up is a no-op, exactly like Down and Apply treat it.
+		return nil
+	}
+	if e.mgr == nil {
+		return fmt.Errorf("no sing-box bridge manager wired")
+	}
+	mapped, err := outbounds.FromExit(exit.Name, exit)
+	if err != nil {
+		return err
+	}
+	if inst, ok := e.mgr.Get(exit.Name); ok {
+		if inst.Running() {
+			e.registerDialer(exit, inst)
+			return nil
+		}
+		if err := e.mgr.Start(ctx, exit.Name); err != nil {
+			return fmt.Errorf("start sing-box bridge %q: %w", exit.Name, err)
+		}
+		e.registerDialer(exit, inst)
+		return nil
+	}
+	inst, err := e.mgr.Add(ctx, exit.Name, mapped)
+	if err != nil {
+		return fmt.Errorf("add sing-box bridge %q: %w", exit.Name, err)
+	}
+	e.registerDialer(exit, inst)
+	return nil
+}
+
+// Down implements manage.ExitEngine.
+func (e *SingBoxEngine) Down(ctx context.Context, exit *egress.Exit) error {
+	_ = ctx
+	if exit == nil {
+		return fmt.Errorf("exit is required")
+	}
+	switch exit.Type {
+	case egress.TypeDirect, egress.TypeRouter:
+		return nil
+	}
+	if e.mgr == nil {
+		return fmt.Errorf("no sing-box bridge manager wired")
+	}
+	if _, ok := e.mgr.Get(exit.Name); !ok {
+		return nil
+	}
+	if err := e.mgr.Stop(exit.Name); err != nil {
+		return fmt.Errorf("stop sing-box bridge %q: %w", exit.Name, err)
+	}
+	return nil
+}
+
+// Remove stops the bridge for exit and deletes its bridge config,
+// so a deleted exit leaves no process and no config behind (N2).
+// Down only stops the instance and keeps the config for a later
+// Up; Remove is what --del-exit needs. A bridge this process
+// never started is reclaimed from disk too (the manager stops
+// the foreign process by config path). Removing an exit with no
+// bridge at all is a no-op, and the dialer and prober entries go
+// with it, so a deleted exit can never be dialed again.
+func (e *SingBoxEngine) Remove(ctx context.Context, exit *egress.Exit) error {
+	if exit == nil {
+		return fmt.Errorf("exit is required")
+	}
+	switch exit.Type {
+	case egress.TypeDirect, egress.TypeRouter:
+		return nil
+	}
+	if e.mgr == nil {
+		return fmt.Errorf("no sing-box bridge manager wired")
+	}
+	if err := e.mgr.Remove(ctx, exit.Name); err != nil {
+		if errors.Is(err, process.ErrInstanceNotFound) {
+			return nil
+		}
+		return fmt.Errorf("remove sing-box bridge %q: %w", exit.Name, err)
+	}
+	if e.registry != nil {
+		e.registry.Remove(exit.Name)
+	}
+	if endpoint := exit.Addr(); endpoint != "" {
+		e.prober.Unregister(endpoint)
+	}
+	return nil
+}
+
+// Apply implements manage.ExitEngine.
+func (e *SingBoxEngine) Apply(ctx context.Context, name string) error {
+	switch name {
+	case "", "local", "direct", "DIRECT":
+		return nil
+	}
+	if e.LoadExit == nil {
+		return fmt.Errorf("no exit loader wired; cannot apply exit %q", name)
+	}
+	exit, err := e.LoadExit(ctx, name)
+	if err != nil {
+		return err
+	}
+	return e.Up(ctx, exit)
+}
+
+func (e *SingBoxEngine) registerDialer(exit *egress.Exit, inst *process.Instance) {
+	if e.registry == nil {
+		return
+	}
+	addr := inst.SocksAddr()
+	if addr == "" {
+		return
+	}
+	// Replace (not Register): Up is idempotent and the SOCKS port
+	// is stable per instance, so re-registering must not fail.
+	// D40/D41: with prefer_ipv4 off, the dialer's IPv6 capability
+	// is the end-to-end probe result; with prefer_ipv4 on (the
+	// default) hasV6 stays false and IPv6 literals fail fast in
+	// the dialer. The probe only runs when prefer_ipv4 is off, so
+	// the default path pays nothing here.
+	d := egress.NewSOCKS5Dialer(addr)
+	if !e.ipv4Preferred() {
+		d.SetHasV6(egress.ProbeSocks5IPv6(addr, 4*time.Second))
+	}
+	_ = e.registry.Replace(exit.Name, d)
+	if endpoint := exit.Addr(); endpoint != "" {
+		e.prober.Register(endpoint, inst)
+	}
+}
+
+// BridgeProber is the engine-backed egress.Prober for
+// manage.ExitStore.SetProber. Probe(host, port) dials through the
+// bridge registered for that exact upstream endpoint (the exit
+// whose server:port it is), so --check-exits tests the proxy tunnel
+// end to end instead of the bare endpoint. Endpoints with no
+// registered bridge fall back to the direct endpoint probe — the
+// original exits.sh exit_reachable semantics — so unregistered exits
+// still get a UP/DOWN answer instead of UNKNOWN.
+type BridgeProber struct {
+	mu       sync.Mutex
+	byEP     map[string]*process.InstanceProber
+	fallback egress.Prober
+}
+
+// NewBridgeProber returns a prober with a DirectProber fallback.
+func NewBridgeProber() *BridgeProber {
+	return &BridgeProber{byEP: map[string]*process.InstanceProber{}, fallback: egress.NewDirectProber()}
+}
+
+var _ egress.Prober = (*BridgeProber)(nil)
+
+// WithFallback replaces the fallback prober (tests only). Nil
+// restores the DirectProber.
+func (p *BridgeProber) WithFallback(fb egress.Prober) *BridgeProber {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if fb == nil {
+		fb = egress.NewDirectProber()
+	}
+	p.fallback = fb
+	return p
+}
+
+// Register maps one upstream endpoint ("host:port", as
+// egress.Exit.Addr renders it) to a bridge instance.
+func (p *BridgeProber) Register(endpoint string, inst *process.Instance) {
+	if endpoint == "" || inst == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.byEP[endpoint] = process.NewInstanceProber(inst)
+}
+
+// Unregister drops the bridge mapping for endpoint (del-exit:
+// the bridge is gone, so probing through it must not be
+// attempted anymore; the endpoint falls back to the direct
+// prober instead of a dead SOCKS port).
+func (p *BridgeProber) Unregister(endpoint string) {
+	if endpoint == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.byEP, endpoint)
+}
+
+// Probe implements egress.Prober.
+func (p *BridgeProber) Probe(ctx context.Context, host string, port int) egress.ProbeState {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	endpoint := net.JoinHostPort(host, strconv.Itoa(port))
+	p.mu.Lock()
+	prober, ok := p.byEP[endpoint]
+	fallback := p.fallback
+	p.mu.Unlock()
+	if ok && prober != nil {
+		return prober.Probe(ctx, host, port)
+	}
+	if fallback == nil {
+		return egress.ProbeUnknown
+	}
+	return fallback.Probe(ctx, host, port)
+}
