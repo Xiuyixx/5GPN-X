@@ -15,6 +15,7 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"github.com/Xiuyixx/5GPN-X/internal/host"
 	"github.com/Xiuyixx/5GPN-X/internal/logx"
+	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
 
@@ -569,8 +570,90 @@ func TestInstallerInstallMissingDomain(t *testing.T) {
 	fx := testInstaller(t)
 	fx.ins.Env.Domain = ""
 	fx.ins.Cert.Config.Domain = ""
-	if err := fx.ins.Install(context.Background()); err == nil {
-		t.Error("Install without DOMAIN should fail (non-interactive)")
+	// Stdin is an immediate EOF (a piped-in run with no terminal):
+	// the prompt must fail fast with the clear DOMAIN error, not
+	// block or spin. The fixture leaves Stdin nil (os.Stdin), which
+	// would make this test depend on how `go test` was invoked.
+	fx.ins.Stdin = strings.NewReader("")
+	fx.ins.Stdout = io.Discard
+	err := fx.ins.Install(context.Background())
+	if err == nil {
+		t.Fatal("Install without DOMAIN should fail (non-interactive)")
+	}
+	if !strings.Contains(err.Error(), "DOMAIN is required") {
+		t.Errorf("Install without DOMAIN err = %v, want the clear DOMAIN-required error", err)
+	}
+}
+
+// TestInstallerInstallPromptsForDomain: with DOMAIN unset and a
+// terminal-like stdin providing the domain, Install reaches the
+// prompt (the early Validate no longer rejects the empty DOMAIN
+// before collectParams) and completes with the prompted domain.
+func TestInstallerInstallPromptsForDomain(t *testing.T) {
+	fx := testInstaller(t)
+	fx.ins.Env.Domain = ""
+	fx.ins.Cert.Config.Domain = ""
+	fx.ins.Stdin = strings.NewReader("dns.example.com\n")
+	fx.ins.Stdout = io.Discard
+	if err := fx.ins.Install(context.Background()); err != nil {
+		t.Fatalf("Install with a prompted domain = %v", err)
+	}
+	if fx.ins.Env.Domain != "dns.example.com" {
+		t.Errorf("Env.Domain = %q, want dns.example.com (the prompted domain)", fx.ins.Env.Domain)
+	}
+	if data, err := os.ReadFile(filepath.Join(fx.ins.Paths.ConfDir(), ".domain")); err != nil || strings.TrimSpace(string(data)) != "dns.example.com" {
+		t.Errorf(".domain = %q, %v", data, err)
+	}
+}
+
+// TestInstallerInstallNodeURI adds the PGW_NODE landing node as the
+// "node1" exit on a fresh install; a bad node URI only warns (the
+// install must not die over it — the node can be added later in
+// the Bot); without PGW_NODE no exit is added.
+func TestInstallerInstallNodeURI(t *testing.T) {
+	fx := testInstaller(t)
+	ins := fx.ins
+	// installIOSProfile (called after the node add) needs the
+	// public IP collectParams would have detected.
+	ins.state.PublicIP = "203.0.113.7"
+	ins.Env.NodeURI = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@10.0.0.1:8388#Tokyo"
+	if err := ins.installExitsAndProfile(context.Background()); err != nil {
+		t.Fatalf("installExitsAndProfile with PGW_NODE = %v", err)
+	}
+	exits := manage.NewExitStore(manage.ExitPaths{
+		ExitsDir:       ins.Paths.ExitsDir,
+		LegacyExitsDir: manage.LegacyExitsDir,
+		WireGuardDir:   ins.Paths.WireGuardDir,
+		ConfDir:        ins.Paths.ConfDir(),
+		RulesFile:      ins.Paths.RulesFile,
+	})
+	names, err := exits.Names()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, n := range names {
+		if n == "node1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("exit names after PGW_NODE install = %v, want node1 present", names)
+	}
+
+	// A bad node URI warns and continues (no exit, no error).
+	fx2 := testInstaller(t)
+	fx2.ins.state.PublicIP = "203.0.113.7"
+	fx2.ins.Env.NodeURI = "not a proxy uri"
+	if err := fx2.ins.installExitsAndProfile(context.Background()); err != nil {
+		t.Fatalf("installExitsAndProfile with a bad PGW_NODE must not fail: %v", err)
+	}
+
+	// No PGW_NODE: no exit is added.
+	fx3 := testInstaller(t)
+	fx3.ins.state.PublicIP = "203.0.113.7"
+	if err := fx3.ins.installExitsAndProfile(context.Background()); err != nil {
+		t.Fatalf("installExitsAndProfile without PGW_NODE = %v", err)
 	}
 }
 
