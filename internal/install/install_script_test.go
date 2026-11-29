@@ -289,6 +289,29 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 // there, and the collected values are confirmed and summarised.
 // It needs python3 and root (or passwordless sudo, as on the
 // ubuntu CI runners); otherwise it skips with a clear reason.
+// TestInstallScriptSourceDirUpdates pins the source-tree reuse rule:
+// a leftover /opt/5gpn-source at another commit (e.g. from a manual
+// install of main) must be updated to the pinned release commit,
+// not rejected — the one-click install has to work on a server
+// that already has a source tree. Only a dirty tree (uncommitted
+// changes) or a non-git directory still refuses.
+func TestInstallScriptSourceDirUpdates(t *testing.T) {
+	script := readInstallScript(t)
+	for _, s := range []string{
+		`updating to pinned release commit $COMMIT`,
+		`fetch --quiet --depth 1 origin "refs/tags/v$VERSION"`,
+		`checkout --quiet "$COMMIT"`,
+		`has uncommitted changes`,
+	} {
+		if !strings.Contains(script, s) {
+			t.Fatalf("install.sh does not update a leftover source tree: missing %q", s)
+		}
+	}
+	if strings.Contains(script, `not the pinned release commit $COMMIT; remove it (or set PGW_SRC_DIR to another path) and re-run`) {
+		t.Fatal("install.sh must not refuse a git checkout at another commit; it updates it to the pinned commit")
+	}
+}
+
 func TestInstallScriptPtyFlow(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("pty install test needs Linux /dev/ptmx")
