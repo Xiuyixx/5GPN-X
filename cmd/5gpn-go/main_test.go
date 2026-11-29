@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Xiuyixx/5GPN-X/internal/bot"
 	"github.com/Xiuyixx/5GPN-X/internal/config"
 	"github.com/Xiuyixx/5GPN-X/internal/install"
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
@@ -578,5 +581,57 @@ func TestRunDisableTHPAndFwAllowDispatch(t *testing.T) {
 	// fails closed — but it must fail as Go, not as a shell.
 	if err := run("fw-allow", []string{"22", "172.22.0.0/16"}, t.TempDir()); err == nil {
 		t.Log("fw-allow succeeded (a firewall backend is present in this environment)")
+	}
+}
+
+// TestNotifyUpdateCompleteReopensPanel is the 1.2.7 → 1.2.8
+// regression test: after a self-update the new Bot sent the
+// update-complete notice with an empty screen, so the admin got a
+// dead-end text message and had to type /menu to get the panel
+// back. The notice must carry the main menu keyboard, and the
+// marker must be consumed.
+func TestNotifyUpdateCompleteReopensPanel(t *testing.T) {
+	var bodies []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1,"chat":{"id":1}}}`))
+	}))
+	defer ts.Close()
+	client := bot.NewTelegramClient("test")
+	client.BaseURL = ts.URL
+
+	marker := filepath.Join(t.TempDir(), "update-notify.json")
+	if err := os.WriteFile(marker, []byte(`{"version":"1.2.8"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notifyUpdateComplete(context.Background(), client, map[int64]bool{123: true}, marker)
+	if len(bodies) != 1 {
+		t.Fatalf("sent %d messages, want 1", len(bodies))
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(bodies[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	text, _ := body["text"].(string)
+	if !strings.Contains(text, "已更新到 1.2.8") {
+		t.Errorf("notice text = %q, want it to name the new version", text)
+	}
+	markup, ok := body["reply_markup"].(map[string]any)
+	if !ok {
+		t.Fatalf("notice has no reply_markup (panel not reopened): %s", bodies[0])
+	}
+	kb, _ := json.Marshal(markup)
+	if !strings.Contains(string(kb), "📊 状态") || !strings.Contains(string(kb), "act:status") {
+		t.Errorf("notice keyboard = %s, want the main menu buttons", kb)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Error("marker was not consumed after the notice")
+	}
+
+	// No marker: no message at all.
+	notifyUpdateComplete(context.Background(), client, map[int64]bool{123: true}, filepath.Join(t.TempDir(), "absent.json"))
+	if len(bodies) != 1 {
+		t.Errorf("sent %d messages after the no-marker call, want still 1", len(bodies))
 	}
 }

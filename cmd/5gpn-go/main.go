@@ -651,15 +651,18 @@ func runBotContext(ctx context.Context, m *manage.Manager) error {
 	// mid-update and could not), then deletes the marker.
 	// Best-effort and log-only on failure — the update itself
 	// already succeeded.
-	notifyUpdateComplete(ctx, client, adminsMap)
+	notifyUpdateComplete(ctx, client, adminsMap, install.UpdateNotifyPath())
 	return bot.Run(ctx, client, store, h.Handle)
 }
 
 // notifyUpdateComplete reads the update-complete marker the
 // Updater wrote ({"version": "1.2.3"}), tells every admin the
-// new version, and deletes the marker. No-op when absent.
-func notifyUpdateComplete(ctx context.Context, client *bot.TelegramClient, admins map[int64]bool) {
-	data, err := os.ReadFile(install.UpdateNotifyPath())
+// new version, reopens the main panel on the same message (the
+// panel the old Bot had is gone with it — without the keyboard
+// the admin is left with a dead-end text message and must type
+// /menu), and deletes the marker. No-op when absent.
+func notifyUpdateComplete(ctx context.Context, client *bot.TelegramClient, admins map[int64]bool, markerPath string) {
+	data, err := os.ReadFile(markerPath)
 	if err != nil {
 		return
 	}
@@ -667,15 +670,15 @@ func notifyUpdateComplete(ctx context.Context, client *bot.TelegramClient, admin
 		Version string `json:"version"`
 	}
 	if err := json.Unmarshal(data, &marker); err != nil || marker.Version == "" {
-		_ = os.Remove(install.UpdateNotifyPath())
+		_ = os.Remove(markerPath)
 		return
 	}
 	for id := range admins {
-		if err := client.SendMessage(ctx, id, "✅ <b>5GPN-X 已更新到 "+html.EscapeString(marker.Version)+"</b>\n网关与 Bot 均已重启到新版本。", bot.Screen{}); err != nil {
+		if err := client.SendMessage(ctx, id, "✅ <b>5GPN-X 已更新到 "+html.EscapeString(marker.Version)+"</b>\n网关与 Bot 均已重启到新版本。", bot.MainMenu()); err != nil {
 			log.Printf("bot: update-complete notice to admin %d failed: %v", id, err)
 		}
 	}
-	_ = os.Remove(install.UpdateNotifyPath())
+	_ = os.Remove(markerPath)
 }
 
 func runDNS(m *manage.Manager) error {
