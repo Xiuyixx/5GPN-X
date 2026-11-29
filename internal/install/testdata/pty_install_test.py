@@ -128,6 +128,14 @@ def run_script(argv, env, script_bytes):
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
+    # sudo strips the environment (env_reset), so a variable the
+    # script must see has to be passed as a VAR=value argument to
+    # sudo itself — otherwise PGW_SRC_DIR never reaches install.sh
+    # and the script tries to fetch the source instead of dying at
+    # the source-tree check (CI #705).
+    if argv and argv[0] == "sudo" and "PGW_SRC_DIR" in env:
+        argv = argv[:2] + ["PGW_SRC_DIR=" + env["PGW_SRC_DIR"]] + argv[2:]
+
     rpipe, wpipe = os.pipe()
     proc = subprocess.Popen(
         argv, stdin=rpipe, stdout=slave, stderr=slave,
