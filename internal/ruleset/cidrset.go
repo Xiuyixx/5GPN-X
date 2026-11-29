@@ -1,0 +1,232 @@
+package ruleset
+
+import (
+	"bufio"
+	"io"
+	"net/netip"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// CIDRSet stores IP prefixes for GEOIP decisions (5gpn-next
+// ruleset/cidr.go model): v4/v6 kept apart, sorted by start address
+// on Finalize, Match binary-searches then backtracks at most 64
+// entries instead of scanning the whole list.
+type CIDRSet struct {
+	mu sync.RWMutex
+	v4 []netip.Prefix
+	v6 []netip.Prefix
+}
+
+// NewCIDRSet returns an empty set.
+func NewCIDRSet() *CIDRSet { return &CIDRSet{} }
+
+// Len returns the number of prefixes.
+func (c *CIDRSet) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.v4) + len(c.v6)
+}
+
+// AddRule accepts "1.2.3.0/24", a bare IP, or an "IP-CIDR,1.2.3.0/24"
+// payload line.
+func (c *CIDRSet) AddRule(raw string) {
+	line := strings.TrimSpace(raw)
+	if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+		return
+	}
+	if i := strings.IndexByte(line, '#'); i >= 0 {
+		line = strings.TrimSpace(line[:i])
+	}
+	if i := strings.LastIndex(line, ","); i >= 0 {
+		cand := strings.TrimSpace(line[i+1:])
+		if strings.Contains(cand, "/") || strings.Contains(cand, ".") || strings.Contains(cand, ":") {
+			if _, err := netip.ParsePrefix(cand); err == nil {
+				line = cand
+			} else if _, err := netip.ParseAddr(cand); err == nil {
+				line = cand
+			}
+		}
+	}
+	if !strings.Contains(line, "/") {
+		addr, err := netip.ParseAddr(line)
+		if err != nil {
+			return
+		}
+		line = addr.String() + "/" + strconv.Itoa(addr.BitLen())
+	}
+	p, err := netip.ParsePrefix(line)
+	if err != nil {
+		return
+	}
+	p = p.Masked()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p.Addr().Is4() {
+		c.v4 = append(c.v4, p)
+	} else {
+		c.v6 = append(c.v6, p)
+	}
+}
+
+// AddPrefix inserts one already-parsed prefix.
+func (c *CIDRSet) AddPrefix(p netip.Prefix) {
+	if !p.IsValid() {
+		return
+	}
+	p = p.Masked()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p.Addr().Is4() {
+		c.v4 = append(c.v4, p)
+	} else {
+		c.v6 = append(c.v6, p)
+	}
+}
+
+// Finalize sorts by start address for binary search; call once after
+// loading. Match works without it (linear backtrack still correct)
+// but is slower on unsorted input.
+func (c *CIDRSet) Finalize() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sortPrefixes(c.v4)
+	sortPrefixes(c.v6)
+}
+
+func sortPrefixes(ps []netip.Prefix) {
+	sort.Slice(ps, func(i, j int) bool { return ps[i].Addr().Less(ps[j].Addr()) })
+}
+
+// Match reports whether addr falls in the set.
+func (c *CIDRSet) Match(addr netip.Addr) bool {
+	if c == nil || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	list := c.v4
+	if addr.Is6() {
+		list = c.v6
+	}
+	if len(list) == 0 {
+		return false
+	}
+	i := sort.Search(len(list), func(i int) bool { return addr.Less(list[i].Addr()) })
+	for j := i - 1; j >= 0 && j >= i-64; j-- {
+		if list[j].Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// Prefixes returns a copy of the stored prefixes (v4 then v6).
+func (c *CIDRSet) Prefixes() []netip.Prefix {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]netip.Prefix, 0, len(c.v4)+len(c.v6))
+	out = append(out, c.v4...)
+	out = append(out, c.v6...)
+	return out
+}
+
+// LoadCIDRSetFile reads a text CIDR list (one prefix per line). A
+// missing file yields an empty set.
+func LoadCIDRSetFile(path string) (*CIDRSet, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return NewCIDRSet(), nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	return ParseCIDRSet(f)
+}
+
+// ParseCIDRSet reads prefix lines from r.
+func ParseCIDRSet(r io.Reader) (*CIDRSet, error) {
+	s := NewCIDRSet()
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		s.AddRule(sc.Text())
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	s.Finalize()
+	return s, nil
+}
+
+// --- adapters from the loaded Set (ruleset.Set) ----------------------
+
+// Fast-set conversions are cached per *Set pointer: a Set is
+// immutable once loaded, so the converted tree is shared across
+// every engine rebuild (hot reload) instead of being re-parsed.
+var (
+	domainSetCache sync.Map // *Set -> *DomainSet
+	cidrSetCache   sync.Map // *Set -> *CIDRSet
+)
+
+// DomainSet converts a loaded Set to the fast reverse-label tree
+// (domain side only; nil when the set has no domain entries).
+func (s *Set) DomainSet() *DomainSet {
+	if s == nil {
+		return nil
+	}
+	if v, ok := domainSetCache.Load(s); ok {
+		return v.(*DomainSet)
+	}
+	ds := NewDomainSet(nil)
+	for _, k := range s.DomainKeys() {
+		ds.AddRule(k)
+	}
+	domainSetCache.Store(s, ds)
+	return ds
+}
+
+// CIDRSet converts a loaded Set to the fast binary-search prefix set
+// (IP side only; nil when the set has no prefixes).
+func (s *Set) CIDRSet() *CIDRSet {
+	if s == nil {
+		return nil
+	}
+	if v, ok := cidrSetCache.Load(s); ok {
+		return v.(*CIDRSet)
+	}
+	cs := NewCIDRSet()
+	for _, p := range s.Prefixes() {
+		cs.AddPrefix(p)
+	}
+	cs.Finalize()
+	cidrSetCache.Store(s, cs)
+	return cs
+}
+
+// HasDomain reports whether the set carries any domain entries.
+func (s *Set) HasDomain() bool {
+	if s == nil {
+		return false
+	}
+	return s.Behavior == BehaviorDomain || s.Behavior == BehaviorClassical
+}
+
+// HasIP reports whether the set carries any IP prefixes.
+func (s *Set) HasIP() bool {
+	if s == nil {
+		return false
+	}
+	return s.Behavior == BehaviorIPCIDR || s.Behavior == BehaviorClassical
+}
