@@ -250,6 +250,9 @@ func compiledModel(t *testing.T, e *testEnv) *rules.Model {
 	store.DefaultPath = filepath.Join(e.dir, "rules-default.conf")
 	store.LockFile = filepath.Join(e.dir, "run/lock/5gpn-routing.lock")
 	store.RulesetCache = filepath.Join(e.dir, "etc/5gpn/rulesets")
+	// The builtin remote RULE-SET in DefaultRulesText must resolve
+	// offline, exactly like newTestEnv's store.
+	store.Client = fakeRulesetClient()
 	store.CurrentExit = filepath.Join(e.confDir, "current-exit")
 	store.ExitExists = func(name string) bool {
 		return manage.NewExitStore(e.mgr.ExitStore().Paths()).Exists(name)
