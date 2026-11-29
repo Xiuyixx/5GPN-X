@@ -37,10 +37,6 @@ var (
 type Env struct {
 	// Domain is DOMAIN (required for install; the DoT domain).
 	Domain string
-	// CertExtraDomains is PGW_CERT_EXTRA_DOMAINS (comma or space
-	// separated extra SANs on the same certificate; see
-	// cert.Config.ExtraDomains).
-	CertExtraDomains []string
 	// Email is EMAIL (ACME contact; "" means admin@<domain>).
 	Email string
 	// NodeURI is PGW_NODE (an initial landing-node proxy URI,
@@ -181,9 +177,6 @@ func FromEnv(lookup lookupFunc) (Env, error) {
 	}
 	if v := get("PGW_KEEP_CATEGORIES"); v != "" {
 		env.KeepCategories = splitList(v)
-	}
-	if v := get("PGW_CERT_EXTRA_DOMAINS"); v != "" {
-		env.CertExtraDomains = splitList(v)
 	}
 	if v := get("PGW_DIRECT_CATEGORIES"); v != "" {
 		env.DirectCategories = splitList(v)
