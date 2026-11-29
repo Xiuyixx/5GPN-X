@@ -381,7 +381,7 @@ if [ "$NONINTERACTIVE" = "0" ]; then
 		printf '  证书邮箱：未填（将用 admin@%s）\n' "$DOMAIN" >&2
 	fi
 	if [ -n "$TG_BOT_TOKEN" ]; then
-		printf '  Bot Token：已填写（已隐藏）\n' >&2
+		printf '  Bot Token：%s\n' "$TG_BOT_TOKEN" >&2
 		printf '  管理员 ID：%s\n' "$TG_ADMIN_IDS" >&2
 	else
 		printf '  Bot：未配置\n' >&2
