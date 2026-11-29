@@ -247,6 +247,22 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 	if !strings.Contains(script, "仍要继续？[y/N]") {
 		t.Fatal("install.sh does not confirm when the domain resolves to another IP")
 	}
+	// The pre-flight probes must be hard-bounded: a slow resolver
+	// stalled the install for 40s+ on CI (run #696). The public-IP
+	// fetch is capped by curl --max-time and the resolver lookup by
+	// `timeout 10`; a resolver timeout warns and continues — the
+	// installer re-validates DNS — instead of dying or blocking.
+	for _, s := range []string{
+		"curl -fsS --max-time 10 https://api.ipify.org",
+		"timeout 10 getent ahostsv4",
+		"timeout 10 dig +short A",
+		"LOOKUP_TIMED_OUT",
+		"域名解析预检超时",
+	} {
+		if !strings.Contains(script, s) {
+			t.Fatalf("install.sh does not bound the DNS pre-flight: missing %q", s)
+		}
+	}
 }
 
 // TestInstallScriptPtyFlow runs the committed pty test
