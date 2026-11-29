@@ -136,27 +136,29 @@ func TestInstallScriptArchMap(t *testing.T) {
 
 // TestInstallScriptPromptsInOrder pins the interactive interface
 // (5gpn-next style): the script asks for the install inputs in
-// this order — domain (required), certificate email, landing-node
-// link, Bot token (silent), admin IDs (only when a token was
-// given) — and passes them to the installer as env vars. Each
+// this order — domain (required), certificate email, Bot token
+// (read visibly, confirmed masked), admin IDs (only when a token
+// was given) — and passes them to the installer as env vars. Each
 // question is a block (step header, explanation, `>` marker on its
 // own line) printed on stderr with a plain read from /dev/tty, so
 // the prompt and the typed input never share a line. The token is
-// silenced with stty (never read -p / read -s) and never echoed.
-// The admin ID is explained and a token without one is never
-// silently discarded; a summary is shown before the install.
+// read with echo on (never read -p / read -s) so a typo can be
+// spotted, and is never printed in a confirmation or the summary.
+// There is deliberately no landing-node step: exits are added
+// later in the Bot (user asked 2026-11-29). The admin ID is
+// explained and a token without one is never silently discarded; a
+// summary is shown before the install.
 func TestInstallScriptPromptsInOrder(t *testing.T) {
 	script := readInstallScript(t)
 	// The domain is asked with prompt_block + read_line directly
 	// (its answer must be validated before it is confirmed, so it
 	// cannot go through ask_block, which confirms immediately);
-	// the other four go through ask_block.
+	// the other three go through ask_block.
 	prompts := []string{
-		`prompt_block 1 5 "网关域名`,
-		`ask_block 2 5 EMAIL "证书邮箱`,
-		`ask_block 3 5 PGW_NODE "落地节点链接`,
-		`ask_block 4 5 TG_BOT_TOKEN "Telegram Bot Token`,
-		`ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID`,
+		`prompt_block 1 4 "网关域名`,
+		`ask_block 2 4 EMAIL "证书邮箱`,
+		`ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token`,
+		`ask_block 4 4 TG_ADMIN_IDS "Telegram 管理员 ID`,
 	}
 	prev := -1
 	for _, p := range prompts {
@@ -189,30 +191,29 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 	}
 	// Prompts are printed as blocks on stderr and read with a plain
 	// read from /dev/tty — never `read -p` (prompt display) and
-	// never `read -s` (silence). The token is silenced with stty
-	// and its echo is restored on every exit path. The /dev/tty
-	// probe must not use `exec ... 2>/dev/null`: exec with no
-	// command applies its redirections to the shell, which would
-	// send stderr to /dev/null for the rest of the script and
-	// swallow every prompt (the bug that made the first interactive
-	// version show no prompts at all on a real phone SSH session).
+	// never `read -s` (silence). The /dev/tty probe must not use
+	// `exec ... 2>/dev/null`: exec with no command applies its
+	// redirections to the shell, which would send stderr to
+	// /dev/null for the rest of the script and swallow every
+	// prompt (the bug that made the first interactive version show
+	// no prompts at all on a real phone SSH session).
 	if strings.Contains(script, "read -p") {
 		t.Fatal("install.sh must not use read -p for prompts; print the block on stderr and use a plain read from /dev/tty")
 	}
 	if strings.Contains(script, "read -s") {
-		t.Fatal("install.sh must not use read -s for the token; silence it with stty -echo")
+		t.Fatal("install.sh must not use read -s for the token")
 	}
 	if strings.Contains(script, "exec 9</dev/tty") {
 		t.Fatal("install.sh must not probe /dev/tty with exec 9</dev/tty: it redirects stderr to /dev/null for the whole script")
 	}
-	if !strings.Contains(script, "tty_stty -echo") {
-		t.Fatal("install.sh must silence the Bot token with stty -echo")
-	}
-	if !strings.Contains(script, "trap restore_echo EXIT") {
-		t.Fatal("install.sh must restore terminal echo on exit (trap restore_echo EXIT)")
+	// The Bot token is read visibly (user asked 2026-11-29): the
+	// input echo stays on so a typo can be spotted while typing.
+	// So the script must not silence the terminal with stty -echo.
+	if strings.Contains(script, "stty -echo") {
+		t.Fatal("install.sh must read the Bot token visibly; do not silence the terminal with stty -echo")
 	}
 	// The Bot token is only ever confirmed masked — the token value
-	// must never appear in an info/echo line.
+	// must never appear in a confirmation or summary line.
 	if !strings.Contains(script, "已填写（已隐藏）") {
 		t.Fatal("install.sh must confirm the token without printing it")
 	}
