@@ -94,14 +94,6 @@ const (
 type Config struct {
 	// Domain is the DoT domain, e.g. dns.example.com.
 	Domain string
-	// ExtraDomains are additional SANs requested on the same
-	// certificate, e.g. a www alias. They make the lineage a
-	// different exact set of identifiers, so a Let's Encrypt
-	// "too many certificates for this exact set" rate limit on
-	// Domain alone does not block issuance when an extra name
-	// is available (2026-11-29: x17.us.kg hit the 5-per-168h
-	// limit, kfc.x17.us.kg unblocked it).
-	ExtraDomains []string
 	// Email is the ACME contact address. Empty means admin@<domain>,
 	// exactly as ${EMAIL:-admin@${DOMAIN}} in cert.sh.
 	Email string
@@ -329,17 +321,13 @@ func WriteDomainFile(path, domain string) error {
 // install failed on exactly that). certbot persists these flags
 // into /etc/letsencrypt/renewal/<domain>.conf, so `certbot renew`
 // (the timer) reuses the same Gateway path.
-func CertbotGatewayIssueArgs(domain, email, authHook, cleanupHook string, extraDomains ...string) []string {
-	args := []string{
+func CertbotGatewayIssueArgs(domain, email, authHook, cleanupHook string) []string {
+	return []string{
 		"certonly", "--manual", "--preferred-challenges", "http",
 		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
 		"-d", domain,
+		"--agree-tos", "-n", "--keep-until-expiring", "-m", email,
 	}
-	for _, extra := range extraDomains {
-		args = append(args, "-d", extra)
-	}
-	args = append(args, "--agree-tos", "-n", "--keep-until-expiring", "-m", email)
-	return args
 }
 
 // CertbotRenewArgs builds the certbot argv used by force_renew_cert:
@@ -347,14 +335,11 @@ func CertbotGatewayIssueArgs(domain, email, authHook, cleanupHook string, extraD
 // directory already exists the command gains --force-renewal;
 // otherwise it is the plain issue form (without --keep-until-expiring,
 // exactly as in the shell original).
-func CertbotRenewArgs(domain, email, authHook, cleanupHook string, liveDirExists bool, extraDomains ...string) []string {
+func CertbotRenewArgs(domain, email, authHook, cleanupHook string, liveDirExists bool) []string {
 	args := []string{
 		"certonly", "--manual", "--preferred-challenges", "http",
 		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
 		"-d", domain,
-	}
-	for _, extra := range extraDomains {
-		args = append(args, "-d", extra)
 	}
 	if liveDirExists {
 		args = append(args, "--force-renewal")
@@ -582,7 +567,7 @@ func (m *Manager) Install(ctx context.Context) error {
 			}
 			defer shutdown()
 		}
-		args := CertbotGatewayIssueArgs(cfg.Domain, cfg.EmailOrDefault(), cfg.AuthHookCommand(), cfg.CleanupHookCommand(), cfg.ExtraDomains...)
+		args := CertbotGatewayIssueArgs(cfg.Domain, cfg.EmailOrDefault(), cfg.AuthHookCommand(), cfg.CleanupHookCommand())
 		if _, err := m.runCertbot(ctx, args); err != nil {
 			if strings.Contains(m.LastCertbotOutput, "AttributeError") {
 				m.log().Warn("Certbot Python dependency mismatch. Repair certbot using your OS package manager or a dedicated isolated environment; no root pip upgrade was attempted.")
@@ -662,7 +647,7 @@ func (m *Manager) ForceRenew(ctx context.Context) error {
 		}
 	}
 	liveExists := dirExists(cfg.LiveDir())
-	args := CertbotRenewArgs(cfg.Domain, cfg.EmailOrDefault(), cfg.AuthHookCommand(), cfg.CleanupHookCommand(), liveExists, cfg.ExtraDomains...)
+	args := CertbotRenewArgs(cfg.Domain, cfg.EmailOrDefault(), cfg.AuthHookCommand(), cfg.CleanupHookCommand(), liveExists)
 	out, err := m.runCertbot(ctx, args)
 	m.log().Info(out)
 	if err != nil {
