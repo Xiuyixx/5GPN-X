@@ -24,7 +24,7 @@ func TestHandlerAppSetStaysOnAppScreen(t *testing.T) {
 	cfg.Egress = append(cfg.Egress, config.EgressConfig{Name: "WTT", Type: "socks5"})
 	h := &Handler{Client: NewTelegramClient("test"), Manager: manage.New(cfg, ""), Admins: map[int64]bool{1: true}}
 	h.Client.BaseURL = ts.URL
-	if err := h.Handle(context.Background(), Update{Callback: &CallbackQuery{ID: "1", From: User{ID: 1}, Data: "app-set:chatgpt:DIRECT", Message: &Message{MessageID: 9, Chat: Chat{ID: 10}}}}); err != nil {
+	if err := h.Handle(context.Background(), Update{Callback: &CallbackQuery{ID: "1", From: User{ID: 1}, Data: "appset:chatgpt:DIRECT", Message: &Message{MessageID: 9, Chat: Chat{ID: 10}}}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(bodies) < 2 || !strings.Contains(bodies[len(bodies)-1], "ChatGPT") {
