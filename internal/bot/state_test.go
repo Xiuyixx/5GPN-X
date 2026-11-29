@@ -49,6 +49,47 @@ func TestStateStoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestStateStoreWelcomeSent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tgbot-state.json")
+	s := NewStateStore(path, "")
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh state: the welcome panel has not been sent.
+	if s.WelcomeSent() {
+		t.Fatal("fresh store reports WelcomeSent")
+	}
+	if err := s.MarkWelcomeSent(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.WelcomeSent() {
+		t.Fatal("MarkWelcomeSent did not stick in memory")
+	}
+	// Reload from disk: the flag survives, so a restart does
+	// not resend the panel.
+	s2 := NewStateStore(path, "")
+	if err := s2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if !s2.WelcomeSent() {
+		t.Fatal("reloaded store lost WelcomeSent")
+	}
+	// A state file from before the flag existed reads as
+	// false (upgrade sends the panel once).
+	legacy := filepath.Join(dir, "legacy-state.json")
+	if err := os.WriteFile(legacy, []byte(`{"offset": 7, "pending": {}, "ts": 1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s3 := NewStateStore(legacy, "")
+	if err := s3.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if s3.WelcomeSent() {
+		t.Fatal("legacy state without the flag reports WelcomeSent")
+	}
+}
+
 func TestStateStoreSeedsFromLegacyOffset(t *testing.T) {
 	dir := t.TempDir()
 	legacy := filepath.Join(dir, "tgbot-go.offset")
