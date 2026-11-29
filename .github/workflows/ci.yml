@@ -15,98 +15,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: ShellCheck
-        run: |
-          shellcheck -x install.sh lib/common.sh lib/dns.sh lib/cert.sh lib/services.sh lib/exits.sh lib/rules.sh lib/uninstall.sh lib/update-rules.sh lib/renew-hook.sh lib/host-setup.sh
-          shellcheck -x tests/*.sh
-      - name: Python compile + ruff
-        run: |
-          python3 -m py_compile lib/*.py
-          pipx run ruff==0.15.20 check lib/ tests/
-
-  shell-python-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: APNs real mosdns loopback integration
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+      - name: gofmt + go vet
         run: |
           set -euo pipefail
-          dir="$(mktemp -d)"
-          trap 'rm -rf "$dir"' EXIT
-          curl -fsSL --retry 3 --max-time 120 https://github.com/IrineSistiana/mosdns/releases/download/v5.3.4/mosdns-linux-amd64.zip -o "$dir/mosdns.zip"
-          echo "3abcc73080789eb1ccca78dab5049b85ac1e9b8f865ab60158a527b77cd72e85  $dir/mosdns.zip" | sha256sum -c -
-          python3 - "$dir" <<'PY'
-          import pathlib, sys, zipfile
-          base = pathlib.Path(sys.argv[1])
-          with zipfile.ZipFile(base / "mosdns.zip") as archive:
-              member = next(name for name in archive.namelist() if name.rstrip("/").endswith("mosdns"))
-              binary = base / "mosdns"
-              binary.write_bytes(archive.read(member))
-              binary.chmod(0o755)
-          PY
-          PGW_TEST_MOSDNS="$dir/mosdns" python3 tests/test_apns_dns_integration.py
-      - name: Run shell test suite
-        run: |
-          for t in tests/*.sh; do
-            echo "RUN $t"
-            sudo -E bash "$t"
-          done
-      - name: Run python test suite
-        run: |
-          for t in tests/*.py; do
-            echo "RUN $t"
-            case "$t" in
-              tests/test_quick_install_branches.py|tests/test_quick_install_source.py|tests/test_tgbot_setup.py|tests/test_upgrade_transaction.py|tests/test_raw_install_entrypoint.py) sudo -E python3 "$t" ;;
-              *) python3 "$t" ;;
-            esac
-          done
-
-  # Cross-distro coverage: install.sh claims Debian + RHEL-family support, so
-  # run the hermetic policy tests inside apt-based and dnf-based containers.
-  distro-matrix-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        container: ["debian:12", "rockylinux:9"]
-    container: ${{ matrix.container }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install test deps
-        run: |
-          if command -v apt-get >/dev/null 2>&1; then
-            apt-get update && apt-get install -y --no-install-recommends python3 procps systemd openssl git
-          elif command -v dnf >/dev/null 2>&1; then
-            dnf install -y python3 procps systemd openssl git
-          fi
-      - name: Run shell test suite
-        run: |
-          set -e
-          for t in tests/*.sh; do
-            echo "RUN $t"
-            bash "$t"
-          done
-      - name: Run python test suite
-        run: |
-          set -e
-          for t in tests/*.py; do
-            echo "RUN $t"
-            python3 "$t"
-          done
-
-  powershell-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Run PowerShell policy tests
-        run: |
-          for t in tests/*.ps1; do
-            echo "RUN $t"
-            pwsh -NoProfile -File "$t"
-          done
+          test -z "$(gofmt -l cmd internal)"
+          go vet ./...
 
   go-tests:
     runs-on: ubuntu-latest
@@ -116,16 +32,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: 'stable'
-      - name: Test Go core and runtime installer
+      - name: Test Go runtime
         run: |
           set -euo pipefail
           go test ./...
           go vet ./...
-          bash tests/test_go_runtime_installer.sh
-          PGW_GO_PREFIX="$(mktemp -d)" PGW_GO_CONFIG="$(mktemp -u)" PGW_GO_OFFSET="$(mktemp -u)" PGW_GO_ENABLE=0 scripts/install-go-runtime.sh >/tmp/5gpn-go-install.out
-          test -s /tmp/5gpn-go-install.out
-          for prog in quic-proxy; do
-            dir="$(mktemp -d)"
-            cp "lib/${prog}.go" "lib/${prog}_test.go" "$dir/"
-            (cd "$dir" && go mod init "$prog" >/dev/null && go vet ./... && go test ./...)
-          done

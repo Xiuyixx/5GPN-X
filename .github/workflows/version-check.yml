@@ -1,9 +1,13 @@
 name: Upstream version check
 
-# install.sh pins mihomo/mosdns for reproducible installs. This workflow runs
-# monthly, compares the pinned defaults against the latest upstream releases,
-# and opens (or updates) a single tracking issue when they drift. It never
-# bumps versions automatically.
+# internal/install/env.go holds the locked sing-box version
+# (SingBoxVersion). This workflow runs monthly, compares the pinned
+# default against the latest upstream release, and opens (or
+# updates) a single tracking issue when it drifts. It never bumps
+# versions automatically. The old mihomo/mosdns locks were removed
+# with the components themselves (U6): the Go installer never
+# downloads them, so there is nothing to drift-check there any
+# more — sing-box is the only downloaded binary left.
 
 on:
   schedule:
@@ -27,22 +31,18 @@ jobs:
 
       - name: Compare pinned vs latest upstream versions
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          pinned_mihomo="$(sed -nE 's/^MIHOMO_VERSION_DEFAULT="([^"]+)"/\1/p' install.sh)"
-          pinned_mosdns="$(sed -nE 's/^MOSDNS_VERSION_DEFAULT="([^"]+)"/\1/p' install.sh)"
+          pinned_singbox="$(sed -nE 's/^[[:space:]]*SingBoxVersion = "([^"]+)"/\1/p' internal/install/env.go)"
 
-          latest_mihomo="$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -r .tag_name | sed 's/^v//')"
-          latest_mosdns="$(curl -fsSL https://api.github.com/repos/IrineSistiana/mosdns/releases/latest | jq -r .tag_name | sed 's/^v//')"
+          latest_singbox="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name | sed 's/^v//')"
 
-          echo "mihomo: pinned=${pinned_mihomo} latest=${latest_mihomo}"
-          echo "mosdns: pinned=${pinned_mosdns} latest=${latest_mosdns}"
+          echo "sing-box: pinned=${pinned_singbox} latest=${latest_singbox}"
 
           drift=()
-          [[ "$pinned_mihomo" == "$latest_mihomo" ]] || drift+=("mihomo")
-          [[ "$pinned_mosdns" == "$latest_mosdns" ]] || drift+=("mosdns")
+          [[ "$pinned_singbox" == "$latest_singbox" ]] || drift+=("sing-box")
 
           if [[ ${#drift[@]} -eq 0 ]]; then
             echo "All pinned versions are up to date."
@@ -52,14 +52,13 @@ jobs:
           title="上游版本更新提醒：${drift[*]} 有新 release"
           body_file="$(mktemp)"
           {
-            echo "月度版本检查发现以下锁定版本已落后于上游，请评估后手动升级 \`install.sh\` 并更新对应 sha256 校验值："
+            echo "月度版本检查发现以下锁定版本已落后于上游，请评估后手动升级 \`internal/install/env.go\` 中的锁定值："
             echo
             echo "| 组件 | 当前锁定 | 最新 release |"
             echo "|---|---|---|"
-            [[ "$pinned_mihomo" == "$latest_mihomo" ]] || echo "| mihomo | v${pinned_mihomo} | v${latest_mihomo} |"
-            [[ "$pinned_mosdns" == "$latest_mosdns" ]] || echo "| mosdns | v${pinned_mosdns} | v${latest_mosdns} |"
+            [[ "$pinned_singbox" == "$latest_singbox" ]] || echo "| sing-box | v${pinned_singbox} | v${latest_singbox} |"
             echo
-            echo "升级步骤：改 \`MIHOMO_VERSION_DEFAULT\` / \`MOSDNS_VERSION_DEFAULT\`，下载新 release 产物重新计算 sha256 并更新 \`lib/exits.sh\` / \`lib/services.sh\` 中的校验表。"
+            echo "升级步骤：改 \`SingBoxVersion\`（\`internal/install/env.go\`），并同步 \`internal/dataplane/process\` 里的 SHA256 / 大小锁定值。"
             echo
             echo "_此 issue 由 version-check 工作流自动创建；同标题存在 open issue 时不会重复创建。_"
           } > "$body_file"
