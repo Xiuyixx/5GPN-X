@@ -34,7 +34,14 @@
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
 ```
 
-按提示输入 DoT 域名。自动化安装请在 `sudo` 后提供 `DOMAIN`（可选 `EMAIL`）：
+执行后按提示在终端输入安装信息（即使通过管道运行也会在终端提问）：
+- **网关域名**（必填，需已 A 记录指向本机；脚本会先校验解析，解析到别的 IP 时会问是否继续）
+- **证书邮箱**（可留空，用于接收证书到期提醒）
+- **落地节点链接**（可留空，装完后也可在 Bot 里添加；填了会加为 `node1` 出口，默认出口仍为本机直出）
+- **Telegram Bot Token**（可留空，装完后也可在 Bot 里配置；输入时不回显）
+- **Telegram 数字 ID**（只有填了 Bot Token 时才问，多个用英文逗号分隔）
+
+已在环境变量里提供的值不会再问。无交互安装请在 `sudo` 后提供（至少 `DOMAIN`）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
@@ -51,7 +58,7 @@ go build -o 5gpn-ctl ./cmd/5gpn-ctl
 sudo ./5gpn-ctl
 ```
 
-按提示输入 DoT 域名。自动化安装至少提供 `DOMAIN`，可选提供 `EMAIL`：
+按提示输入域名；证书邮箱可通过 `EMAIL` 设置。直接在终端运行 `./5gpn-ctl` 时，未设 `DOMAIN` 会在终端提示输入（安装器从标准输入读取；管道输入 EOF 时直接报 DOMAIN 缺失，不会空转）。落地节点（`PGW_NODE`）、Bot Token（`TG_BOT_TOKEN`）与管理员 ID（`TG_ADMIN_IDS`）同样可通过环境变量提供。
 
 ```bash
 sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
