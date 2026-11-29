@@ -96,6 +96,45 @@ func TestValidateSourceDir(t *testing.T) {
 	}
 }
 
+// TestCheckSourceParentsAllowsRootOwnedAncestorsForNonRootOperator
+// is the CI #759 regression test: ValidateSourceDir (wired into
+// prepareSource by M8) rejected a non-root operator whose source
+// sat under root-owned /tmp, because the ownership check compared
+// every ancestor against euid only. Root-owned ancestors must be
+// accepted for any operator; only a third-party owner is rejected.
+func TestCheckSourceParentsAllowsRootOwnedAncestorsForNonRootOperator(t *testing.T) {
+	root, err := os.MkdirTemp("/root", "5gpn-src-test-*")
+	if err != nil {
+		t.Skipf("cannot create root-owned temp dir: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	src := filepath.Join(root, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pretend to be a non-root operator (uid 1001): every ancestor
+	// is root-owned, which must be accepted.
+	if err := checkSourceParentsForEuid(src, 1001); err != nil {
+		t.Errorf("root-owned ancestors should be allowed for a non-root operator: %v", err)
+	}
+	// A third-party owner is still rejected: chown the source's
+	// parent to uid 1001 and check as a different operator.
+	parent := filepath.Join(root, "other")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(parent, 1001, 1001); err != nil {
+		t.Skipf("cannot chown test dir: %v", err)
+	}
+	other := filepath.Join(parent, "src")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSourceParentsForEuid(other, 1002); err == nil {
+		t.Error("an ancestor owned by a third party should be rejected")
+	}
+}
+
 // fakeGit records calls and answers from scripted state; no git
 // binary is ever invoked.
 type fakeGit struct {

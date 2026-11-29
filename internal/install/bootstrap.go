@@ -236,7 +236,13 @@ func ValidateSourceDir(sourceDir, runtimeDir string) error {
 }
 
 func checkSourceParents(sourceDir string) error {
-	euid := os.Geteuid()
+	return checkSourceParentsForEuid(sourceDir, os.Geteuid())
+}
+
+// checkSourceParentsForEuid is checkSourceParents with the effective
+// UID injected, so tests can exercise the non-root case (CI runs as
+// the runner user under root-owned /tmp) without dropping privileges.
+func checkSourceParentsForEuid(sourceDir string, euid int) error {
 	parent := filepath.Dir(sourceDir)
 	check := parent
 	for check != "/" && check != "." && check != "" {
@@ -253,8 +259,15 @@ func checkSourceParents(sourceDir string) error {
 			group = st.Gid
 		}
 		perm := info.Mode().Perm()
-		if int(owner) != euid {
-			return fmt.Errorf("source parent must be root-owned: %s", check)
+		// An ancestor must belong to root or to the operator
+		// running the installer — never to a third party who
+		// could plant or swap the source tree under it. (The
+		// previous check compared against euid only, so a
+		// non-root operator — e.g. CI running as the runner
+		// user under root-owned /tmp — was rejected with
+		// "source parent must be root-owned: /tmp".)
+		if owner != 0 && int(owner) != euid {
+			return fmt.Errorf("source parent must be owned by root or the current user: %s", check)
 		}
 		// NB: FileMode.Perm() masks to 0777, so the sticky bit
 		// must be read from the full mode, not from perm.
