@@ -1,0 +1,193 @@
+package manage
+
+// N6 hot-reload regressions: Manager.Reload must pick up, in the
+// same process (no restart), both halves of the live routing
+// state — the compiled rule table (written by another process,
+// e.g. 5gpn-ctl) and the default exit (current-exit file) — and
+// must keep the previous table when a recompile fails.
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestManagerReloadPicksUpRuleChangeFromAnotherProcess(t *testing.T) {
+	tree := newD21Tree(t, "smart")
+	m := tree.mgr
+	m.SetRulesStore(tree.store)
+	if err := m.RefreshRules(); err != nil {
+		t.Fatalf("RefreshRules: %v", err)
+	}
+	if d := m.Decision("", "telegram.org"); d.Rule != "RULE-SET,telegram,proxy" {
+		t.Fatalf("setup: Decision(telegram.org) = %+v", d)
+	}
+	// Simulate 5gpn-ctl in another process: rewrite the rules
+	// file on disk directly, bypassing this manager's Store.Apply
+	// (which only refreshes the ctl process's own table). Reload
+	// is the only thing that can see the change in this process.
+	if err := os.WriteFile(tree.store.RulesPath, []byte("DOMAIN-SUFFIX,example.org,Proxy\nFINAL,direct\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if d := m.Decision("", "example.org"); d.Action != "proxy" || d.Egress != "DIRECT" || d.Rule != "DOMAIN-SUFFIX,example.org,proxy" {
+		t.Fatalf("after Reload: Decision(example.org) = %+v, want proxy:DIRECT via the new rule", d)
+	}
+	if d := m.Decision("", "telegram.org"); d.Rule != "FINAL" {
+		t.Fatalf("after Reload: Decision(telegram.org) = %+v, want FINAL (old rule removed)", d)
+	}
+}
+
+func TestManagerReloadPicksUpExitChange(t *testing.T) {
+	tree := newD21Tree(t, "smart")
+	m := tree.mgr
+	m.SetRulesStore(tree.store)
+	if err := m.RefreshRules(); err != nil {
+		t.Fatalf("RefreshRules: %v", err)
+	}
+	// Default local: the GEOSITE rule still decides (no mode
+	// short-circuit anymore).
+	if d := m.Decision("", "telegram.org"); d.Rule != "RULE-SET,telegram,proxy" {
+		t.Fatalf("setup: Decision(telegram.org) = %+v", d)
+	}
+	// Another process switches the default exit to local: the
+	// rule still decides, and only unmatched traffic changes
+	// (FINAL goes from the old default to DIRECT).
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if d := m.Decision("", "telegram.org"); d.Action != "proxy" || d.Egress != "DIRECT" || d.Rule != "RULE-SET,telegram,proxy" {
+		t.Fatalf("after exit switch to local: Decision(telegram.org) = %+v, want proxy:DIRECT via the RULE-SET rule", d)
+	}
+	if d := m.Decision("", "unmatched.example"); d.Action != "DIRECT" || d.Rule != "FINAL" {
+		t.Fatalf("after exit switch to local: Decision(unmatched) = %+v, want DIRECT FINAL", d)
+	}
+	// A legacy "smart" value in the file reads as local, and the
+	// rule chain still applies.
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("smart\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if d := m.Decision("", "telegram.org"); d.Rule != "RULE-SET,telegram,proxy" {
+		t.Fatalf("after exit switch to legacy smart: Decision(telegram.org) = %+v, want the GEOSITE rule", d)
+	}
+	// A named default exit only catches unmatched traffic now:
+	// the rule still decides telegram.org, FINAL goes to node1.
+	// The exit must exist for real (on disk and in the config):
+	// only the default switch itself is out-of-band, as it
+	// would be from another process. The store must know the
+	// exit exists: CompileTable synthesises FINAL,<exit> from
+	// the current exit, and the target only resolves when
+	// ExitExists says so (the gateway wires it the same way in
+	// runAllContext); the engine resolves the bare proxy rule's
+	// default egress through the manager's exit store (see
+	// buildEngineLocked).
+	if _, err := m.AddExit("node1", testSSURI); err != nil {
+		t.Fatal(err)
+	}
+	tree.store.ExitExists = func(name string) bool { return name == "node1" }
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("node1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if d := m.Decision("", "telegram.org"); d.Action != "node1" || d.Egress != "node1" || d.Rule != "RULE-SET,telegram,proxy" {
+		t.Fatalf("after exit switch to node1: Decision(telegram.org) = %+v, want proxy:node1 via the RULE-SET rule", d)
+	}
+	if d := m.Decision("", "unmatched.example"); d.Action != "node1" || d.Rule != "FINAL" {
+		t.Fatalf("after exit switch to node1: Decision(unmatched) = %+v, want FINAL node1", d)
+	}
+}
+
+func TestManagerReloadKeepsOldTableOnFailure(t *testing.T) {
+	tree := newD21Tree(t, "smart")
+	m := tree.mgr
+	m.SetRulesStore(tree.store)
+	if err := m.RefreshRules(); err != nil {
+		t.Fatalf("RefreshRules: %v", err)
+	}
+	if err := os.WriteFile(tree.store.RulesPath, []byte("BOGUS,,\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err == nil {
+		t.Fatal("Reload with a broken rules file should fail")
+	}
+	if d := m.Decision("", "telegram.org"); d.Rule != "RULE-SET,telegram,proxy" {
+		t.Fatalf("after failed Reload: Decision(telegram.org) = %+v, want the previous table", d)
+	}
+}
+
+func TestManagerReloadWithoutStoreRefreshesDefaultExitOnly(t *testing.T) {
+	tree := newD21Tree(t, "smart")
+	m := tree.mgr
+	// No rules store attached: Reload is still a default-exit
+	// refresh, not an error.
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload without a store: %v", err)
+	}
+	// No store means no GEOSITE set: telegram.org falls through
+	// to FINAL, which the reload synced to the local default.
+	if d := m.Decision("", "telegram.org"); d.Action != "DIRECT" || d.Rule != "FINAL" {
+		t.Fatalf("after Reload: Decision(telegram.org) = %+v, want DIRECT FINAL", d)
+	}
+}
+
+func TestManagerReloadBringsUpNamedExit(t *testing.T) {
+	// N2: a reload that switches the default exit to a named exit
+	// must bring that exit's bridge up in THIS process.
+	// Refreshing the default alone would leave the gateway
+	// deciding the exit with no dialer for it, and the fail-closed
+	// gateway would drop every connection until a restart.
+	tree := newD21Tree(t, "smart")
+	m := tree.mgr
+	if _, err := m.AddExitURI("node1", testSSURI); err != nil {
+		t.Fatal(err)
+	}
+	eng := &mockEngine{}
+	m.SetExitEngine(eng)
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("node1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if len(eng.ups) != 1 || eng.ups[0] != "node1" {
+		t.Fatalf("engine ups after Reload to node1 = %v, want [node1]", eng.ups)
+	}
+	// Switching back to local brings no bridge up.
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload to local: %v", err)
+	}
+	if len(eng.ups) != 1 {
+		t.Fatalf("engine ups after Reload to local = %v, want no further Up", eng.ups)
+	}
+	// And with no engine wired at all, Reload to a named exit
+	// is still a mode refresh, not an error (ErrEngineNotWired
+	// is ignored).
+	m.SetExitEngine(nil)
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("node1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload without an engine: %v", err)
+	}
+	// No store attached, so the GEOSITE set is unregistered and
+	// telegram.org falls through to FINAL — now node1.
+	if d := m.Decision("", "telegram.org"); d.Action != "node1" || d.Rule != "FINAL" {
+		t.Fatalf("after Reload: Decision = %+v, want FINAL node1", d)
+	}
+}
