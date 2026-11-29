@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -508,5 +509,40 @@ func TestManagerRemoveReclaimsOnDiskOnlyBridge(t *testing.T) {
 	}
 	if err := m2.Remove(context.Background(), "jp"); !errors.Is(err, ErrInstanceNotFound) {
 		t.Fatalf("second Remove = %v, want ErrInstanceNotFound", err)
+	}
+}
+
+// Two concurrent Adds for the same exit must start exactly one
+// bridge: the second sees the in-flight Add (M30) and fails,
+// instead of both passing the existence check and starting two
+// sing-box processes for one exit.
+func TestManagerAddConcurrentSameNameStartsOneBridge(t *testing.T) {
+	m, _ := testManager(t)
+	mapped := outbounds.Mapped{Outbound: outbounds.Direct("jp")}
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = m.Add(context.Background(), "jp", mapped)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	succeeded := 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent Adds: %d succeeded, want exactly 1 (errs=%v)", succeeded, errs)
+	}
+	inst, ok := m.Get("jp")
+	if !ok || !inst.Running() {
+		t.Fatalf("one registered running bridge expected after concurrent Adds, got ok=%v inst=%+v", ok, inst)
 	}
 }

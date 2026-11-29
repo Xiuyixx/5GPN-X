@@ -70,6 +70,7 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
 	"github.com/Xiuyixx/5GPN-X/internal/node"
+	"github.com/Xiuyixx/5GPN-X/internal/rules"
 )
 
 // Default production paths, mirroring the shell variables
@@ -282,6 +283,17 @@ type ExitStore struct {
 	// 12s registration gate proves real data flow through the
 	// node, then the bridge is torn down again.
 	addVerifier func(ctx context.Context, exit *egress.Exit) error
+	// routingLock, when set, acquires the routing flock
+	// (rules.Store.Lock) around reads and writes of the rules
+	// file (M16): the rules Store serialises its own SetRules /
+	// AddRule through that flock, and the exit store's rule
+	// guards and rewrites must serialise against it too, or a
+	// concurrent Bot edit can interleave with a delete/rename
+	// and lose a rule line. Unset, the default routing lock
+	// (rules.NewStore().Lock, honouring PGW_ROUTING_LOCK_FILE)
+	// is used. Manager.SetRulesStore wires the attached store's
+	// Lock here so both sides flock the same file.
+	routingLock func() (func(), error)
 }
 
 // NewExitStore returns a store for paths (empty fields resolve to
@@ -344,6 +356,30 @@ func (s *ExitStore) SetAddVerifier(fn func(ctx context.Context, exit *egress.Exi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.addVerifier = fn
+}
+
+// SetRoutingLock installs the routing flock used around rules-file
+// reads and writes (M16). Pass a rules.Store's Lock method value;
+// nil restores the default routing lock. Callers must not hold
+// the lock while calling in: every helper below acquires and
+// releases it for one read/write, so nested acquisition would
+// block on its own flock.
+func (s *ExitStore) SetRoutingLock(fn func() (func(), error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.routingLock = fn
+}
+
+// lockRouting acquires the routing flock for one rules-file
+// read/write. Callers hold s.mu already; the flock is a separate
+// (cross-process) lock and is released by the returned unlock
+// function. A failure to acquire it fails the operation rather
+// than racing the rules store.
+func (s *ExitStore) lockRouting() (func(), error) {
+	if s.routingLock != nil {
+		return s.routingLock()
+	}
+	return rules.NewStore().Lock()
 }
 
 func (s *ExitStore) proberOrDefault() egress.Prober {
@@ -1021,9 +1057,12 @@ func (s *ExitStore) removeExitFilesLocked(name string) {
 // DeleteExit removes an exit, mirroring del_exit: "local" cannot be
 // removed, unknown exits are an error, exits referenced by routing
 // rules or a policy mapping are refused, and the active exit is
-// switched to "local" first. The switch is best-effort, as in the
-// original (exit_down errors are ignored there); the bridge
-// removal is not — an engine that implements ExitRemover stops
+// switched to "local" first. Unlike the original, the switch to
+// local is NOT best-effort (M14): if it fails, the exit is left in
+// place and the error is returned — deleting the files while the
+// exit is still the current exit would leave current-exit naming
+// an exit that no longer exists. The bridge
+// removal is not best-effort either — an engine that implements ExitRemover stops
 // the bridge and deletes its config, and a failure there fails
 // the deletion, so a deleted exit never leaves a bridge running.
 func (s *ExitStore) DeleteExit(ctx context.Context, name string) error {
@@ -1044,9 +1083,12 @@ func (s *ExitStore) DeleteExit(ctx context.Context, name string) error {
 		return fmt.Errorf("cannot remove exit %q: it is referenced by routing rules", name)
 	}
 	if current, _ := s.currentExitLocked(); current == name {
-		// Best-effort, as in the original (its set_exit failure
-		// does not stop the removal).
-		_, _, _ = s.applyCurrentExitLocked(ctx, egress.Local)
+		// M14: the switch to local must succeed before any file
+		// is deleted. The original ignored this failure, which
+		// deleted the active exit out from under current-exit.
+		if _, _, err := s.applyCurrentExitLocked(ctx, egress.Local); err != nil {
+			return fmt.Errorf("cannot remove active exit %q: switch to local failed: %w", name, err)
+		}
 	}
 	if s.engine != nil {
 		if exit, err := s.loadExitLocked(name); err == nil {
@@ -1187,7 +1229,7 @@ func (s *ExitStore) RenameExit(ctx context.Context, oldName, newName string) err
 		}
 	}
 	if rulesRef {
-		if err := rewriteRulesTarget(s.paths.RulesFile, oldName, newName); err != nil {
+		if err := s.rewriteRulesTargetLocked(oldName, newName); err != nil {
 			return fail(fmt.Errorf("failed to rewrite rules for renamed exit %q: %w", oldName, err))
 		}
 	}
@@ -1636,6 +1678,13 @@ func (s *ExitStore) referencedByRulesLocked(name string) (bool, error) {
 	if s.paths.RulesFile == "" {
 		return false, nil
 	}
+	// M16: read under the routing flock, so a concurrent
+	// SetRules/AddRule cannot rewrite the file mid-read.
+	unlock, err := s.lockRouting()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	data, err := os.ReadFile(s.paths.RulesFile)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1665,13 +1714,23 @@ func ruleActionNamesExit(action, name string) bool {
 	return strings.EqualFold(action, "proxy:"+name)
 }
 
-// dropRulesTargetFile deletes the rule lines whose action names an
+// dropRulesTargetLocked deletes the rule lines whose action names an
 // exit (bare name or proxy:<name>, including a FINAL line naming
 // it), preserving every other line byte-for-byte. It is the
 // no-store fallback for Manager.DeleteExit; with a rules store
 // attached the drop goes through the store (SetRules) so the
-// compiled table refreshes atomically.
-func dropRulesTargetFile(path, name string) error {
+// compiled table refreshes atomically. The read-modify-write runs
+// under the routing flock (M16).
+func (s *ExitStore) dropRulesTargetLocked(name string) error {
+	path := s.paths.RulesFile
+	if path == "" {
+		return nil
+	}
+	unlock, err := s.lockRouting()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1704,6 +1763,15 @@ func (s *ExitStore) ruleTargetsLocked() []string {
 	if s.paths.RulesFile == "" {
 		return nil
 	}
+	// Same routing-flock discipline as the other rules-file
+	// readers (M16): a concurrent rewrite must not interleave
+	// with this read. A lock failure yields no targets (the
+	// caller treats it as "nothing to pre-start").
+	unlock, err := s.lockRouting()
+	if err != nil {
+		return nil
+	}
+	defer unlock()
 	data, err := os.ReadFile(s.paths.RulesFile)
 	if err != nil {
 		return nil
@@ -1734,12 +1802,19 @@ func (s *ExitStore) ruleTargetsLocked() []string {
 	return out
 }
 
-// rewriteRulesTarget rewrites the last comma field old->proxy:new
+// rewriteRulesTargetLocked rewrites the last comma field old->proxy:new
 // in rules.conf, preserving every other line byte-for-byte (the
 // rename_exit awk, minus the trailing-newline handling). Both
 // spellings of the reference are rewritten: the bare exit name
-// and the canonical proxy:<name> action.
-func rewriteRulesTarget(path, oldName, newName string) error {
+// and the canonical proxy:<name> action. The read-modify-write
+// runs under the routing flock (M16).
+func (s *ExitStore) rewriteRulesTargetLocked(oldName, newName string) error {
+	path := s.paths.RulesFile
+	unlock, err := s.lockRouting()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err

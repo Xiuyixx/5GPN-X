@@ -83,6 +83,8 @@ func TestTryAdoptAcceptsSemanticallyEqualConfig(t *testing.T) {
 	}
 
 	m2 := listeningManager(t, dir)
+	var logs []string
+	m2.WithLogf(func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
 	inst, err := m2.Add(context.Background(), "jp", outbounds.Mapped{Outbound: outbounds.Direct("jp")})
 	if err != nil {
 		t.Fatalf("second-process Add: %v", err)
@@ -93,8 +95,8 @@ func TestTryAdoptAcceptsSemanticallyEqualConfig(t *testing.T) {
 	if first, ok := m1.Get("jp"); !ok || !first.Running() || first.PID() != firstPID {
 		t.Fatalf("adoption must not disturb the original bridge (pid %d)", firstPID)
 	}
-	if note, ok := m2.AdoptNote("jp"); !ok || !strings.Contains(note, "adopted live bridge") {
-		t.Fatalf("AdoptNote = %q, %v, want an adoption note", note, ok)
+	if joined := strings.Join(logs, "\n"); !strings.Contains(joined, "adopted live bridge") {
+		t.Fatalf("adoption was not logged: %v", logs)
 	}
 }
 
@@ -117,6 +119,8 @@ func TestTryAdoptMismatchNamesFieldsNotSecrets(t *testing.T) {
 		"server_port": 8388, "method": "aes-256-gcm", "password": "different-two",
 	}}
 	m2 := listeningManager(t, dir)
+	var logs []string
+	m2.WithLogf(func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) })
 	inst, err := m2.Add(context.Background(), "jp", other)
 	if err != nil {
 		t.Fatalf("Add with a changed exit: %v", err)
@@ -124,15 +128,12 @@ func TestTryAdoptMismatchNamesFieldsNotSecrets(t *testing.T) {
 	if inst.SocksAddr() != "127.0.0.1:7891" {
 		t.Fatalf("replacement instance = %s, want 127.0.0.1:7891", inst.SocksAddr())
 	}
-	note, ok := m2.AdoptNote("jp")
-	if !ok {
-		t.Fatal("a config mismatch must leave an AdoptNote")
-	}
+	note := strings.Join(logs, "\n")
 	if !strings.Contains(note, "password") {
-		t.Fatalf("AdoptNote = %q, want it to name the differing field", note)
+		t.Fatalf("mismatch log = %q, want it to name the differing field", note)
 	}
 	if strings.Contains(note, "s3cret-one") || strings.Contains(note, "different-two") {
-		t.Fatalf("AdoptNote = %q, must never leak secret values", note)
+		t.Fatalf("mismatch log = %q, must never leak secret values", note)
 	}
 }
 
@@ -443,5 +444,45 @@ func TestInstanceCrashIsLoggedToFile(t *testing.T) {
 	}
 	if last := inst.LastExit(); last == nil || !strings.Contains(last.Error(), "signal: killed") {
 		t.Fatalf("LastExit = %v, want the wait error", last)
+	}
+}
+
+// When an adopted bridge moves to a new port, the Manager must
+// tell the dialer owner (M27): the hook fires with the new
+// address when the gateway re-syncs, so the gateway can
+// re-register its dialer instead of dialing the dead old port.
+func TestAdoptedPortMoveNotifiesSocksAddrChanged(t *testing.T) {
+	_, dir := testManager(t)
+	m1 := listeningManager(t, dir) // the gateway
+	m1.adoptWatchInterval = time.Hour
+	m2 := listeningManager(t, dir) // the first ctl process
+	mapped := outbounds.Mapped{Outbound: outbounds.Direct("jp")}
+	if _, err := m2.Add(context.Background(), "jp", mapped); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	m1.WithSocksAddrChanged(func(name, addr string) { got = append(got, name+"@"+addr) })
+	if _, err := m1.Add(context.Background(), "jp", mapped); err != nil {
+		t.Fatalf("gateway adopt: %v", err)
+	}
+	// ctl restarts the bridge on a new port.
+	second, _ := m2.Get("jp")
+	killPID(t, second.PID())
+	cfgBytes, err := BridgeConfig([]outbounds.Mapped{mapped}, "jp", 7892)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sing-box", "jp.json"), cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m3 := listeningManager(t, dir)
+	if _, err := m3.Add(context.Background(), "jp", mapped); err != nil {
+		t.Fatalf("ctl restart on a new port: %v", err)
+	}
+	if err := m1.Start(context.Background(), "jp"); err != nil {
+		t.Fatalf("gateway bring-up after port move: %v", err)
+	}
+	if len(got) != 1 || got[0] != "jp@127.0.0.1:7892" {
+		t.Fatalf("OnSocksAddrChanged calls = %v, want [jp@127.0.0.1:7892]", got)
 	}
 }

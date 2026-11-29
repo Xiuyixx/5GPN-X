@@ -68,6 +68,20 @@ type Manager struct {
 	// adoptWatchInterval is the poll period of the adopted-bridge
 	// watcher (2s in production; tests shorten it).
 	adoptWatchInterval time.Duration
+	// pending names an Add currently in flight (M30): the
+	// existence check and the registration are separated by
+	// adoption, allocation, config write and start, so a second
+	// concurrent Add for the same name would pass the check and
+	// start a second sing-box. A name in pending is rejected
+	// like an existing one.
+	pending map[string]bool
+	// onSocksAddrChanged, when set, is called when an adopted
+	// bridge moves to a new port (M27): the gateway dialer was
+	// registered against the old address at Up time, so the
+	// caller must re-register it (registry.Replace) — this
+	// Manager cannot do that itself (the registry lives in the
+	// install engine, outside this package).
+	onSocksAddrChanged func(name, addr string)
 }
 
 // NewManager returns a Manager for base (defaults applied). base
@@ -83,6 +97,7 @@ func NewManager(base Config) *Manager {
 		ports:              NewPortAllocator(DefaultSocksPortBase),
 		adoptNotes:         map[string]string{},
 		adoptWatchInterval: 2 * time.Second,
+		pending:            map[string]bool{},
 	}
 }
 
@@ -104,14 +119,36 @@ func (m *Manager) logfLine(format string, args ...any) {
 	}
 }
 
-// AdoptNote returns the last adoption decision recorded for name
-// ("adopted live bridge ..." / "existing bridge config differs:
-// ..."), if any.
-func (m *Manager) AdoptNote(name string) (string, bool) {
+// WithSocksAddrChanged installs the hook called when an adopted
+// bridge moves to a new SOCKS port (M27). The hook receives the
+// new address; the caller re-registers the gateway dialer against
+// it. Nil disables it.
+func (m *Manager) WithSocksAddrChanged(fn func(name, addr string)) *Manager {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	note, ok := m.adoptNotes[name]
-	return note, ok
+	m.onSocksAddrChanged = fn
+	return m
+}
+
+func (m *Manager) socksAddrChangedFn() func(name, addr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.onSocksAddrChanged
+}
+
+// withCrashLog defaults an instance config's OnCrash to a
+// Manager-log line (M25): without it a crashing owned bridge is
+// only visible in its own log file — the management plane never
+// sees the crash. (There is no alert hook; the log line is the
+// signal. A caller-supplied OnCrash is kept.)
+func (m *Manager) withCrashLog(cfg Config) Config {
+	if cfg.OnCrash != nil {
+		return cfg
+	}
+	cfg.OnCrash = func(name string, err error) {
+		m.logfLine("bridge %q crashed: %v", name, err)
+	}
+	return cfg
 }
 
 func (m *Manager) setAdoptNote(name, note string) {
@@ -166,9 +203,19 @@ func (m *Manager) Add(ctx context.Context, name string, mapped outbounds.Mapped)
 		m.mu.Unlock()
 		return nil, fmt.Errorf("instance %q already exists", name)
 	}
+	if m.pending[name] {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("instance %q is already being added", name)
+	}
+	m.pending[name] = true
 	validate := m.validate
 	probeIPv6 := m.probeIPv6
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.pending, name)
+		m.mu.Unlock()
+	}()
 
 	// N2: a bridge for this exit may already be running in
 	// another process (a ctl invocation, or an earlier daemon
@@ -215,6 +262,7 @@ func (m *Manager) Add(ctx context.Context, name string, mapped outbounds.Mapped)
 	cfg.Name = name
 	cfg.ConfigPath = configPath
 	cfg.SocksPort = port
+	cfg = m.withCrashLog(cfg)
 	inst, err = NewInstance(cfg)
 	if err != nil {
 		_ = os.Remove(configPath)
@@ -275,7 +323,7 @@ func (m *Manager) Add(ctx context.Context, name string, mapped outbounds.Mapped)
 // identical in effect but differ in formatting, key order or
 // renderer version — and the acceptance run showed cross-process
 // Add killing a live bridge on every call. A mismatch now records
-// exactly which fields differ (AdoptNote / Logf) instead of
+// exactly which fields differ (via Logf) instead of
 // silently restarting.
 func (m *Manager) tryAdopt(name string, mapped outbounds.Mapped) (*Instance, bool, int, error) {
 	configPath := ConfigPathFor(m.ConfigDir(), name)
@@ -323,6 +371,7 @@ func (m *Manager) tryAdopt(name string, mapped outbounds.Mapped) (*Instance, boo
 	cfg.Name = name
 	cfg.ConfigPath = configPath
 	cfg.SocksPort = port
+	cfg = m.withCrashLog(cfg)
 	inst, err := NewInstance(cfg)
 	if err != nil {
 		return nil, false, 0, err
@@ -340,6 +389,12 @@ func (m *Manager) tryAdopt(name string, mapped outbounds.Mapped) (*Instance, boo
 	inst.doneClosed = true
 	inst.mu.Unlock()
 	m.mu.Lock()
+	if existing, ok := m.instances[name]; ok {
+		// A concurrent Add/Adopt registered first: return the
+		// registered instance instead of overwriting it (M30).
+		m.mu.Unlock()
+		return existing, true, port, nil
+	}
 	m.instances[name] = inst
 	m.external[name] = true
 	m.ports.MarkUsed(port, name)
@@ -722,10 +777,23 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 	if err := inst.Start(ctx); err != nil {
 		return err
 	}
-	if needVerify {
-		if err := m.verifyListening(inst); err != nil {
+	// L33: verify listening after every Start, not only
+	// adopted/failed ones: a plain Start can also land on a
+	// stolen port (another process took it after allocation),
+	// which used to leave a dialer pointed at a dead port.
+	// A failed verification is a hard error on the
+	// adopted/failed recovery paths (the caller must report
+	// the bring-up as failed), but only a warning on a plain
+	// Start: the CLI engine tests run a deliberately
+	// SOCKS-deaf stub bridge whose process starts fine but
+	// never answers, and making plain Start fail would break
+	// that contract. The warning still makes a dead bridge
+	// visible at start time instead of silent.
+	if err := m.verifyListening(inst); err != nil {
+		if needVerify {
 			return err
 		}
+		m.logfLine("bridge %q: %v", inst.Name(), err)
 	}
 	m.mu.Lock()
 	delete(m.external, name)
@@ -762,8 +830,16 @@ func (m *Manager) syncAdoptedPort(name string, inst *Instance) bool {
 	if !probeSOCKS5WithRetry(addr, 2*time.Second) {
 		return false
 	}
+	oldAddr := inst.SocksAddr()
 	inst.SyncSocksPortFromDisk()
 	m.ports.MarkUsed(port, name)
+	if newAddr := inst.SocksAddr(); newAddr != oldAddr {
+		// M27: the gateway dialer was registered against the
+		// old address — tell the owner to re-register it.
+		if fn := m.socksAddrChangedFn(); fn != nil {
+			fn(name, newAddr)
+		}
+	}
 	return true
 }
 
@@ -905,31 +981,38 @@ func (m *Manager) ApplyConfig(ctx context.Context, name string, newConfig []byte
 // and the next --set-exit starts a second one beside it.
 func (m *Manager) Remove(ctx context.Context, name string) error {
 	_ = ctx
+	// L34: stop first, unregister after. Unregistering first
+	// left a live bridge with no registered owner — and a
+	// failed stop meant the bridge kept running while the
+	// Manager had already forgotten it.
 	m.mu.Lock()
 	inst, ok := m.instances[name]
 	ext := m.external[name]
-	if ok {
-		delete(m.instances, name)
-		delete(m.external, name)
-	}
 	m.mu.Unlock()
 	if !ok {
 		return m.removeOnDiskOnly(name)
 	}
 	if ext {
 		if err := stopBridgeProcess(inst.ConfigPath(), m.base.StopTimeout); err != nil {
+			// Still registered, so the removal can be retried.
 			return fmt.Errorf("remove instance %q: %w", name, err)
 		}
 		if probeSOCKS5(inst.SocksAddr()) {
 			return fmt.Errorf("remove instance %q: bridge still listening on %s but its process cannot be found", name, inst.SocksAddr())
 		}
 	} else {
+		// Owned-stop errors stay ignored, as before: a dead
+		// process is nothing to stop.
 		_ = inst.Stop()
 	}
 	if err := os.Remove(inst.ConfigPath()); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove instance %q: delete config: %w", name, err)
 	}
 	m.ports.Release(inst.SocksPort())
+	m.mu.Lock()
+	delete(m.instances, name)
+	delete(m.external, name)
+	m.mu.Unlock()
 	return nil
 }
 

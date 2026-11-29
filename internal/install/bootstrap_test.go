@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testCommit = "0123456789abcdef0123456789abcdef01234567"
@@ -131,6 +132,33 @@ func (f *fakeGit) RevParseHEAD(ctx context.Context, dir string) (string, error) 
 }
 func (f *fakeGit) StatusPorcelain(ctx context.Context, dir string) (string, error) {
 	return f.status, nil
+}
+
+// TestPruneSourceBackupsKeepsLatest (M10): old
+// <source>.backup-*/ dirs are pruned, keeping only the newest
+// one (the rollback copy for the latest replace).
+func TestPruneSourceBackupsKeepsLatest(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	now := time.Now()
+	for i, name := range []string{"src.backup-20260101T000000Z.aaa", "src.backup-20260102T000000Z.bbb", "src.backup-20260103T000000Z.ccc"} {
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mt := now.Add(-time.Duration(3-i) * time.Hour)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneSourceBackups(src)
+	matches, _ := filepath.Glob(filepath.Join(root, "src.backup-*"))
+	if len(matches) != 1 {
+		t.Fatalf("expected one backup dir kept, got %v", matches)
+	}
+	if !strings.HasSuffix(matches[0], "src.backup-20260103T000000Z.ccc") {
+		t.Fatalf("newest backup should be kept, got %v", matches)
+	}
 }
 
 func TestPrepareSourceCleanCheckout(t *testing.T) {

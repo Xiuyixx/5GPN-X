@@ -48,10 +48,17 @@ func CreateBackup(backupDir string, roots []string) (string, error) {
 		}
 		if err := addToTar(tw, root); err != nil {
 			_ = closeErr()
+			// A failed backup must not leave a half-written tar
+			// behind: a later upgrade (or an operator) would
+			// mistake it for a usable restore point.
+			_ = os.Remove(outPath)
 			return "", fmt.Errorf("backup %s: %w", root, err)
 		}
 	}
 	if err := closeErr(); err != nil {
+		// The archive failed to close cleanly (disk full,
+		// truncated gzip): it is not a restorable backup.
+		_ = os.Remove(outPath)
 		return "", err
 	}
 	return outPath, nil

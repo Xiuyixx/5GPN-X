@@ -191,6 +191,61 @@ const (
 	maxPendingBytes     = 32 << 10
 )
 
+// Version Negotiation reply rate limit (L40): burst 5 replies
+// per source, refilling at 5/min (one token per 12s); buckets
+// idle for 5 minutes are evicted, and the map never holds more
+// than 4096 sources (a new source past the cap gets no reply
+// until an idle bucket is evicted).
+const (
+	vnBurst         = 5
+	vnRefillSeconds = 12.0
+	vnBucketIdle    = 5 * time.Minute
+	maxVNBuckets    = 4096
+)
+
+type vnBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// allowVersionNegotiation reports whether the server may answer
+// one more unsupported-version Initial from clientAddr with a
+// Version Negotiation packet.
+func (s *Server) allowVersionNegotiation(clientAddr *net.UDPAddr) bool {
+	key := clientAddr.String()
+	now := time.Now()
+	s.vnMu.Lock()
+	defer s.vnMu.Unlock()
+	if s.vnBuckets == nil {
+		s.vnBuckets = map[string]*vnBucket{}
+	}
+	b, ok := s.vnBuckets[key]
+	if !ok {
+		if len(s.vnBuckets) >= maxVNBuckets {
+			for k, v := range s.vnBuckets {
+				if now.Sub(v.last) > vnBucketIdle {
+					delete(s.vnBuckets, k)
+				}
+			}
+			if len(s.vnBuckets) >= maxVNBuckets {
+				return false
+			}
+		}
+		b = &vnBucket{tokens: vnBurst, last: now}
+		s.vnBuckets[key] = b
+	}
+	b.tokens += now.Sub(b.last).Seconds() / vnRefillSeconds
+	if b.tokens > vnBurst {
+		b.tokens = vnBurst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
 // udpConn is the minimal listener surface the server needs, so tests
 // can inject a recording fake. WriteToUDPFrom sends from src (the
 // destination the client dialled, as reported by the pktinfo read
@@ -220,6 +275,16 @@ type Server struct {
 
 	pendMu  sync.Mutex
 	pending map[string]*pending
+
+	// vnMu/vnBuckets is the per-source token bucket for Version
+	// Negotiation replies (L40): a VN reply is smaller than the
+	// Initial that triggers it, so there is no amplification,
+	// but an attacker spraying unsupported-version Initials
+	// from one address could still make the server answer
+	// forever. Burst 5, refill 5/min; the map is bounded and
+	// idle buckets are evicted, so it cannot grow without bound.
+	vnMu      sync.Mutex
+	vnBuckets map[string]*vnBucket
 
 	stats stats
 	done  chan struct{}
@@ -619,6 +684,9 @@ func (s *Server) isSelf(host string) bool {
 // DCID is the client's SCID, its SCID the client's DCID.
 func (s *Server) sendVersionNegotiation(data []byte, clientAddr *net.UDPAddr, dstIP net.IP) {
 	if s.conn == nil || len(data) < minInitialDatagram {
+		return
+	}
+	if !s.allowVersionNegotiation(clientAddr) {
 		return
 	}
 	_, dcid, scid, ok := ParseLongHeader(data)

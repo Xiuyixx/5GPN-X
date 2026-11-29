@@ -134,6 +134,10 @@ func TestDNSArg(t *testing.T) {
 		{"1.1.1.1 8.8.8.8", "1.1.1.1 8.8.8.8"},
 		{"1.1.1.1,8.8.8.8", "1.1.1.1 8.8.8.8"},
 		{"1.1.1.1:53", "1.1.1.1:53"},
+		{"[::1]", "::1"},
+		{"[1.1.1.1]", "1.1.1.1"},
+		{"[::1]:53", "::1"},
+		{"[::1]:5353", ""},
 		{"https://1.1.1.1", ""},
 		{"1.1.1.1:5353", ""},
 		{"not-an-ip", ""},
@@ -147,7 +151,7 @@ func TestDNSArg(t *testing.T) {
 }
 
 func TestFormatCheckResults(t *testing.T) {
-	rows := ParseCheckExitsOutput("us  1.2.3.4:443  UP\njp  5.6.7.8:443  DOWN\n")
+	rows := [][3]string{{"us", "1.2.3.4:443", "UP"}, {"jp", "5.6.7.8:443", "DOWN"}}
 	got := FormatCheckResults(rows)
 	if !strings.Contains(got, "🩺 <b>出口节点连通性</b>（端到端：经出口实测数据流）　⚠️ 有出口未通过端到端探测") {
 		t.Fatalf("header wrong: %q", got)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,33 @@ func TestFastSetAdapterFidelity(t *testing.T) {
 		if got, want := cs.Match(a), s2.MatchIP(a); got != want {
 			t.Fatalf("CIDRSet.Match(%q) = %v, Set.MatchIP = %v", ip, got, want)
 		}
+	}
+}
+
+// The audit's CIDRSet construction: 10.0.0.0/8 plus 10.1.0.0/16
+// ... 10.70.0.0/16. Sorted by start address, the /8 sits more
+// than 64 entries before the insertion point for 10.255.255.255,
+// so the old 64-entry backtrack returned false for an address
+// that IS in the set (fail-open for block rules on nested
+// user RULE-SETs). The longest-prefix index must match it.
+func TestCIDRSetNestedContainingPrefix(t *testing.T) {
+	cs := NewCIDRSet()
+	cs.AddRule("10.0.0.0/8")
+	for i := 1; i <= 70; i++ {
+		cs.AddRule("10." + strconv.Itoa(i) + ".0.0/16")
+	}
+	cs.Finalize()
+	if !cs.Match(netip.MustParseAddr("10.255.255.255")) {
+		t.Fatal("10.255.255.255 should match 10.0.0.0/8")
+	}
+	if !cs.Match(netip.MustParseAddr("10.42.1.2")) {
+		t.Fatal("10.42.1.2 should match 10.42.0.0/16 (and 10.0.0.0/8)")
+	}
+	if cs.Match(netip.MustParseAddr("11.0.0.1")) {
+		t.Fatal("11.0.0.1 should not match")
+	}
+	if got := len(cs.Prefixes()); got != 71 {
+		t.Fatalf("Prefixes = %d, want 71", got)
 	}
 }
 

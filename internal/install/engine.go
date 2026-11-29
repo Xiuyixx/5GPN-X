@@ -65,7 +65,30 @@ func (e *SingBoxEngine) ipv4Preferred() bool {
 
 // NewSingBoxEngine returns an engine for mgr. registry may be nil.
 func NewSingBoxEngine(mgr *process.Manager, registry *egress.Registry) *SingBoxEngine {
-	return &SingBoxEngine{mgr: mgr, registry: registry, prober: NewBridgeProber()}
+	e := &SingBoxEngine{mgr: mgr, registry: registry, prober: NewBridgeProber()}
+	// M27: an adopted bridge that restarts on a new port leaves the
+	// gateway dialing the old port unless the dialer is
+	// re-registered — wire the manager's hook to do it.
+	if mgr != nil {
+		mgr.WithSocksAddrChanged(e.OnSocksAddrChanged)
+	}
+	return e
+}
+
+// OnSocksAddrChanged re-registers the SOCKS5 dialer for an adopted
+// bridge that moved to a new address. Called via
+// process.Manager.WithSocksAddrChanged. It touches only the
+// registry (never the bridge manager), so it cannot deadlock with
+// the watcher's lock.
+func (e *SingBoxEngine) OnSocksAddrChanged(name, addr string) {
+	if e.registry == nil || addr == "" {
+		return
+	}
+	d := egress.NewSOCKS5Dialer(addr)
+	if !e.ipv4Preferred() {
+		d.SetHasV6(egress.ProbeSocks5IPv6(addr, 4*time.Second))
+	}
+	_ = e.registry.Replace(name, d)
 }
 
 var _ manage.ExitEngine = (*SingBoxEngine)(nil)

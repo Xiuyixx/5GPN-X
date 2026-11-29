@@ -129,22 +129,3 @@ func TestAcceptLoopPermanentErrorRetries(t *testing.T) {
 		t.Fatal("acceptLoop did not exit after listener close")
 	}
 }
-
-func TestIsTemporaryAcceptError(t *testing.T) {
-	cases := []struct {
-		err  error
-		want bool
-	}{
-		{&os.SyscallError{Syscall: "accept", Err: syscall.EMFILE}, true},
-		{&os.SyscallError{Syscall: "accept", Err: syscall.ENFILE}, true},
-		{&os.SyscallError{Syscall: "accept", Err: syscall.ENOMEM}, true},
-		{&os.SyscallError{Syscall: "accept", Err: syscall.ECONNABORTED}, true},
-		{net.ErrClosed, false},
-		{errors.New("accept: invalid argument"), false},
-	}
-	for _, tc := range cases {
-		if got := isTemporaryAcceptError(tc.err); got != tc.want {
-			t.Errorf("isTemporaryAcceptError(%v) = %v, want %v", tc.err, got, tc.want)
-		}
-	}
-}

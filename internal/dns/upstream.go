@@ -102,6 +102,16 @@ func withECS(req *mdns.Msg, subnet string) *mdns.Msg {
 	} else {
 		ecs.Family = 1
 	}
+	// At most one EDNS0_SUBNET may be present: when the client
+	// already sent one, replace it in place instead of appending
+	// a second (strict upstreams answer a doubled ECS with
+	// FORMERR).
+	for i, o := range opt.Option {
+		if _, ok := o.(*mdns.EDNS0_SUBNET); ok {
+			opt.Option[i] = ecs
+			return out
+		}
+	}
 	opt.Option = append(opt.Option, ecs)
 	return out
 }

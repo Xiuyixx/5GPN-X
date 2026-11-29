@@ -15,9 +15,9 @@ import (
 // built IP_PKTINFO / IPV6_PKTINFO message parses back to the same
 // destination address.
 func TestPktinfoOOBRoundTrip(t *testing.T) {
-	src4 := net.ParseIP("177.0.143.27")
+	src4 := net.ParseIP("203.0.113.27")
 	if dst := parsePktinfo(buildPktinfoOOB(false, src4)); !dst.Equal(src4) {
-		t.Fatalf("IPv4 oob round-trip = %v, want 177.0.143.27", dst)
+		t.Fatalf("IPv4 oob round-trip = %v, want 203.0.113.27", dst)
 	}
 	src6 := net.ParseIP("2001:db8::1")
 	if dst := parsePktinfo(buildPktinfoOOB(true, src6)); !dst.Equal(src6) {

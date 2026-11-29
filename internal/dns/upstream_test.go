@@ -2,6 +2,7 @@ package dns
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -291,5 +292,25 @@ func TestWithECSReusesExistingOPT(t *testing.T) {
 	}
 	if _, ok := opt.Option[0].(*mdns.EDNS0_SUBNET); !ok {
 		t.Fatalf("OPT option = %T, want EDNS0_SUBNET", opt.Option[0])
+	}
+}
+
+// A client that already sent an EDNS0_SUBNET must not end up
+// with a second one appended (strict upstreams answer a doubled
+// ECS with FORMERR): withECS replaces it in place.
+func TestWithECSReplacesExistingSubnet(t *testing.T) {
+	req := new(mdns.Msg)
+	req.SetQuestion("example.com.", mdns.TypeA)
+	req.SetEdns0(1232, false)
+	opt := req.IsEdns0()
+	opt.Option = append(opt.Option, &mdns.EDNS0_SUBNET{Code: mdns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, SourceScope: 0, Address: net.ParseIP("192.0.2.1")})
+	out := withECS(req, "139.226.48.1")
+	outOpt := out.IsEdns0()
+	if outOpt == nil || len(outOpt.Option) != 1 {
+		t.Fatalf("OPT options = %d, want exactly 1 (replaced, not appended)", len(outOpt.Option))
+	}
+	subnet, ok := outOpt.Option[0].(*mdns.EDNS0_SUBNET)
+	if !ok || subnet.Address.String() != "139.226.48.1" {
+		t.Fatalf("ECS = %+v, want the new subnet 139.226.48.1", outOpt.Option[0])
 	}
 }

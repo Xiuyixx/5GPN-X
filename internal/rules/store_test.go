@@ -2,12 +2,14 @@ package rules
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeRulesetRoundTripper serves a minimal valid rule list for the
@@ -609,4 +611,137 @@ func TestStoreMigrateOverridesProxyWithoutTarget(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(mosdnsDir, "override-proxy.txt")); !os.IsNotExist(err) {
 		t.Fatal("override-proxy.txt should be deleted after migration")
 	}
+}
+
+// A RULE-SET fetch failure must not fail the whole compile for a
+// proxy/direct rule: the rule is skipped with a log and the rest
+// of the table (including the good rules) still compiles, so a
+// SIGHUP reload is not bricked by one dead third-party list host
+// and the new exit's bridge still comes up.
+func TestCompileTableSkipsFailedRuleSetProxyRule(t *testing.T) {
+	s, _ := testStore(t, "WTT")
+	logs := []string{}
+	s.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	rules := "RULE-SET,https://example.com/dead-list.yaml,proxy\n" +
+		"DOMAIN-SUFFIX,good.example,proxy:WTT\n"
+	if err := os.WriteFile(s.RulesPath, []byte(rules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	table, m, err := s.CompileTable()
+	if err != nil {
+		t.Fatalf("CompileTable with a dead proxy rule-set: %v", err)
+	}
+	for _, r := range table.Rules {
+		if r.Kind == RuleSet && strings.Contains(r.Value, "dead-list.yaml") {
+			t.Fatalf("dead rule-set rule survived the compile: %v", r)
+		}
+	}
+	found := false
+	for _, r := range m.Rules {
+		if r.Kind == DomainSuffix && r.Value == "good.example" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("good rule missing from compiled model: %+v", m.Rules)
+	}
+	if len(logs) == 0 || !strings.Contains(strings.Join(logs, "\n"), "dead-list.yaml") {
+		t.Fatalf("skip was not logged: %v", logs)
+	}
+}
+
+// The same fetch failure for a block rule must still fail the
+// compile: dropping a block rule would be fail-open.
+func TestCompileTableFailsOnFailedRuleSetBlockRule(t *testing.T) {
+	s, _ := testStore(t, "WTT")
+	if err := os.WriteFile(s.RulesPath, []byte("RULE-SET,https://example.com/dead-list.yaml,block\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CompileTable(); err == nil {
+		t.Fatal("dead block rule-set accepted; a dropped block rule would be fail-open")
+	}
+}
+
+// A rule whose exit no longer exists is skipped (proxy/direct),
+// not a whole-table failure; the good rules still compile. (With
+// exit knowledge the legacy-category migration already folds an
+// unknown exit to the default proxy; the skip here covers a store
+// with no exit knowledge at all, where resolveTarget cannot
+// validate the name.)
+func TestCompileTableSkipsRuleWithUnknownExit(t *testing.T) {
+	s, _ := testStore(t, "WTT")
+	s.ExitExists = nil
+	s.ListExits = nil
+	rules := "DOMAIN-SUFFIX,gone.example,proxy:DeletedExit\n" +
+		"DOMAIN-SUFFIX,good.example,direct\n"
+	if err := os.WriteFile(s.RulesPath, []byte(rules), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	table, _, err := s.CompileTable()
+	if err != nil {
+		t.Fatalf("CompileTable with an unknown-exit rule: %v", err)
+	}
+	for _, r := range table.Rules {
+		if r.Value == "gone.example" {
+			t.Fatalf("unknown-exit rule survived the compile: %v", r)
+		}
+	}
+	found := false
+	for _, r := range table.Rules {
+		if r.Value == "good.example" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("good rule missing from compiled table: %+v", table.Rules)
+	}
+}
+
+// A slow (hanging) rule-set host must not hang the reload: the
+// whole table is bounded to 10s, after which the proxy rule is
+// skipped and the compile succeeds.
+func TestCompileTableSlowRuleSetServerIsBounded(t *testing.T) {
+	s, _ := testStore(t, "WTT")
+	// The fake client serves the speedtest default; a hanging
+	// transport stands in for the dead list host.
+	s.Client = &http.Client{Transport: hangingRulesetRoundTripper{}}
+	if err := os.WriteFile(s.RulesPath, []byte("RULE-SET,https://example.com/slow-list.yaml,proxy\nDOMAIN-SUFFIX,good.example,proxy:WTT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, m, err := s.CompileTable()
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("CompileTable with a hanging rule-set host: %v", err)
+	}
+	if elapsed > 20*time.Second {
+		t.Fatalf("compile took %v, want it bounded near 10s", elapsed)
+	}
+	found := false
+	for _, r := range m.Rules {
+		if r.Kind == DomainSuffix && r.Value == "good.example" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("good rule missing after slow rule-set skip: %+v", m.Rules)
+	}
+}
+
+// hangingRulesetRoundTripper serves the speedtest default and
+// blocks forever on any other URL (until the request ctx ends).
+type hangingRulesetRoundTripper struct{}
+
+func (hangingRulesetRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.String() == "https://clashios.app/static/rules/speedtest-domain-set.yaml" {
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("DOMAIN-SUFFIX,speedtest.net\n")),
+			Request:    req,
+		}, nil
+	}
+	<-req.Context().Done()
+	return nil, req.Context().Err()
 }

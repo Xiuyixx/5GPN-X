@@ -18,6 +18,7 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/rules"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
+	"github.com/Xiuyixx/5GPN-X/internal/version"
 )
 
 const (
@@ -185,6 +186,16 @@ func (c *CLI) Run(ctx context.Context, args []string) int {
 			return c.usageError("usage: 5gpn-ctl --help")
 		}
 		fmt.Fprint(c.out(), usageText)
+		return exitOK
+	case "version", "--version":
+		// The self-update backend verifies the swapped-in 5gpn-ctl
+		// by running `<binary> version` (same shape as `5gpn-go
+		// version`); without this the post-update version check
+		// cannot see 5gpn-ctl at all.
+		if len(rest) != 0 {
+			return c.usageError("usage: 5gpn-ctl version")
+		}
+		fmt.Fprintf(c.out(), "5gpn-ctl %s\n", version.Version)
 		return exitOK
 	}
 
@@ -483,6 +494,7 @@ Options:
                  egress → connect → app); exit 1 when any layer fails.
   --uninstall    Remove all installed components
   -ios          Regenerate iOS DoT profile and QR code
+  version       Print the 5gpn-ctl version
   -h, --help     Show this help
 
 Environment variables (for non-interactive use):
@@ -499,4 +511,32 @@ Environment variables (for non-interactive use):
   TG_STATE_FILE   tgbot getUpdates offset state file (default: /var/lib/5gpn/tgbot-state.json)
   FIREWALL_MODE  preserve (default) | auto | managed.
                  preserve keeps the existing host firewall untouched and only
+                 logs the ports that must be open (SSH, 80/443, 853, 8111);
+                 the egress-marking rules are still applied.
+                 auto adds allow rules to the firewall that is already
+                 there — active UFW first, then running firewalld, then
+                 the nft fgpn table, then iptables — and leaves the
+                 rest of the ruleset alone.
+                 managed takes over the firewall ruleset: it installs
+                 the full generated ruleset (nftables.conf, or the
+                 iptables equivalent) and replaces what was there.
+                 An unknown value warns and falls back to preserve.
+  LOWMEM         "" (default) auto-detects by RAM; "1"/"yes"/"true"/"on"
+                 force low-memory mode on, any other value forces it off.
+  PGW_TUNING     essential (default) | performance. essential applies
+                 only the safe system tuning (IP forwarding, BBR when
+                 available); performance adds the aggressive throughput
+                 tuning on top.
+  PGW_COMMIT     40-hex commit on main to bootstrap from; "" (default)
+                 resolves the tip of main from the remote.
+  PGW_NODE       Initial landing-node proxy URI (e.g. ss://...) at
+                 install time; "" (default) installs with no node —
+                 one can be added later in the Bot.
+  PGW_SRC_DIR    Source directory to build from; "" (default) uses the
+                 default source dir.
+  FGPN_NONINTERACTIVE
+                 1 skips the installer's prompts (non-interactive
+                 install); DOMAIN must then be set, or the install
+                 fails with a clear message instead of waiting for
+                 input that can never arrive.
 `

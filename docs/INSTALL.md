@@ -7,7 +7,7 @@
 ## 1. 安装前检查
 
 - 使用 Ubuntu 20.04+、Debian 11+、RHEL 8+ 或 Fedora 39+。
-- 架构为 `amd64` 或 `arm64`，内存至少 512 MB（推荐 1 GB 以上）。
+- 架构为 `amd64` 或 `arm64`，建议至少 512 MB 内存（推荐 1 GB 以上）。
 - 以 root 运行，并准备公网 IPv4。
 - 将一个域名的 A 记录指向服务器公网 IP；安装器会再次验证。
 - 检查端口：公网 TCP 853（DoT）、TCP 80（证书验证），需要时开放 TCP 8111（iOS 描述文件）；客户端网段（透明代理）需要 TCP 80/443 和 UDP 443。默认 `FIREWALL_MODE=preserve`，安装器不会接管主机防火墙。
@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
 ```
 
-脚本固定安装 Release `v1.2.6`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
+脚本固定安装 Release `v1.2.7`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
 
 手动安装（备选）：把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
 
@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 git clone https://github.com/Xiuyixx/5GPN-X.git /opt/5gpn-source
 cd /opt/5gpn-source
 go build -o 5gpn-ctl ./cmd/5gpn-ctl
-PGW_COMMIT=$(git rev-parse HEAD) sudo ./5gpn-ctl
+sudo env PGW_COMMIT=$(git rev-parse HEAD) ./5gpn-ctl
 ```
 
 安装器需要 `PGW_COMMIT`（40 位完整 SHA）来确定安装目标；不设时通过 git 解析 `main`（需联网）。
@@ -67,7 +67,7 @@ sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 - 升级失败会保留 `.install-attempt`、备份和日志；修复问题后重跑即可。
 - 有未提交修改的 Git 源码会先备份；非 Git 源码目录不会被自动覆盖。
 
-完整 Git checkout 中构建出的 `5gpn-ctl` 会把源码目录准备到 `PGW_COMMIT` 指定的提交再构建：干净检出时 fetch + 检出该提交；脏检出、非 Git 目录或缺失时用干净克隆替换（旧树归档保留，不删除）。手动维护源码时，先自行检出已审核提交，再运行 `PGW_COMMIT=<检出的完整 SHA> sudo ./5gpn-ctl --upgrade`；这一方式不经过提交标记发布流程。一般用户仍建议用 `5gpn-ctl --upgrade` 或 Bot 的检查更新。
+完整 Git checkout 中构建出的 `5gpn-ctl` 会把源码目录准备到 `PGW_COMMIT` 指定的提交再构建：干净检出时 fetch + 检出该提交；脏检出、非 Git 目录或缺失时用干净克隆替换（旧树归档保留，不删除）。手动维护源码时，先自行检出已审核提交，再运行 `sudo env PGW_COMMIT=<检出的完整 SHA> ./5gpn-ctl --upgrade`；这一方式不经过提交标记发布流程。一般用户仍建议用 `5gpn-ctl --upgrade` 或 Bot 的检查更新。
 
 `--status`、`--update-rules` 等管理参数由 `5gpn-ctl` 本身处理，不会误触发安装或升级。
 
@@ -131,7 +131,7 @@ sing-box 使用锁定版本 `1.14.5` 及 SHA256 校验；mihomo 与 mosdns 已�
 
 ### iOS 通知延迟 / 打开应用才收到
 
-`push.apple.com` 及其子域默认返回真实地址，避免 APNs 的 TCP/5223 连接被送到不支持该端口的网关；显式 `--proxy-domain` 覆盖仍优先。设备所在的蜂窝/专网需允许直达 Apple TCP/5223（443 回退），不应仅在本网关开放入站 5223 来代替。
+`push.apple.com` 及其子域默认返回真实地址，避免 APNs 的 TCP/5223 连接被送到不支持该端口的网关；`push.apple.com` 与 `dns.google` 等内置例外不可被自定义规则或显式 `--proxy-domain` 覆盖。设备所在的蜂窝/专网需允许直达 Apple TCP/5223（443 回退），不应仅在本网关开放入站 5223 来代替。
 
 升级后切换一次飞行模式，让 iOS 重建 DNS 和 APNs 连接，然后锁屏空闲 5–10 分钟，由另一设备发送消息验证。不要强制结束应用。若仍延迟，应检查实际 APNs DNS 响应、设备到 Apple 的路由及端口、iOS 通知权限/专注模式/定时摘要；只验证服务启动或 DNS 正常不能证明推送已恢复。
 

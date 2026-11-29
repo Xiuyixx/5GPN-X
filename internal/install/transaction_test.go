@@ -100,6 +100,15 @@ func TestUpgradeTransactionRollbackFailureKeepsSnapshot(t *testing.T) {
 	if _, statErr := os.Stat(txn.Dir()); statErr != nil {
 		t.Errorf("snapshot must be kept when rollback fails: %v", statErr)
 	}
+	// L1: a failed rollback is not single-shot — a retry that
+	// also fails must report its error again, not nil.
+	err = txn.Rollback(context.Background(),
+		func(ctx context.Context) error { return errors.New("daemon-reload failed") },
+		func(ctx context.Context, unit string) error { return nil },
+	)
+	if err == nil {
+		t.Error("a retry of a failed rollback must return its error, not nil")
+	}
 }
 
 func TestUpgradeSnapshotPathsDedup(t *testing.T) {
@@ -117,6 +126,30 @@ func TestUpgradeSnapshotPathsDedup(t *testing.T) {
 	}
 	if len(paths) == 0 {
 		t.Error("snapshot path list is empty")
+	}
+}
+
+// TestUpgradeSnapshotPathsCoversMutatedPaths (M4): the units,
+// renewal config and drop-ins UpgradeCode mutates must be
+// snapshotted, or a failed upgrade could not restore them.
+func TestUpgradeSnapshotPathsCoversMutatedPaths(t *testing.T) {
+	p := Paths{BaseDir: "/opt/5gpn", MosdnsDir: "/etc/mosdns", SystemdDir: "/etc/systemd/system"}
+	paths := UpgradeSnapshotPaths(p, "/etc/sysctl.d/99-5gpn.conf")
+	for _, want := range []string{
+		"/etc/systemd/system/update-mosdns-rules.timer",
+		"/etc/systemd/system/update-mosdns-rules.service",
+		"/etc/letsencrypt/renewal",
+		"/etc/systemd/system/5gpn-go.service.d",
+	} {
+		found := false
+		for _, got := range paths {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("snapshot paths missing %s: %v", want, paths)
+		}
 	}
 }
 

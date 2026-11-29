@@ -137,11 +137,19 @@ func (m *Manager) saveAndReloadLocked(prev config.Config) error {
 	if m.runtimeReloader != nil {
 		if err := m.runtimeReloader(); err != nil {
 			m.cfg = prev
-			if prevErr == nil {
-				if werr := os.WriteFile(m.paths.Config, prevBytes, 0o600); werr != nil {
+			if prevErr != nil {
+				// M18: the config file did not exist before
+				// the save, so "restore the old bytes" means
+				// remove the file the save just created —
+				// leaving it would keep the new config on
+				// disk while memory rolled back to prev.
+				if rerr := os.Remove(m.paths.Config); rerr != nil && !os.IsNotExist(rerr) {
 					m.engine.Store(m.buildEngineLocked())
-					return fmt.Errorf("apply config failed (%v); rollback write also failed (%v)", err, werr)
+					return fmt.Errorf("apply config failed (%v); rollback (removing new config) also failed (%v)", err, rerr)
 				}
+			} else if werr := writeFileAtomic(m.paths.Config, prevBytes, 0o600); werr != nil {
+				m.engine.Store(m.buildEngineLocked())
+				return fmt.Errorf("apply config failed (%v); rollback write also failed (%v)", err, werr)
 			}
 			m.engine.Store(m.buildEngineLocked())
 			return fmt.Errorf("apply config failed, rolled back: %w", err)

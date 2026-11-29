@@ -11,50 +11,22 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/ruleset"
 )
 
-func TestParseKindsAndMatch(t *testing.T) {
+func TestParseKinds(t *testing.T) {
+	// Parse canonicalises each line (kind, value, target); rule
+	// matching itself lives in the policy engine, not on Rule
+	// (Rule.Matches was dead code - zero production callers).
 	cases := []struct {
-		name   string
-		lines  []string
-		domain string
-		ip     string
-		want   []bool // per rule
+		name  string
+		lines []string
+		kind  Kind
+		value string
 	}{
-		{
-			name:   "geosite matches via set",
-			lines:  []string{"GEOSITE,cn,Proxy"},
-			domain: "baidu.com",
-			want:   []bool{false}, // unresolved set never matches
-		},
-		{
-			name:  "geoip matches via set",
-			lines: []string{"GEOIP,cn,direct"},
-			ip:    "223.5.5.5",
-			want:  []bool{false}, // unresolved set never matches
-		},
-		{
-			name:   "ruleset matches via set",
-			lines:  []string{"RULE-SET,https://example.com/list.yaml,Proxy"},
-			domain: "example.com",
-			want:   []bool{false},
-		},
-		{
-			name:  "ip-cidr6 normalises to ip-cidr",
-			lines: []string{"IP-CIDR6,2001:db8::/32,Proxy"},
-			ip:    "2001:db8::1",
-			want:  []bool{true},
-		},
-		{
-			name:   "domain exact",
-			lines:  []string{"DOMAIN,example.com,Proxy"},
-			domain: "example.com",
-			want:   []bool{true},
-		},
-		{
-			name:   "domain suffix",
-			lines:  []string{"DOMAIN-SUFFIX,example.com,Proxy"},
-			domain: "www.example.com",
-			want:   []bool{true},
-		},
+		{"geosite folds to rule-set", []string{"GEOSITE,cn,Proxy"}, RuleSet, "cn"},
+		{"geoip stays geoip", []string{"GEOIP,cn,direct"}, GEOIP, "CN"},
+		{"ruleset keeps its URL", []string{"RULE-SET,https://example.com/list.yaml,Proxy"}, RuleSet, "https://example.com/list.yaml"},
+		{"ip-cidr6 normalises to ip-cidr", []string{"IP-CIDR6,2001:db8::/32,Proxy"}, IPCIDR, "2001:db8::/32"},
+		{"domain exact", []string{"DOMAIN,example.com,Proxy"}, Domain, "example.com"},
+		{"domain suffix", []string{"DOMAIN-SUFFIX,example.com,Proxy"}, DomainSuffix, "example.com"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,19 +34,14 @@ func TestParseKindsAndMatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var ip netip.Addr
-			if tc.ip != "" {
-				ip = netip.MustParseAddr(tc.ip)
+			if len(got) != 1 {
+				t.Fatalf("rules = %d, want 1", len(got))
 			}
-			for i, rule := range got {
-				if rule.Matches(tc.domain, ip) != tc.want[i] {
-					t.Errorf("rule %d Matches = %v, want %v", i, rule.Matches(tc.domain, ip), tc.want[i])
-				}
+			if got[0].Kind != tc.kind || got[0].Value != tc.value {
+				t.Errorf("rule = %v %q, want %v %q", got[0].Kind, got[0].Value, tc.kind, tc.value)
 			}
-			if tc.lines[0] != "" && strings.HasPrefix(tc.lines[0], "IP-CIDR6") {
-				if got[0].Kind != IPCIDR || got[0].Value != "2001:db8::/32" {
-					t.Errorf("IP-CIDR6 not normalised: kind=%v value=%v", got[0].Kind, got[0].Value)
-				}
+			if got[0].Set != nil {
+				t.Errorf("unresolved set rule has Set set")
 			}
 		})
 	}
@@ -260,17 +227,14 @@ func TestParseAndMatchFirstMatchInputs(t *testing.T) {
 	if len(got) != 3 || got[0].Raw != "DOMAIN-SUFFIX,openai.com,direct" {
 		t.Fatalf("rules: %#v", got)
 	}
-	if !got[0].Matches("api.openai.com", netip.Addr{}) {
-		t.Fatal("suffix did not match")
+	if got[0].Kind != DomainSuffix || got[0].Value != "openai.com" || got[0].Target != "direct" {
+		t.Fatalf("rule 0 = %v %q %q, want DOMAIN-SUFFIX openai.com direct", got[0].Kind, got[0].Value, got[0].Target)
 	}
-	if got[0].Matches("openai.example", netip.Addr{}) {
-		t.Fatal("suffix matched unrelated domain")
+	if got[1].Kind != DomainKeyword || got[1].Value != "claude" || got[1].Target != "proxy:WTT" {
+		t.Fatalf("rule 1 = %v %q %q, want DOMAIN-KEYWORD claude proxy:WTT", got[1].Kind, got[1].Value, got[1].Target)
 	}
-	if !got[1].Matches("api.claude.ai", netip.Addr{}) {
-		t.Fatal("keyword did not match")
-	}
-	if !got[2].Matches("", netip.MustParseAddr("1.2.3.9")) {
-		t.Fatal("cidr did not match")
+	if got[2].Kind != IPCIDR || got[2].Value != "1.2.3.0/24" || !got[2].prefix.Contains(netip.MustParseAddr("1.2.3.9")) {
+		t.Fatalf("rule 2 = %v %q prefix %v, want IP-CIDR 1.2.3.0/24 covering 1.2.3.9", got[2].Kind, got[2].Value, got[2].prefix)
 	}
 }
 

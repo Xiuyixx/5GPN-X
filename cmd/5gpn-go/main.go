@@ -112,7 +112,7 @@ func run(cmd string, args []string, configPath string) error {
 		}
 		if migrated, changed := config.MigrateGatewayIP(cfg); changed {
 			cfg = migrated
-			fmt.Fprintln(os.Stderr, "note: gateway_ip 177.0.143.27 -> 172.22.0.1 (one-time migration)")
+			fmt.Fprintf(os.Stderr, "note: gateway_ip %s -> %s (one-time migration)\n", cfg.DNS.PublicGatewayIP, cfg.DNS.GatewayIP)
 		}
 		if err := cfg.Save(configPath); err != nil {
 			return err

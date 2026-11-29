@@ -275,3 +275,92 @@ func writeSelfSignedCertCN(t *testing.T, certFile, keyFile, cn string) {
 	}
 	keyOut.Close()
 }
+
+// A dead plaintext diagnostic listener must not kill DoT: Serve
+// keeps running and the listener is restarted with backoff.
+func TestServerPlaintextListenerDeathKeepsDoT(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
+	writeSelfSignedCert(t, certFile, keyFile)
+
+	srv, err := NewServer(Config{
+		DoTListen: "127.0.0.1:0",
+		DNSListen: "127.0.0.1:0",
+		Upstream:  []string{"1.1.1.1:53"},
+		GatewayIP: "203.0.113.10",
+		CertFile:  certFile,
+		KeyFile:   keyFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	// Wait until both listeners are up, then kill the plaintext one.
+	var plainAddr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		if srv.tcp != nil {
+			plainAddr = srv.tcp.Addr().String()
+		}
+		srv.mu.Unlock()
+		if plainAddr != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if plainAddr == "" {
+		t.Fatal("server did not start listening")
+	}
+	srv.mu.Lock()
+	ln := srv.tcp
+	srv.mu.Unlock()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close plaintext listener: %v", err)
+	}
+
+	// Serve must still be running after the restart backoff
+	// (1s), and the plaintext listener must answer again on a
+	// (possibly new) port.
+	answered := false
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			t.Fatalf("Serve returned after plaintext listener died: %v", err)
+		default:
+		}
+		srv.mu.Lock()
+		addr := ""
+		if srv.tcp != nil {
+			addr = srv.tcp.Addr().String()
+		}
+		srv.mu.Unlock()
+		if addr != "" {
+			client := &mdns.Client{Net: "tcp", Timeout: 2 * time.Second}
+			req := new(mdns.Msg)
+			req.SetQuestion("example.com.", mdns.TypeAAAA)
+			if resp, _, err := client.Exchange(req, addr); err == nil && resp.Rcode == mdns.RcodeSuccess {
+				answered = true
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !answered {
+		t.Fatal("plaintext diagnostic listener did not come back after being killed")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("Serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not stop after context cancel")
+	}
+}

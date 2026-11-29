@@ -134,13 +134,15 @@ func stubOps() *Ops {
 		ExplainRule: func(ctx context.Context, sample string) (string, string, error) {
 			return "DOMAIN-SUFFIX," + sample + ",direct", "由手机直连（不经网关），网站看到手机 IP", nil
 		},
-		DotStatus:         func(ctx context.Context) string { return "🛠️ <b>5GPN 管理</b>" },
-		SetDotDomain:      func(ctx context.Context, domain string) (string, string) { return "✅ <b>DoT 域名已更新</b>", "" },
-		ForceSetDotDomain: func(ctx context.Context, domain string) string { return "⚠️ <b>DoT 域名已强制更换</b>" },
-		SetDNS:            func(ctx context.Context, kind, text string) string { return "✅ <b>国际 DNS 已更新</b>" },
-		RenewCert:         func(ctx context.Context) string { return "✅ <b>证书已续期</b>并重载网关" },
-		RestartServices:   func(ctx context.Context) string { return "✅ <b>服务已重启</b>" },
-		DotDNSStatus:      func(ctx context.Context) string { return "🌐 <b>DNS 设置</b>" },
+		DotStatus:    func(ctx context.Context) string { return "🛠️ <b>5GPN 管理</b>" },
+		SetDotDomain: func(ctx context.Context, domain string) (string, string) { return "✅ <b>DoT 域名已更新</b>", "" },
+		ForceSetDotDomain: func(ctx context.Context, domain string) (string, bool) {
+			return "⚠️ <b>DoT 域名已强制更换</b>", true
+		},
+		SetDNS:          func(ctx context.Context, kind, text string) string { return "✅ <b>国际 DNS 已更新</b>" },
+		RenewCert:       func(ctx context.Context) string { return "✅ <b>证书已续期</b>并重载网关" },
+		RestartServices: func(ctx context.Context) string { return "✅ <b>服务已重启</b>" },
+		DotDNSStatus:    func(ctx context.Context) string { return "🌐 <b>DNS 设置</b>" },
 		CheckUpdate: func(ctx context.Context) (bool, string, string, error) {
 			return true, "v1.3.1", "新版本说明", nil
 		},

@@ -139,3 +139,25 @@ func TestApplyExitRulesNoTool(t *testing.T) {
 		t.Error("no firewall tool: nothing should be written")
 	}
 }
+
+// A failing `nft -f` must be visible, not silently swallowed:
+// ApplyExitRules still returns nil (SetupFirewall degrades
+// gracefully when nft is broken), but it logs a warning naming
+// the file and the failure, so the missing egress-marking rules
+// do not surface far away as "no network".
+func TestApplyExitRulesNFTFailureIsLogged(t *testing.T) {
+	ctx := context.Background()
+	m, exec, _, log := testManager(t)
+	exec.runFunc = func(name string, args ...string) (string, error) {
+		if name == "nft" {
+			return "", errFakeExit1
+		}
+		return "", nil
+	}
+	if err := m.ApplyExitRules(ctx); err != nil {
+		t.Fatalf("ApplyExitRules with a broken nft should still return nil (graceful degradation): %v", err)
+	}
+	if !log.has("nft -f /etc/5gpn/pgw-exit.nft failed") {
+		t.Errorf("missing nft failure warning; logs: %v", log.all())
+	}
+}

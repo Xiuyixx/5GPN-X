@@ -7,9 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"syscall"
 
+	"github.com/Xiuyixx/5GPN-X/internal/logx"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
 
@@ -93,12 +93,14 @@ func (t *UpgradeTransaction) Commit() error {
 // On any restore failure the snapshot is KEPT and the error names
 // the transaction directory, so an operator can recover by hand.
 // Rollback is idempotent: a second call after a successful rollback
-// (or after Commit) is a no-op.
+// (or after Commit) is a no-op. A failed rollback does NOT mark the
+// transaction rolled back: the next call retries (and returns the
+// error again) instead of reporting success for work that never
+// happened.
 func (t *UpgradeTransaction) Rollback(ctx context.Context, daemonReload func(context.Context) error, restart func(context.Context, string) error) error {
 	if t.committed || t.rolledBack {
 		return nil
 	}
-	t.rolledBack = true
 	var firstErr error
 	fail := func(err error) {
 		if firstErr == nil && err != nil {
@@ -132,8 +134,12 @@ func (t *UpgradeTransaction) Rollback(ctx context.Context, daemonReload func(con
 	}
 	if firstErr != nil {
 		// Keep the snapshot: it is the only copy of the old state.
+		// Do not mark rolledBack: a retry must attempt the restore
+		// again (and report the error again) instead of returning
+		// nil for a rollback that never completed.
 		return fmt.Errorf("upgrade rollback needs attention (stage=%s); snapshot retained: %s: %w", t.stage, t.dir, firstErr)
 	}
+	t.rolledBack = true
 	_ = os.RemoveAll(t.dir)
 	return nil
 }
@@ -217,14 +223,22 @@ var rename = os.Rename
 // "invalid cross-device link" and aborts the update. On EXDEV,
 // copy to a temp file in the destination directory and rename
 // that into place — the rename stays atomic within the
-// destination filesystem — then remove the source.
+// destination filesystem — then remove the source. The temp file
+// uses os.CreateTemp (random suffix) so a killed copy never
+// collides with a later one; stale temps are swept by the
+// updater's swapBinaries before it starts.
 func renameFile(src, dst string) error {
 	if err := rename(src, dst); err == nil {
 		return nil
 	} else if !errors.Is(err, syscall.EXDEV) {
 		return err
 	}
-	tmp := dst + ".tmp-" + strconv.Itoa(os.Getpid())
+	f, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	f.Close()
 	if err := copyFile(src, tmp, 0o755); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -262,9 +276,34 @@ func UpgradeSnapshotPaths(p Paths, sysctlFile string) []string {
 		filepath.Join(p.SystemdDir, UnitSingBoxTemplate),
 		filepath.Join(p.SystemdDir, UnitTgBot),
 		filepath.Join(p.SystemdDir, UnitIOSSocket),
+		// SetupSchedules (upgrade "schedules" stage) rewrites the
+		// weekly rules-update timer + service; snapshot them so a
+		// failed upgrade rolls them back instead of leaving the
+		// new units with the old ExecStart.
+		filepath.Join(p.SystemdDir, service.UnitUpdateRulesTimer),
+		filepath.Join(p.SystemdDir, service.UnitUpdateRulesService),
+		// Cert.RepairRenewalConfig rewrites
+		// /etc/letsencrypt/renewal/<domain>.conf (standalone ->
+		// webroot); snapshot the whole renewal dir so the lineage
+		// config is restored on rollback, whatever the domain.
+		"/etc/letsencrypt/renewal",
 		"/usr/local/bin/update-mosdns-rules.sh",
 		"/etc/letsencrypt/renewal-hooks/deploy/99-reload-mosdns.sh",
 	}
+	// ApplyLowMem writes <service>.service.d/lowmem.conf drop-ins
+	// for the Go services; snapshot those dirs so a failed upgrade
+	// restores the old limits instead of leaving the new ones.
+	for _, svc := range logx.LowMemGoServices {
+		paths = append(paths, filepath.Join(p.SystemdDir, svc+".service.d"))
+	}
+	// NOTE: firewall state is NOT file-restorable and is therefore
+	// not snapshotted: applyFirewallAndTuning's nft tables, sysctl
+	// values outside SysctlFile and the host firewall mode live in
+	// the kernel / host firewall, not in a file the transaction
+	// can copy back. A failed upgrade leaves the new firewall
+	// state in place; the rollback restores the files, reloads
+	// the daemon and restarts the previously-active units, but
+	// does not undo nft/firewall changes.
 	if sysctlFile != "" {
 		paths = append(paths, sysctlFile)
 	}

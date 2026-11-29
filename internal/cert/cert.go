@@ -804,9 +804,39 @@ func (m *Manager) copyCertificates(liveDir string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if err := os.WriteFile(filepath.Join(cfg.MosdnsCertDir, name), data, 0o600); err != nil {
+		// L27: write to a temp file in the same directory and
+		// rename over the live pair — os.WriteFile truncated
+		// the live cert in place, so a crash or power loss
+		// mid-write left a half-written cert that DoT would
+		// then fail to load. The temp file is chmod 0600
+		// before the rename, so the live pair is never
+		// world-readable even briefly.
+		dst := filepath.Join(cfg.MosdnsCertDir, name)
+		tmp, err := os.CreateTemp(cfg.MosdnsCertDir, "."+name+".tmp-*")
+		if err != nil {
 			return false, err
 		}
+		failed := true
+		defer func() {
+			if failed {
+				_ = os.Remove(tmp.Name())
+			}
+		}()
+		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			return false, err
+		}
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			return false, err
+		}
+		if err := tmp.Close(); err != nil {
+			return false, err
+		}
+		if err := os.Rename(tmp.Name(), dst); err != nil {
+			return false, err
+		}
+		failed = false
 	}
 	if err := m.chown()(cfg.MosdnsCertDir); err != nil {
 		return false, err

@@ -240,6 +240,10 @@ func NewSOCKS5Dialer(upstream string) *SOCKS5Dialer {
 	return &SOCKS5Dialer{upstream: upstream, dialer: &net.Dialer{Timeout: DialTimeout, KeepAlive: 30 * time.Second}, bad: NewBadCache()}
 }
 
+// Upstream returns the SOCKS5 upstream address this dialer
+// connects to (the bridge's loopback SOCKS port).
+func (s *SOCKS5Dialer) Upstream() string { return s.upstream }
+
 // HasIPv6 reports the exit IPv6 capability DialContext guards
 // IPv6 literals against (5gpn-next Socks5.HasIPv6).
 func (s *SOCKS5Dialer) HasIPv6() bool { return s.hasV6 }

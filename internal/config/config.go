@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 )
@@ -94,7 +95,7 @@ type DNSConfig struct {
 	// (5gpn-next: GatewayIP "must be an address reachable by the
 	// client"). Empty means "follow GatewayIP" (the in-network
 	// 172.22.0.1); deployment sets this to the gateway's public
-	// IP (177.0.143.27 on the test server). 172.22 clients always
+	// IP. 172.22 clients always
 	// get GatewayIP, never this.
 	PublicGatewayIP string `json:"public_gateway_ip,omitempty"`
 	// PublicRatePerMin / PublicRateBurst bound the per-source-IP
@@ -154,34 +155,45 @@ const (
 	DefaultQUICDNSFile = "/var/lib/5gpn-quic/remote-dns"
 )
 
-// LegacyGatewayIP is the synthetic gateway IP the 1.2.0 line
-// wrote into 5gpn-go.json (the host's public IP). 1.3.0 (P3/P7)
-// uses the in-network gateway address instead; a deployed config
-// that still names the old value is migrated once, with a note
-// (see manage.Open / MigrationNotes).
-const LegacyGatewayIP = "177.0.143.27"
-
-// MigrateGatewayIP rewrites a config whose DNS.GatewayIP is the
-// legacy public-IP value to DefaultGatewayIP. It reports whether
-// anything changed; a config with no gateway_ip set (fresh
-// installs inherit Default() already) or any other value is left
-// untouched — only the exact legacy value is ever rewritten, so a
+// MigrateGatewayIP rewrites a config whose DNS.GatewayIP is a
+// public IP (the 1.2.0 line wrote the host's public IP there;
+// 1.3.0 (P3/P7) uses the in-network gateway address instead) to
+// DefaultGatewayIP. It reports whether anything changed; a config
+// with no gateway_ip set (fresh installs inherit Default() already)
+// or a non-public value (the in-network address, a private or
+// loopback address, or a non-IP value) is left untouched, so a
 // deliberate operator override is never clobbered.
 //
-// The legacy value is preserved into PublicGatewayIP when that
+// The public value is preserved into PublicGatewayIP when that
 // field is empty: it is the host's public IP, the address public
 // DoT sources must be synthesised. Dropping it (the old behaviour)
 // left PublicGatewayIP empty and public DoT synthesised the
 // unreachable 172.22.0.1.
 func MigrateGatewayIP(cfg Config) (Config, bool) {
-	if cfg.DNS.GatewayIP != LegacyGatewayIP {
+	ip, err := netip.ParseAddr(cfg.DNS.GatewayIP)
+	if err != nil || !isPublicIP(ip) {
 		return cfg, false
 	}
 	if cfg.DNS.PublicGatewayIP == "" {
-		cfg.DNS.PublicGatewayIP = LegacyGatewayIP
+		cfg.DNS.PublicGatewayIP = cfg.DNS.GatewayIP
 	}
 	cfg.DNS.GatewayIP = DefaultGatewayIP
 	return cfg, true
+}
+
+// isPublicIP reports whether ip is a routable public address: a
+// valid unicast address that is not unspecified, loopback,
+// private, link-local, or multicast. Documentation / reserved
+// ranges count as public here (they are not private), matching
+// the migration rule that any non-private GatewayIP is a legacy
+// public value.
+func isPublicIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() ||
+		ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() {
+		return false
+	}
+	return ip.Is4() || ip.Is6()
 }
 
 // IPv4Preferred reports whether IPv4 is forced for all egresses
@@ -222,22 +234,34 @@ func DefaultExitForFinal(final string) string {
 // removed mode) to the DIRECT fallback. It reports whether anything
 // changed. The live server case (Final "smart", only the local
 // exit) migrates to DefaultExit "local", Final "DIRECT".
+// Whenever the migration changes DefaultExit, Final is recomputed
+// from the migrated DefaultExit, so the two can never disagree
+// (a "smart" DefaultExit with a named Final used to leave the
+// named Final behind, pointing at an exit that was no longer the
+// default). An empty Final is left alone (the engine treats it as
+// DIRECT, and callers that require a Final — e.g.
+// ReadExistingConfig — still detect it as missing).
 func MigrateDefaultExit(cfg Config) (Config, bool) {
 	changed := false
+	defaultChanged := false
 	if cfg.DefaultExit == "" {
 		cfg.DefaultExit = DefaultExitForFinal(cfg.Final)
 		changed = true
+		defaultChanged = true
 	} else if cfg.DefaultExit == "smart" {
 		cfg.DefaultExit = "local"
 		changed = true
+		defaultChanged = true
 	}
 	if cfg.Final == "smart" {
 		cfg.Final = FinalForDefaultExit(cfg.DefaultExit)
 		changed = true
+	} else if defaultChanged && cfg.Final != "" {
+		if want := FinalForDefaultExit(cfg.DefaultExit); cfg.Final != want {
+			cfg.Final = want
+			changed = true
+		}
 	}
-	// An empty Final is left alone (the engine treats it as
-	// DIRECT, and callers that require a Final — e.g.
-	// ReadExistingConfig — still detect it as missing).
 	return cfg, changed
 }
 

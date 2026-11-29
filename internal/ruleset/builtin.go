@@ -215,11 +215,17 @@ func (f *Fetcher) FetchChanged(ctx context.Context, name, url string) (path stri
 		return "", false, err
 	}
 
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	// Use a unique temp file (not a fixed "<dst>.tmp" name): two
+	// concurrent fetches of the same set used to write the same
+	// temp file, and a stale .tmp from a crashed fetch could be
+	// renamed over a good cache.
+	tmpFile, err := os.CreateTemp(f.CacheDir, ".ruleset-*.tmp")
 	if err != nil {
 		return "", false, err
 	}
+	tmp := tmpFile.Name()
+	out := tmpFile
+	defer os.Remove(tmp)
 	// Hash while writing, so no second full read is needed to compare.
 	sum := sha256.New()
 	// Cap one rule set so a bad source cannot fill the disk.
@@ -228,6 +234,18 @@ func (f *Fetcher) FetchChanged(ctx context.Context, name, url string) (path stri
 	if err != nil {
 		os.Remove(tmp)
 		return "", false, err
+	}
+	if n == 64<<20 {
+		// LimitReader returns nil error at the limit, so a
+		// response over 64MB used to be silently truncated to
+		// exactly 64MB and published as if complete. Probe for
+		// one more byte: anything but EOF means the body is
+		// longer than the cap.
+		extra := make([]byte, 1)
+		if m, rerr := resp.Body.Read(extra); rerr != io.EOF || m > 0 {
+			os.Remove(tmp)
+			return "", false, fmt.Errorf("rule set %s exceeds 64MiB", name)
+		}
 	}
 	if n == 0 {
 		os.Remove(tmp)

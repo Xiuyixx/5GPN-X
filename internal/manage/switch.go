@@ -75,25 +75,53 @@ func (m *Manager) SwitchEgressFull(ctx context.Context, name string) (bool, []st
 	// link=down (fix11). When neither is available (a ctl
 	// without a data plane), the engine-wired Apply is the last
 	// line of defence.
-	verified := false
-	if m.bridgeAddr != nil {
-		if addr, ok := m.bridgeAddr(name); ok && addr != "" {
-			if err := egress.VerifyEgress(addr, 8*time.Second); err != nil {
-				return false, nil, fmt.Errorf("exit %q verification failed, not switching: %w", name, err)
+	//
+	// The hooks are snapshotted under RLock (M22) so a
+	// concurrent Set* call cannot race the reads below.
+	bridgeAddr := m.bridgeAddrResolver()
+	switchVerifier := m.switchVerifierFn()
+	verify := func() error {
+		verified := false
+		if bridgeAddr != nil {
+			if addr, ok := bridgeAddr(name); ok && addr != "" {
+				if err := egress.VerifyEgress(addr, 8*time.Second); err != nil {
+					return fmt.Errorf("exit %q verification failed, not switching: %w", name, err)
+				}
+				verified = true
 			}
-			verified = true
 		}
+		if !verified && switchVerifier != nil {
+			exit, err := m.ExitStore().LoadExit(name)
+			if err != nil {
+				return fmt.Errorf("exit %q cannot be read: %w", name, err)
+			}
+			vctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			if err := switchVerifier(vctx, exit); err != nil {
+				return fmt.Errorf("exit %q verification failed, not switching: %w", name, err)
+			}
+		}
+		return nil
 	}
-	if !verified && m.switchVerifier != nil {
-		exit, err := m.ExitStore().LoadExit(name)
-		if err != nil {
-			return false, nil, fmt.Errorf("exit %q cannot be read: %w", name, err)
-		}
-		vctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		if err := m.switchVerifier(vctx, exit); err != nil {
-			return false, nil, fmt.Errorf("exit %q verification failed, not switching: %w", name, err)
-		}
+	if err := verify(); err != nil {
+		return false, nil, err
+	}
+	// M20: re-check immediately before the switch lands. Gate 1
+	// and Gate 2 ran before this point, and the exit (or its
+	// bridge) may have vanished in between — the existence
+	// check runs under Manager.mu, and the bridge is verified
+	// again, so a switch cannot land on an exit that is gone or
+	// dead by the time current-exit is written. (The store
+	// re-checks existence itself inside ApplyCurrentExit, under
+	// its own lock, as the last word before writing.)
+	m.mu.Lock()
+	exists := m.ExitStore().Exists(name)
+	m.mu.Unlock()
+	if !exists {
+		return false, nil, fmt.Errorf("unknown exit %q", name)
+	}
+	if err := verify(); err != nil {
+		return false, nil, err
 	}
 	return m.ApplyCurrentExit(ctx, name)
 }

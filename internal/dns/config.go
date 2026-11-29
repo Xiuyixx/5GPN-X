@@ -169,8 +169,14 @@ func (c Config) Validate() error {
 	if c.GatewayIP != "" && net.ParseIP(c.GatewayIP) == nil {
 		return fmt.Errorf("invalid gateway IP %q", c.GatewayIP)
 	}
-	if c.PublicGatewayIP != "" && net.ParseIP(c.PublicGatewayIP) == nil {
-		return fmt.Errorf("invalid public gateway IP %q", c.PublicGatewayIP)
+	// PublicGatewayIP is synthesised into A records, so it must
+	// be an IPv4 address, not merely parseable (an IPv6 literal
+	// would be silently useless — or worse, synthesised
+	// nowhere — for every A query).
+	if c.PublicGatewayIP != "" {
+		if ip := net.ParseIP(c.PublicGatewayIP); ip == nil || ip.To4() == nil {
+			return fmt.Errorf("invalid public gateway IP %q (must be IPv4)", c.PublicGatewayIP)
+		}
 	}
 	if c.CertFile == "" || c.KeyFile == "" {
 		return fmt.Errorf("TLS certificate and key are required")
@@ -223,7 +229,8 @@ func (c Config) WithDefaults() Config {
 }
 
 // NormalizeUpstreams de-duplicates and trims "host:port" upstreams,
-// preserving order. (Pre-M4 helper, kept for the simple Forwarder.)
+// preserving order. (Pre-M4 helper, kept for callers that still
+// normalise upstream lists by hand.)
 func NormalizeUpstreams(values []string) []string {
 	seen := map[string]bool{}
 	out := []string{}

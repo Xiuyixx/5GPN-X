@@ -53,23 +53,36 @@ func defaultPortProbe(port int) bool {
 // base when nothing is used), then the first actually-idle port
 // from there, scanning at most 200 candidates. The port is marked
 // used on return; Release frees it.
+//
+// The listen-probe runs outside the lock (L33): probing holds the
+// allocator mutex while doing network I/O, serialising every
+// concurrent Add. The candidate is re-checked under the lock
+// before claiming, so a port taken by a concurrent Allocate in
+// the meantime is skipped instead of double-allocated. A port
+// stolen by a foreign process between probe and claim is still
+// possible; Manager.Add's validation gate and Manager.Start's
+// verifyListening catch that (a started bridge must answer
+// SOCKS5 on its registered address).
 func (a *PortAllocator) Allocate(name string) (int, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	start := a.base
 	for p := range a.used {
 		if p >= start {
 			start = p + 1
 		}
 	}
+	a.mu.Unlock()
 	for p := start; p < start+200 && p <= 65535; p++ {
-		if _, taken := a.used[p]; taken {
-			continue
-		}
 		if a.probe != nil && !a.probe(p) {
 			continue
 		}
+		a.mu.Lock()
+		if _, taken := a.used[p]; taken {
+			a.mu.Unlock()
+			continue
+		}
 		a.used[p] = name
+		a.mu.Unlock()
 		return p, nil
 	}
 	return 0, fmt.Errorf("no free SOCKS port from %d", start)

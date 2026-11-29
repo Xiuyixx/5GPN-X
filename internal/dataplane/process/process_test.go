@@ -3,8 +3,10 @@ package process
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -217,5 +219,80 @@ func TestRestartPolicyBackoff(t *testing.T) {
 	}
 	if got := p.Backoff(10); got != 5*time.Second {
 		t.Fatalf("backoff should cap at MaxBackoff, got %v", got)
+	}
+}
+
+// A bridge that crashes occasionally but runs healthily between
+// crashes must not exhaust its restart budget: after a full
+// CrashResetWindow of uptime the failure count resets, so
+// intermittent crashes months apart never add up to a permanent
+// failure. (Without the reset, MaxRestarts=2 is reached after
+// three crashes no matter how far apart they are.)
+func TestCrashBudgetResetsAfterHealthyRun(t *testing.T) {
+	dir := t.TempDir()
+	inst := testInstance(t, dir, func(c *Config) {
+		c.Restart = RestartPolicy{
+			MaxRestarts:      2,
+			InitialBackoff:   10 * time.Millisecond,
+			MaxBackoff:       20 * time.Millisecond,
+			CrashResetWindow: 10 * time.Millisecond,
+		}
+		// The stub exits too fast to outlast any window
+		// reliably, so the "run" invocation is a 50ms sleeper
+		// that then crashes: every run is a healthy 50ms run,
+		// five times the window. (check still runs the stub.)
+		c.Command = func(name string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "run" {
+				return exec.Command("sh", "-c", "sleep 0.05; exit 3")
+			}
+			return exec.Command(name, args...)
+		}
+	})
+	startTestInstance(t, inst)
+	// Every crash follows a 50ms healthy run, so every crash
+	// resets the budget: the instance must still be restarting
+	// after a second of repeated crashes, never Failed.
+	time.Sleep(1 * time.Second)
+	if st := inst.State(); st == StateFailed {
+		t.Fatalf("state = failed after 1s of spaced crashes; the crash budget should have reset between crashes")
+	}
+	if got := inst.Restarts(); got < 3 {
+		t.Fatalf("restarts = %d, want >= 3 (supervisor kept restarting instead of failing)", got)
+	}
+	if got := inst.Failures(); got > 2 {
+		t.Fatalf("failures = %d, want <= 2 (each healthy run resets the count)", got)
+	}
+}
+
+// Two concurrent Start calls must not start two processes: the
+// second fails with "already running" and the first process
+// keeps running (M33).
+func TestConcurrentStartStartsOneProcess(t *testing.T) {
+	dir := t.TempDir()
+	inst := testInstance(t, dir, nil)
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			errs[i] = inst.Start(context.Background())
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	succeeded := 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent Starts: %d succeeded, want exactly 1 (errs=%v)", succeeded, errs)
+	}
+	if !inst.Running() || inst.PID() <= 0 {
+		t.Fatalf("instance should be running with one process after concurrent Starts: %+v", inst.Status())
 	}
 }

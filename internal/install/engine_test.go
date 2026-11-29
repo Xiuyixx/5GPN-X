@@ -181,6 +181,51 @@ func TestSingBoxEngineUpRegistersDialerAndProber(t *testing.T) {
 	}
 }
 
+// M27: an adopted bridge that moves to a new port must have its
+// gateway dialer re-registered — otherwise the gateway keeps
+// dialing the old port.
+func TestSingBoxEngineOnSocksAddrChanged(t *testing.T) {
+	mgr := testBridgeManager(t)
+	registry := egress.NewRegistry()
+	engine := NewSingBoxEngine(mgr, registry)
+	store := testExitStore(t)
+	exit, err := store.LoadExit("tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Up(context.Background(), exit); err != nil {
+		t.Fatalf("Up = %v", err)
+	}
+	oldAddr, _ := engine.SocksAddr("tokyo")
+	if oldAddr == "" {
+		t.Fatal("Up should register a SOCKS address")
+	}
+	newAddr := "127.0.0.1:29999"
+	if newAddr == oldAddr {
+		t.Skip("test port coincides with the bridge port; pick another")
+	}
+	// Simulate the adopted-port hook firing.
+	engine.OnSocksAddrChanged("tokyo", newAddr)
+	d, ok := registry.Get("tokyo")
+	if !ok {
+		t.Fatal("OnSocksAddrChanged should keep a dialer registered")
+	}
+	sd, ok := d.(*egress.SOCKS5Dialer)
+	if !ok {
+		t.Fatalf("dialer = %T, want *egress.SOCKS5Dialer", d)
+	}
+	if sd.Upstream() != newAddr {
+		t.Errorf("dialer upstream = %q, want %q (old %q)", sd.Upstream(), newAddr, oldAddr)
+	}
+	// Empty address / nil registry are no-ops, not panics.
+	engine.OnSocksAddrChanged("tokyo", "")
+	if sd2, _ := registry.Get("tokyo"); sd2.(*egress.SOCKS5Dialer).Upstream() != newAddr {
+		t.Error("empty address must not re-register the dialer")
+	}
+	noReg := NewSingBoxEngine(testBridgeManager(t), nil)
+	noReg.OnSocksAddrChanged("tokyo", newAddr)
+}
+
 func TestSingBoxEngineApply(t *testing.T) {
 	ctx := context.Background()
 	engine := NewSingBoxEngine(testBridgeManager(t), egress.NewRegistry())

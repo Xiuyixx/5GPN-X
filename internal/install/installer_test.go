@@ -317,6 +317,11 @@ func testInstaller(t *testing.T) *testInstallerFixture {
 
 	// --- seams ---
 	ins.CheckRoot = func() error { return nil }
+	// Nothing listens on :853 in the sandbox, so the production
+	// gateway-health check (unit active + TCP dial :853) would
+	// always fail here; the fixture stubs it out. A dedicated
+	// test covers the real check against a local listener.
+	ins.HealthCheck = func(ctx context.Context) error { return nil }
 	// The installer stages the target commit's source tree before
 	// any build (fix (a)): the fake pretends the tree is already
 	// a clean checkout at the target commit, so no git binary or
@@ -754,6 +759,72 @@ func TestUpgradeRetiresLegacyQUICProxyUnit(t *testing.T) {
 	// for uninstall to remove.
 	if _, err := os.Stat(unitPath); err != nil {
 		t.Errorf("retire must leave the unit file in place: %v", err)
+	}
+}
+
+// TestRetireQUICProxyRestore (M6): a failed upgrade must put a
+// retired quic-proxy back — re-enabled, and restarted when it was
+// active before retiring (otherwise the upgrade failure leaves
+// nothing on UDP :443).
+func TestRetireQUICProxyRestore(t *testing.T) {
+	ctx := context.Background()
+	// No leftover unit: retire is a no-op.
+	fx := testInstaller(t)
+	if installed, active, err := fx.ins.retireQUICProxy(ctx); err != nil || installed || active {
+		t.Fatalf("retire with no unit = %v, %v, %v", installed, active, err)
+	}
+	// Leftover unit, active: retire disables + stops it.
+	unitPath := filepath.Join(fx.ins.Paths.SystemdDir, UnitQUICProxy)
+	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fx.ctl.active[UnitQUICProxy] = true
+	installed, active, err := fx.ins.retireQUICProxy(ctx)
+	if err != nil || !installed || !active {
+		t.Fatalf("retire with an active unit = %v, %v, %v", installed, active, err)
+	}
+	if !fx.ctl.saw("disable", UnitQUICProxy) || !fx.ctl.saw("stop", UnitQUICProxy) {
+		t.Error("retire should disable + stop the unit")
+	}
+	if fx.ctl.active[UnitQUICProxy] {
+		t.Error("retire should leave the unit inactive")
+	}
+	// Restore: re-enable + restart (it was active).
+	if err := fx.ins.restoreQUICProxy(ctx, true); err != nil {
+		t.Fatalf("restoreQUICProxy = %v", err)
+	}
+	if !fx.ctl.saw("enable", UnitQUICProxy) {
+		t.Error("restore should re-enable the unit")
+	}
+	if !fx.ctl.saw("restart", UnitQUICProxy) {
+		t.Error("restore should restart a previously-active unit")
+	}
+	if !fx.ctl.active[UnitQUICProxy] {
+		t.Error("restore should leave the unit active")
+	}
+	// A previously-inactive unit is re-enabled but not restarted.
+	fx2 := testInstaller(t)
+	unitPath2 := filepath.Join(fx2.ins.Paths.SystemdDir, UnitQUICProxy)
+	if err := os.MkdirAll(filepath.Dir(unitPath2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unitPath2, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if installed, active, err := fx2.ins.retireQUICProxy(ctx); err != nil || !installed || active {
+		t.Fatalf("retire with an inactive unit = %v, %v, %v", installed, active, err)
+	}
+	if err := fx2.ins.restoreQUICProxy(ctx, false); err != nil {
+		t.Fatalf("restoreQUICProxy (inactive) = %v", err)
+	}
+	if !fx2.ctl.saw("enable", UnitQUICProxy) {
+		t.Error("restore should re-enable an inactive unit")
+	}
+	if fx2.ctl.saw("restart", UnitQUICProxy) {
+		t.Error("restore must not restart a previously-inactive unit")
 	}
 }
 

@@ -112,15 +112,71 @@ func TestStateStoreSeedsFromLegacyOffset(t *testing.T) {
 	}
 }
 
-func TestStateStoreRejectsCorruptFile(t *testing.T) {
+// A corrupt state file must no longer keep the Bot down: the
+// store backs it up and starts fresh (H6). A crash mid-write
+// used to leave the Bot exiting on every systemd restart.
+func TestStateStoreRecoversFromCorruptFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tgbot-state.json")
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s := NewStateStore(path, "")
-	if err := s.Load(); err == nil {
-		t.Fatal("corrupt state file was silently accepted")
+	if err := s.Load(); err != nil {
+		t.Fatalf("corrupt state file failed the load: %v", err)
+	}
+	if s.Last() != 0 || s.NextOffset() != 1 {
+		t.Fatalf("recovered last=%d next=%d, want 0/1", s.Last(), s.NextOffset())
+	}
+	// The corrupt bytes were backed up, not deleted.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := ""
+	for _, e := range entries {
+		if len(e.Name()) > len("tgbot-state.json.corrupt-") && e.Name()[:len("tgbot-state.json.corrupt-")] == "tgbot-state.json.corrupt-" {
+			backup = filepath.Join(dir, e.Name())
+		}
+	}
+	if backup == "" {
+		t.Fatalf("no .corrupt-* backup in %v", entries)
+	}
+	if data, err := os.ReadFile(backup); err != nil || string(data) != "{not json" {
+		t.Fatalf("backup = %q, err = %v", data, err)
+	}
+	// The store is usable again: accepting an update persists a
+	// fresh, valid state file.
+	if !s.Accept(7) {
+		t.Fatal("recovered store rejected update 7")
+	}
+	s2 := NewStateStore(path, "")
+	if err := s2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if s2.Last() != 7 {
+		t.Fatalf("reloaded last=%d, want 7", s2.Last())
+	}
+}
+
+// A corrupt state file still seeds from the legacy offset when
+// one exists, instead of replaying from zero.
+func TestStateStoreCorruptFileSeedsFromLegacyOffset(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tgbot-state.json")
+	legacy := filepath.Join(dir, "tgbot-go.offset")
+	if err := os.WriteFile(path, []byte("{truncated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("100\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStateStore(path, legacy)
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Last() != 99 || s.NextOffset() != 100 {
+		t.Fatalf("seeded last=%d next=%d, want 99/100", s.Last(), s.NextOffset())
 	}
 }
 

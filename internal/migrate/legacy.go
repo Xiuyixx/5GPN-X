@@ -668,6 +668,14 @@ func loadMosDNS(cfg *config.Config, dir string, extras *MigratedExtras) error {
 	}
 	if len(extras.DNS.RemoteUpstreams) > 0 {
 		cfg.DNS.Upstream = append([]string(nil), extras.DNS.RemoteUpstreams...)
+		cfg.DNS.RemoteUpstream = append([]string(nil), extras.DNS.RemoteUpstreams...)
+	}
+	// M29: the domestic upstream list must survive migration too —
+	// the DoT race reads LocalUpstream (falling back to the
+	// 223.5.5.5/119.29.29.29 defaults), so dropping .local_dns
+	// silently reverted a customised domestic DNS to the defaults.
+	if len(extras.DNS.LocalUpstreams) > 0 {
+		cfg.DNS.LocalUpstream = append([]string(nil), extras.DNS.LocalUpstreams...)
 	}
 	if cfg.DNS.DoTListen == "" && (extras.DNS.Domain != "" || extras.DNS.PublicIP != "" || len(extras.DNS.RemoteUpstreams) > 0 || extras.DNS.ConfigYAML != "") {
 		// The template hardcodes the DoT listener; there is no legacy

@@ -16,13 +16,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/dns"
 	"github.com/Xiuyixx/5GPN-X/internal/ruleset"
@@ -68,7 +71,30 @@ type Store struct {
 	// "local" first when present); used for action validation
 	// error messages. Nil yields no exits.
 	ListExits func() []string
+	// Logf receives skip/fallback diagnostics (nil = log.Printf).
+	// A skipped rule-set rule is logged here, never silently.
+	Logf func(format string, args ...any)
+
+	// resolveMu guards cachedSpeedtest.
+	resolveMu       sync.Mutex
+	cachedSpeedtest *ruleset.Set
 }
+
+func (s *Store) logf(format string, args ...any) {
+	if s.Logf != nil {
+		s.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// compileTimeout bounds one whole CompileTable's rule-set
+// fetching: 10s total for the table, not per fetch. A dead
+// third-party list host used to hang every SIGHUP reload
+// indefinitely (resolveSet used context.Background() and
+// http.DefaultClient, which has no timeout at all), and the
+// reload died before the new exit's bridge came up.
+const compileTimeout = 10 * time.Second
 
 // NewStore returns a Store with the production default paths.
 func NewStore() *Store {
@@ -157,8 +183,31 @@ func (s *Store) currentExitTarget() string {
 // app-<list> sets, geoip:*) defers to the engine's registry
 // (nil set, no error — the engine resolves it from its own sets,
 // and skips the rule with a log when it is not loaded).
-func (s *Store) resolveSet(kind Kind, value string) (*ruleset.Set, error) {
-	ctx := context.Background()
+// ctx bounds the fetch (CompileTable passes one 10s ctx for the
+// whole table); the built-in speedtest set is cached after its
+// first successful fetch, so it is not re-downloaded on every
+// reload.
+func (s *Store) resolveSet(ctx context.Context, kind Kind, value string) (*ruleset.Set, error) {
+	if kind == RuleSet && value == BuiltinSpeedtestURL {
+		s.resolveMu.Lock()
+		cached := s.cachedSpeedtest
+		s.resolveMu.Unlock()
+		if cached != nil {
+			return cached, nil
+		}
+		set, err := s.fetchSet(ctx, kind, value)
+		if err != nil {
+			return nil, err
+		}
+		s.resolveMu.Lock()
+		s.cachedSpeedtest = set
+		s.resolveMu.Unlock()
+		return set, nil
+	}
+	return s.fetchSet(ctx, kind, value)
+}
+
+func (s *Store) fetchSet(ctx context.Context, kind Kind, value string) (*ruleset.Set, error) {
 	opts := ruleset.LoadOptions{Client: s.Client, CacheDir: s.RulesetCache}
 	switch kind {
 	case GEOIP:
@@ -383,7 +432,25 @@ func (s *Store) CompileTable() (*Table, *Model, error) {
 			lines = append(append([]string(nil), lines...), "FINAL,"+cur)
 		}
 	}
-	table, err := ParseTable(lines, nil, s.resolveSet)
+	// One bounded ctx for every rule-set fetch in this table
+	// (10s total, not per fetch), so one dead list host cannot
+	// hang the reload and block the new exit's bridge.
+	ctx, cancel := context.WithTimeout(context.Background(), compileTimeout)
+	defer cancel()
+	resolve := func(kind Kind, value string) (*ruleset.Set, error) {
+		return s.resolveSet(ctx, kind, value)
+	}
+	// A rule-set fetch failure must not fail the entire compile
+	// for a non-essential set — but a dropped block rule would
+	// be fail-open, so block rules still fail the compile.
+	skipSetError := func(r Rule, err error) bool {
+		if r.Target == "block" {
+			return false
+		}
+		s.logf("rules: skipping %s rule %q (target %s): rule-set fetch failed: %v", r.Kind, r.Value, r.Target, err)
+		return true
+	}
+	table, err := ParseTableWithResolveErrors(lines, nil, resolve, skipSetError)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -404,6 +471,25 @@ func (s *Store) CompileTable() (*Table, *Model, error) {
 			}
 		}
 	}
+	// One bad rule must not fail the entire table compile (the
+	// policy engine already skips unresolvable rules this way):
+	// a rule whose target no longer resolves (an exit deleted
+	// after the file was written) is skipped with a log for
+	// proxy/direct rules. A block rule still fails the compile
+	// — dropping it would be fail-open — and a bad FINAL still
+	// fails in Compile below.
+	kept := table.Rules[:0]
+	for _, r := range table.Rules {
+		if _, err := s.resolveTarget(r.Target); err != nil {
+			if r.Target == "block" {
+				return nil, nil, fmt.Errorf("rule %s: %w", r.Raw, err)
+			}
+			s.logf("rules: skipping rule %q: %v", r.Raw, err)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	table.Rules = kept
 	m, err := Compile(table, s.resolveTarget)
 	if err != nil {
 		return nil, nil, err
@@ -561,7 +647,17 @@ func (s *Store) AddRuleSet(source, policy string) error {
 		return fmt.Errorf("usage: AddRuleSet <url|path> <exit|direct|block>")
 	}
 	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
-		// Remote: validated at regen (load) time.
+		// Remote: validated by one fetch now, so a typo'd or
+		// dead URL is rejected at write time instead of
+		// silently landing as a rule that never matches. A
+		// list that goes dead later is a different story: the
+		// SIGHUP reload skips it (CompileTable) instead of
+		// failing the whole table.
+		ctx, cancel := context.WithTimeout(context.Background(), compileTimeout)
+		defer cancel()
+		if _, err := s.resolveSet(ctx, RuleSet, source); err != nil {
+			return fmt.Errorf("rule-set unreachable: %s: %w", source, err)
+		}
 	} else if strings.HasPrefix(source, "/") {
 		if _, err := os.Stat(source); err != nil {
 			return fmt.Errorf("rule-set file not found: %s", source)

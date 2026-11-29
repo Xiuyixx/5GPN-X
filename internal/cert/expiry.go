@@ -84,6 +84,14 @@ type ExpiryWatcher struct {
 	now func() time.Time
 }
 
+// notify sends an alert, or nothing when no notifier was
+// configured (L28: a nil Notify used to panic the watcher).
+func (w *ExpiryWatcher) notify(text string) {
+	if w.Notify != nil {
+		w.Notify(text)
+	}
+}
+
 // Run checks once after first, then every interval, until ctx ends.
 func (w *ExpiryWatcher) Run(ctx context.Context, first, interval time.Duration) {
 	wait := first
@@ -123,7 +131,7 @@ func (w *ExpiryWatcher) Check() error {
 		if err := os.Remove(w.StateFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		w.Notify(fmt.Sprintf("✅ <b>网关证书已续期</b>\n\n有效期至 <code>%s</code>", notAfter.Format("2006-01-02")))
+		w.notify(fmt.Sprintf("✅ <b>网关证书已续期</b>\n\n有效期至 <code>%s</code>", notAfter.Format("2006-01-02")))
 		return nil
 	}
 	if alerted && now.Sub(last) < remindEvery {
@@ -132,7 +140,7 @@ func (w *ExpiryWatcher) Check() error {
 	if err := os.WriteFile(w.StateFile, []byte(strconv.FormatInt(now.Unix(), 10)), 0o600); err != nil {
 		return err
 	}
-	w.Notify(expiryText(left, notAfter))
+	w.notify(expiryText(left, notAfter))
 	return nil
 }
 
@@ -217,7 +225,7 @@ func (w *ExpiryWatcher) CheckRenewal() error {
 				return err
 			}
 			if renewed {
-				w.Notify(fmt.Sprintf("✅ <b>网关证书已续期</b>\n\n有效期至 <code>%s</code>",
+				w.notify(fmt.Sprintf("✅ <b>网关证书已续期</b>\n\n有效期至 <code>%s</code>",
 					notAfter.In(beijing).Format("2006-01-02")))
 			}
 		}
@@ -230,7 +238,7 @@ func (w *ExpiryWatcher) CheckRenewal() error {
 		return err
 	}
 	left := int(notAfter.Sub(finished).Hours() / 24)
-	w.Notify(fmt.Sprintf("⚠️ <b>网关证书续期失败</b>\n\n"+
+	w.notify(fmt.Sprintf("⚠️ <b>网关证书续期失败</b>\n\n"+
 		"证书还剩 %d 天（到期 <code>%s</code>）。certbot 每天会自动重试两次，"+
 		"续期期间网关不再停服。\n\n请在服务器上查看 <code>/var/log/letsencrypt/letsencrypt.log</code>。",
 		left, notAfter.In(beijing).Format("2006-01-02")))

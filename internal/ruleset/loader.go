@@ -3,12 +3,9 @@ package ruleset
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -293,60 +290,6 @@ func ParseDomainSet(r io.Reader) (*DomainSet, error) {
 
 func LoadFile(path string) (*DomainSet, error) {
 	return LoadDomainSetFile(path)
-}
-
-func Fetch(ctx context.Context, client *http.Client, url, cacheDir, name string) (*DomainSet, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	if name == "" {
-		return nil, fmt.Errorf("ruleset name is required")
-	}
-	path := filepath.Join(cacheDir, name+".list")
-	if data, err := os.ReadFile(path); err == nil {
-		return NewDomainSet(strings.Split(string(data), "\n")), nil
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("ruleset HTTP %s", resp.Status)
-	}
-	data, err := readLimited(resp.Body, 8<<20)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return nil, err
-	}
-	tmp, err := os.CreateTemp(cacheDir, ".ruleset-*")
-	if err != nil {
-		return nil, err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err = tmp.Write(data); err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return nil, err
-	}
-	return NewDomainSet(strings.Split(string(data), "\n")), nil
 }
 
 func normalize(value string) string {

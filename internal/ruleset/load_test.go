@@ -270,3 +270,28 @@ func TestLoadLocalEmptyClassical(t *testing.T) {
 		t.Fatal("empty classical list accepted")
 	}
 }
+
+// A remote fetch that fails falls back to the last cached bytes
+// (stale-on-failure, the Fetcher.FetchChanged semantics), and a
+// fetch with no cache at all still errors.
+func TestLoadRemoteStaleFallback(t *testing.T) {
+	dir := t.TempDir()
+	url := "https://example.com/list.txt"
+	good := fakeClient(200, "example.com\nads.example\n")
+	if _, err := Load(context.Background(), url, LoadOptions{Client: good, CacheDir: dir}); err != nil {
+		t.Fatalf("first Load: %v", err)
+	}
+	// The host now 500s: the cached bytes must still load.
+	bad := fakeClient(500, "boom")
+	set, err := Load(context.Background(), url, LoadOptions{Client: bad, CacheDir: dir})
+	if err != nil {
+		t.Fatalf("stale fallback Load: %v", err)
+	}
+	if !set.MatchDomain("www.example.com") {
+		t.Fatal("stale set does not match example.com")
+	}
+	// And a network error with no cache is still an error.
+	if _, err := Load(context.Background(), "https://example.com/other.txt", LoadOptions{Client: bad, CacheDir: dir}); err == nil {
+		t.Fatal("failed fetch with no cache accepted")
+	}
+}

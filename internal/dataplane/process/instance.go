@@ -42,6 +42,12 @@ type RestartPolicy struct {
 	InitialBackoff time.Duration
 	// MaxBackoff caps the exponential growth.
 	MaxBackoff time.Duration
+	// CrashResetWindow is how long a bridge must run without a
+	// crash before the failure count resets to 0. Without it
+	// the budget was lifetime: six crashes spread over months
+	// (a bad upstream once a month) permanently failed the
+	// bridge. Default 10 minutes.
+	CrashResetWindow time.Duration
 }
 
 // Backoff returns the delay before restart attempt n (0-based).
@@ -151,6 +157,9 @@ func (c Config) WithDefaults() Config {
 	if c.Restart.MaxBackoff <= 0 {
 		c.Restart.MaxBackoff = 30 * time.Second
 	}
+	if c.Restart.CrashResetWindow <= 0 {
+		c.Restart.CrashResetWindow = 10 * time.Minute
+	}
 	return c
 }
 
@@ -198,6 +207,15 @@ type Status struct {
 // concurrent use. The zero value is not usable; use NewInstance.
 type Instance struct {
 	cfg Config
+
+	// startMu serialises Start/Stop (M33): two concurrent
+	// Start calls could both pass the running check and start
+	// two processes, and a Start racing a Stop in backoff could
+	// have its fresh process clobbered by the old monitor's
+	// terminal-state write. The monitor itself never takes
+	// startMu (it only waits on cmd), so Stop's wait on done
+	// cannot deadlock against it.
+	startMu sync.Mutex
 
 	mu         sync.Mutex
 	cmd        *exec.Cmd
@@ -410,6 +428,8 @@ func (in *Instance) LastOutput() string {
 // State/Restarts/LastExit). A start failure returns an error that
 // includes sing-box's own output.
 func (in *Instance) Start(ctx context.Context) error {
+	in.startMu.Lock()
+	defer in.startMu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -530,6 +550,11 @@ func (in *Instance) startProcessLocked() (*exec.Cmd, error) {
 func (in *Instance) monitor(cmd *exec.Cmd, pendingErr *error) {
 	for {
 		var err error
+		// hadProcess distinguishes a real process exit from a
+		// failed restart attempt (pendingErr): only a process
+		// that actually ran can have had a healthy run, so
+		// only its crash may reset the failure budget.
+		hadProcess := pendingErr == nil
 		if pendingErr != nil {
 			err = *pendingErr
 			pendingErr = nil
@@ -547,6 +572,13 @@ func (in *Instance) monitor(cmd *exec.Cmd, pendingErr *error) {
 			in.lastExit = fmt.Errorf("sing-box exited with status 0 (unexpected)")
 		} else {
 			in.lastExit = fmt.Errorf("sing-box exited: %w; output: %s", err, truncateOutput(in.tailStringLocked(), 2048))
+		}
+		// M25: a bridge that ran healthily for a whole
+		// CrashResetWindow earns its failure budget back: a
+		// crash after months of uptime is a new incident, not
+		// the sixth strike of a lifetime budget.
+		if hadProcess && !in.startedAt.IsZero() && time.Since(in.startedAt) >= in.cfg.Restart.CrashResetWindow {
+			in.failures = 0
 		}
 		// N2-3: the exit reason must survive in the instance log
 		// file, not just in memory. Until now an unexpected exit
@@ -672,6 +704,8 @@ func (in *Instance) closeLog() {
 // + stopCh) so a process that exits on SIGTERM is a clean stop,
 // not a crash to restart.
 func (in *Instance) Stop() error {
+	in.startMu.Lock()
+	defer in.startMu.Unlock()
 	in.mu.Lock()
 	if in.state != StateRunning && in.state != StateRestarting {
 		in.mu.Unlock()
@@ -702,8 +736,22 @@ func (in *Instance) Stop() error {
 	case <-done:
 		return nil
 	case <-time.After(5 * time.Second):
-		return fmt.Errorf("stop sing-box %q: process did not exit after SIGKILL", in.cfg.Name)
 	}
+	// Re-check the recorded process: if the supervisor started
+	// a new process since we read cmd, kill that one too
+	// instead of reporting the stale process as unstoppable.
+	in.mu.Lock()
+	cur := in.cmd
+	in.mu.Unlock()
+	if cur != nil && cur != cmd && cur.Process != nil {
+		_ = cur.Process.Signal(syscall.SIGKILL)
+		select {
+		case <-done:
+			return nil
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return fmt.Errorf("stop sing-box %q: process did not exit after SIGKILL", in.cfg.Name)
 }
 
 // Restart is Stop followed by Start.

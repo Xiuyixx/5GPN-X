@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // DefaultCacheDir is the content-addressed rule-set cache
@@ -320,12 +321,19 @@ func SetFromPayload(payload []string) *Set {
 
 // LoadOptions configures Load.
 type LoadOptions struct {
-	// Client performs remote fetches; nil uses http.DefaultClient.
-	// Tests inject a fake.
+	// Client performs remote fetches; nil uses a client with a
+	// 10s timeout (never http.DefaultClient, which has no timeout
+	// at all and let one dead host hang a whole SIGHUP reload).
 	Client *http.Client
 	// CacheDir overrides PGW_RULESET_CACHE / DefaultCacheDir.
 	CacheDir string
 }
+
+// defaultLoadClient is the client Load uses when none is supplied:
+// bounded, so a dead rule-set host cannot hang a reload forever
+// (the caller's ctx — 10s for a whole CompileTable — bounds it
+// further; this is the per-request backstop).
+var defaultLoadClient = &http.Client{Timeout: 10 * time.Second}
 
 // Load loads a rule set from a remote http(s) URL or an absolute local
 // path, mirroring add_ruleset. The source may carry a behaviour hint
@@ -336,7 +344,7 @@ type LoadOptions struct {
 func Load(ctx context.Context, source string, opts LoadOptions) (*Set, error) {
 	client := opts.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultLoadClient
 	}
 	base, hint, err := splitFragment(source)
 	if err != nil {
@@ -346,7 +354,7 @@ func Load(ctx context.Context, source string, opts LoadOptions) (*Set, error) {
 		return nil, fmt.Errorf("sing-box .srs rule-sets are unsupported; use mihomo .mrs, text, or YAML")
 	}
 	if strings.HasPrefix(base, "http://") || strings.HasPrefix(base, "https://") {
-		return loadRemote(ctx, client, base, hint)
+		return loadRemote(ctx, client, base, hint, CacheDir(opts.CacheDir))
 	}
 	return loadLocal(base, hint, CacheDir(opts.CacheDir))
 }
@@ -384,26 +392,66 @@ func behaviorForFilename(name string, mrs bool) string {
 	return "classical"
 }
 
-func loadRemote(ctx context.Context, client *http.Client, base, hint string) (*Set, error) {
+// remoteCachePath is the deterministic on-disk cache file for a
+// remote rule-set URL (sha256 of the URL + the source suffix), so a
+// failed fetch can fall back to the last good bytes. Fetch failures
+// must not take the rules down with them: Fetcher.FetchChanged has
+// the same stale-on-failure semantics, and loadRemote mirrors it.
+func remoteCachePath(cacheDir, base string) string {
+	suffix := ".list"
+	lower := strings.ToLower(base)
+	if i := strings.IndexByte(lower, '?'); i >= 0 {
+		lower = lower[:i]
+	}
+	if strings.HasSuffix(lower, ".mrs") {
+		suffix = ".mrs"
+	}
+	sum := sha256.Sum256([]byte(base))
+	return filepath.Join(cacheDir, "remote-"+hex.EncodeToString(sum[:])+suffix)
+}
+
+// publishRemoteCache stores data under its remote cache path
+// (atomic tmp+rename, 0600). A publish failure is best-effort:
+// the in-memory set is already parsed, the cache is only a
+// fallback for the next fetch failure.
+func publishRemoteCache(cacheDir, base string, data []byte) {
+	if cacheDir == "" {
+		return
+	}
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return
+	}
+	path := remoteCachePath(cacheDir, base)
+	tmp, err := os.CreateTemp(cacheDir, ".remote-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmpName, path)
+}
+
+// parseRemoteData parses fetched (or cached) rule-set bytes into a
+// Set: .mrs binary, or classical text/yaml. hint is the behaviour
+// hint from the URL fragment ("" = derive from the filename).
+func parseRemoteData(data []byte, base, hint string) (*Set, error) {
 	suffix := strings.ToLower(base)
 	if i := strings.IndexByte(suffix, '?'); i >= 0 {
 		suffix = suffix[:i]
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("ruleset HTTP %s", resp.Status)
-	}
-	data, err := readLimited(resp.Body, 64<<20)
-	if err != nil {
-		return nil, err
 	}
 	if strings.HasSuffix(suffix, ".mrs") {
 		behavior := hint
@@ -432,6 +480,63 @@ func loadRemote(ctx context.Context, client *http.Client, base, hint string) (*S
 		hint = behaviorForFilename(suffix, false)
 	}
 	_ = hint
+	return set, nil
+}
+
+func loadRemote(ctx context.Context, client *http.Client, base, hint, cacheDir string) (*Set, error) {
+	// Stale-on-failure: a fetch that fails (or returns a bad
+	// status / unparseable body) falls back to the last cached
+	// bytes when they exist, instead of failing the whole
+	// compile. A set with no cache at all still errors — there
+	// is nothing to fall back to.
+	loadCached := func() (*Set, error) {
+		if cacheDir == "" {
+			return nil, fmt.Errorf("no rule-set cache configured")
+		}
+		data, err := os.ReadFile(remoteCachePath(cacheDir, base))
+		if err != nil {
+			return nil, err
+		}
+		set, err := parseRemoteData(data, base, hint)
+		if err != nil {
+			return nil, err
+		}
+		set.CachedPath = remoteCachePath(cacheDir, base)
+		return set, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if set, cerr := loadCached(); cerr == nil {
+			return set, nil
+		}
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if set, cerr := loadCached(); cerr == nil {
+			return set, nil
+		}
+		return nil, fmt.Errorf("ruleset HTTP %s", resp.Status)
+	}
+	data, err := readLimited(resp.Body, 64<<20)
+	if err != nil {
+		if set, cerr := loadCached(); cerr == nil {
+			return set, nil
+		}
+		return nil, err
+	}
+	set, err := parseRemoteData(data, base, hint)
+	if err != nil {
+		if cached, cerr := loadCached(); cerr == nil {
+			return cached, nil
+		}
+		return nil, err
+	}
+	publishRemoteCache(cacheDir, base, data)
 	return set, nil
 }
 
@@ -493,11 +598,6 @@ func loadLocal(base, hint, cacheDir string) (*Set, error) {
 func ProviderTag(source string) string {
 	sum := sha256.Sum256([]byte(source))
 	return "rs_" + hex.EncodeToString(sum[:])[:12]
-}
-
-// GeositeTag is the provider tag for a GEOSITE value.
-func GeositeTag(name string) string {
-	return "geosite_" + sanitizeTag(strings.ToLower(name))
 }
 
 // GeoipTag is the provider tag for a GEOIP value.

@@ -45,6 +45,11 @@ func fix11Manager(t *testing.T) *manage.Manager {
 		t.Fatal(err)
 	}
 	t.Setenv("PGW_RULESET_CACHE", cacheDir)
+	// Seed a TEST-NET-3 public gateway IP so tests can assert
+	// the Bot never surfaces the server IP as an egress IP.
+	if err := os.WriteFile(filepath.Join(confDir, "5gpn-go.json"), []byte("{\"dns\":{\"public_gateway_ip\":\"203.0.113.27\"}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	mgr, err := manage.Open(manage.Paths{
 		Config:   filepath.Join(confDir, "5gpn-go.json"),
 		ExitsDir: exitsDir,
@@ -199,10 +204,12 @@ func TestFix11BotExitIPUndetermined(t *testing.T) {
 	got := ops.ExitsOverview(context.Background())
 	// The probe is undetermined (the stub returns ""): the
 	// overview must say so, never silently show the server IP.
+	// The test manager is seeded with a TEST-NET-3 public
+	// gateway IP, so a fallback that surfaced it would fail here.
 	if !strings.Contains(got, "未确定") {
 		t.Fatalf("ExitsOverview with undetermined IP must say so:\n%s", got)
 	}
-	if strings.Contains(got, "177.0.143.27") {
+	if strings.Contains(got, "203.0.113.27") {
 		t.Fatalf("ExitsOverview must never show the server IP as the egress IP:\n%s", got)
 	}
 	// The list itself shows local and node1.

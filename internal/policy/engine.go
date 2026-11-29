@@ -133,7 +133,15 @@ type Engine struct {
 	resolver     *net.Resolver
 	upstreamSeq  atomic.Uint32
 
-	logf func(format string, args ...any)
+	// logf is an atomic.Value holding
+	// func(format string, args ...any): log() is called while
+	// e.mu is already held (Compile logs under the write lock),
+	// so the logger must never be read under that lock — the
+	// old unlocked read raced SetLogf, and an RLock read
+	// deadlocked against the held write lock. A nil logger is
+	// stored as a discard func (atomic.Value cannot store a
+	// nil interface).
+	logf atomic.Value
 }
 
 type resolveEntry struct {
@@ -144,7 +152,7 @@ type resolveEntry struct {
 // NewEmpty returns an engine with a DIRECT final and no rules. Prefer
 // Compile for the full chain (builtins + user rules + FINAL).
 func NewEmpty() *Engine {
-	return &Engine{
+	e := &Engine{
 		final:           Decision{Action: string(ActionDirect), Rule: "FINAL", Index: -1},
 		configuredFinal: Decision{Action: string(ActionDirect), Rule: "FINAL", Index: -1},
 		defaultEgress:   string(ActionDirect),
@@ -153,21 +161,25 @@ func NewEmpty() *Engine {
 		resolveCache:    make(map[string]resolveEntry),
 		resolveSlots:    make(chan struct{}, 32),
 		egressHasV6:     true,
-		logf:            log.Printf,
 	}
+	e.logf.Store(log.Printf)
+	return e
 }
 
 func (e *Engine) log(format string, args ...any) {
-	if e.logf != nil {
-		e.logf(format, args...)
+	if v := e.logf.Load(); v != nil {
+		if f, ok := v.(func(format string, args ...any)); ok && f != nil {
+			f(format, args...)
+		}
 	}
 }
 
 // SetLogf replaces the diagnostic logger (nil silences it).
 func (e *Engine) SetLogf(f func(format string, args ...any)) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.logf = f
+	if f == nil {
+		f = func(string, ...any) {}
+	}
+	e.logf.Store(f)
 }
 
 // SetECS records the ECS subnet for domestic DNS queries.
@@ -326,25 +338,6 @@ func (e *Engine) DomainSetLen(name string) int {
 		return 0
 	}
 	return ds.Len()
-}
-
-// CIDRSetLen returns the size of a named CIDR set (0 if unregistered).
-func (e *Engine) CIDRSetLen(name string) int {
-	e.mu.RLock()
-	cs := e.cidrSets[name]
-	e.mu.RUnlock()
-	if cs == nil {
-		return 0
-	}
-	return cs.Len()
-}
-
-// DomainSetMatch reports whether host hits a named domain set.
-func (e *Engine) DomainSetMatch(name, host string) bool {
-	e.mu.RLock()
-	ds := e.domainSets[name]
-	e.mu.RUnlock()
-	return ds != nil && ds.Match(host)
 }
 
 // DomesticRulesReady reports whether both domestic fallbacks are
@@ -1014,12 +1007,6 @@ func BuiltinDoHBlock() []string {
 	}
 }
 
-// IsBuiltinDoHBlocked reports whether a host hits the DoH block.
-func IsBuiltinDoHBlocked(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	return host == "dns.google" || strings.HasSuffix(host, ".dns.google") || host == "dns.google.com"
-}
-
 // BuiltinGoogleFix pins Google download/CDN domains to the foreign
 // egress: they may resolve to Google's China node IPs, and a GEOIP
 // direct fallback would send the phone straight at a walled node
@@ -1087,7 +1074,7 @@ type CompileOptions struct {
 func Compile(opts CompileOptions) (*Engine, error) {
 	eng := NewEmpty()
 	if opts.Logf != nil {
-		eng.logf = opts.Logf
+		eng.SetLogf(opts.Logf)
 	}
 	eng.exitExists = opts.ExitExists
 	if eng.exitExists == nil {

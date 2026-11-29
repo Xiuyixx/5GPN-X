@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,10 +33,12 @@ type Handler struct {
 	Sync bool
 
 	mu            sync.Mutex
+	initOnce      sync.Once
 	pending       map[int64]pendingFlow
 	console       map[int64]int64
 	generation    map[int64]int
 	iosPages      map[iosKey]any // int64 photo message id, or closedMarker
+	iosOrder      []iosKey       // iosPages insertion order, oldest first
 	lastFailedDot map[int64]string
 	busy          map[[2]int64]int
 	bgSem         chan struct{}
@@ -74,30 +78,54 @@ const (
 
 const opFailedText = "❌ 操作失败，请稍后重试；如持续异常，请查看 Bot 日志。"
 
+// updateTagRe is the release-tag shape ApplyUpdate accepts:
+// "1.2.3" or "v1.2.3". Anything else (empty, "latest", a branch
+// name, a path) is rejected in the handler before ApplyUpdate
+// ever runs, so a forged callback cannot drive an update from an
+// arbitrary ref.
+var updateTagRe = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
 func (h *Handler) Authorized(id int64) bool { return h.Admins[id] }
 
+// NewHandler returns a Handler with every map and the background
+// semaphore initialised, so background work can start without a
+// lazy init racing the first update.
+func NewHandler(client *TelegramClient, manager *manage.Manager, admins map[int64]bool) *Handler {
+	h := &Handler{Client: client, Manager: manager, Admins: admins}
+	h.init()
+	return h
+}
+
+// chatIDKey carries the current chat id through context so
+// background work can report a failure to the right console.
+type chatIDKey struct{}
+
+func withChatID(ctx context.Context, id int64) context.Context {
+	return context.WithValue(ctx, chatIDKey{}, id)
+}
+
+// ChatIDFromContext returns the chat id carried by ctx, or 0.
+func ChatIDFromContext(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(chatIDKey{}).(int64)
+	return id, ok
+}
+
 func (h *Handler) init() {
-	if h.pending == nil {
+	// sync.Once, not a nil check under h.mu: init() is called
+	// from paths that already hold h.mu (ops(), the console
+	// helpers) and from paths that do not (background(),
+	// Handle()), so locking here would deadlock the former
+	// and a bare nil check would race the latter.
+	h.initOnce.Do(func() {
 		h.pending = map[int64]pendingFlow{}
-	}
-	if h.console == nil {
 		h.console = map[int64]int64{}
-	}
-	if h.generation == nil {
 		h.generation = map[int64]int{}
-	}
-	if h.iosPages == nil {
 		h.iosPages = map[iosKey]any{}
-	}
-	if h.lastFailedDot == nil {
+		h.iosOrder = nil
 		h.lastFailedDot = map[int64]string{}
-	}
-	if h.busy == nil {
 		h.busy = map[[2]int64]int{}
-	}
-	if h.bgSem == nil {
 		h.bgSem = make(chan struct{}, 6)
-	}
+	})
 }
 
 // ops returns the effective operations, filling any nil field with a
@@ -235,7 +263,7 @@ func (h *Handler) ops() *Ops {
 		out.SetDotDomain = func(ctx context.Context, domain string) (string, string) { return opFailedText, "" }
 	}
 	if out.ForceSetDotDomain == nil {
-		out.ForceSetDotDomain = func(ctx context.Context, domain string) string { return opFailedText }
+		out.ForceSetDotDomain = func(ctx context.Context, domain string) (string, bool) { return opFailedText, false }
 	}
 	if out.SetDNS == nil {
 		out.SetDNS = func(ctx context.Context, kind, text string) string { return opFailedText }
@@ -321,30 +349,68 @@ func (h *Handler) popPending(chatID int64) {
 	delete(h.pending, chatID)
 }
 
+// clearFailedDot drops the remembered failed DoT domain for a chat.
+// The entry is a one-shot retry aid, not durable state: it expires
+// when the user navigates away from the DNS menu (menu:main /
+// cancel:dot) or starts a fresh domain change, so a stale domain
+// can never be force-applied long after the failure.
+func (h *Handler) clearFailedDot(chatID int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.init()
+	delete(h.lastFailedDot, chatID)
+}
+
 // background runs fn on the background pool (tgbot.py background(),
 // max 6 workers), attributing the work to the current update so the
-// state store keeps it pending across a restart.
+// state store keeps it pending across a restart. The semaphore
+// acquire honours ctx cancellation instead of blocking forever
+// when the pool is full, and a panic in fn is logged AND reported
+// to the chat console — the old bare recover() swallowed it, so
+// the console stayed on "adding…" forever with no feedback.
 func (h *Handler) background(ctx context.Context, fn func()) {
 	updateID := UpdateIDFromContext(ctx)
 	if h.Sync {
-		fn()
+		h.runBackground(ctx, fn)
 		return
 	}
 	if h.State != nil && updateID != 0 {
 		h.State.BeginBackground(updateID)
 	}
 	h.init()
+	sem := h.bgSem
 	go func() {
-		h.bgSem <- struct{}{}
-		defer func() { <-h.bgSem }()
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			if h.State != nil && updateID != 0 {
+				h.State.Finish(updateID)
+			}
+			return
+		}
+		defer func() { <-sem }()
 		defer func() {
 			if h.State != nil && updateID != 0 {
 				h.State.Finish(updateID)
 			}
 		}()
-		defer func() { _ = recover() }()
-		fn()
+		h.runBackground(ctx, fn)
 	}()
+}
+
+// runBackground runs fn, recovering a panic, logging it, and
+// telling the user the operation failed instead of leaving the
+// console on its "working…" text forever.
+func (h *Handler) runBackground(ctx context.Context, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "[error] bot background panic: %v\n", r)
+			if chatID, ok := ChatIDFromContext(ctx); ok && chatID != 0 && h.Client != nil {
+				_ = h.Client.SendMessage(ctx, chatID, opFailedText, Screen{})
+			}
+		}
+	}()
+	fn()
 }
 
 // snapshot returns the manager config, or the default config when
@@ -438,6 +504,14 @@ func (h *Handler) appCheckText(ctx context.Context, key string) (string, Screen)
 
 func (h *Handler) Handle(ctx context.Context, update Update) error {
 	h.init()
+	// Carry the chat id so background work (and its panic
+	// reporter) knows which console to answer on.
+	switch {
+	case update.Message != nil:
+		ctx = withChatID(ctx, update.Message.Chat.ID)
+	case update.Callback != nil && update.Callback.Message != nil:
+		ctx = withChatID(ctx, update.Callback.Message.Chat.ID)
+	}
 	if update.Message != nil {
 		return h.handleMessage(ctx, *update.Message)
 	}
@@ -909,6 +983,7 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		edit("🌐 <b>出口管理</b>\n选择一个操作：", ExitsMenu(ops.ExitNames(ctx), ops.CurrentExit(ctx)))
 	case data == "cancel:dot":
 		h.popPending(chatID)
+		h.clearFailedDot(chatID)
 		edit(ops.DotStatus(ctx), DotMenu())
 	case data == "cancel:probe":
 		h.popPending(chatID)
@@ -917,6 +992,7 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 	// ---- navigation ----
 	case data == "menu:main":
 		h.popPending(chatID)
+		h.clearFailedDot(chatID)
 		edit(MainMenuText(), MainMenu())
 	case data == "menu:rules":
 		edit("📑 <b>分流管理</b>：按域名把代理流量分到不同出口 / 直连 / 拒绝。", RulesMenu())
@@ -1076,6 +1152,7 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 			edit("✏️ <b>重命名出口</b>\n\n当前出口：<b>"+html.EscapeString(name)+"</b>\n请发送新的名称。", CancelKB("exits"))
 		}
 	case data == "dot:domain":
+		h.clearFailedDot(chatID)
 		h.setPending(chatID, pendingFlow{Action: pendingDotDomain, PromptMID: cbMID})
 		edit("🌐 <b>更改 DoT 域名</b>\n\n发送新的完整域名。\n示例：<code>dns.example.com</code>\n\n域名 A 记录必须已经指向本机公网 IP，否则不会修改当前配置。", CancelKB("dot"))
 	case data == "dot:dns":
@@ -1096,12 +1173,9 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		} else {
 			edit("⏳ 正在强制更换 DoT 域名为 <code>"+html.EscapeString(domain)+"</code>…", Screen{})
 			h.editAsync(ctx, cb, func() string {
-				result := ops.ForceSetDotDomain(ctx, domain)
-				if strings.Contains(result, "已强制更换") {
-					h.mu.Lock()
-					h.init()
-					delete(h.lastFailedDot, chatID)
-					h.mu.Unlock()
+				result, changed := ops.ForceSetDotDomain(ctx, domain)
+				if changed {
+					h.clearFailedDot(chatID)
 				}
 				return result
 			}, func() Screen { return DotMenu() }, false)
@@ -1147,6 +1221,10 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		}, false)
 	case strings.HasPrefix(data, "act:apply_update:"):
 		tag := strings.TrimPrefix(data, "act:apply_update:")
+		if !updateTagRe.MatchString(tag) {
+			edit("更新标签无效，请重新点「🔄 检查更新」。", BackKB("menu:dot"))
+			break
+		}
 		edit("⏳ 正在更新到 <code>"+html.EscapeString(tag)+"</code>…\n下载、校验、换二进制、重启网关与 Bot，完成后 Bot 会发一条更新完成的消息。", Screen{})
 		h.editAsync(ctx, cb, func() string {
 			result, err := ops.ApplyUpdate(ctx, tag)
@@ -1211,9 +1289,16 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 			func() Screen { return ExitDetailMenu(name, ops.CurrentExit(ctx)) }, false)
 	case strings.HasPrefix(data, "exit_test:"):
 		name := strings.TrimPrefix(data, "exit_test:")
-		edit("⏳ 正在测试出口…", Screen{})
-		h.editAsync(ctx, cb, func() string { return ops.TestExit(ctx, name) },
-			func() Screen { return ExitDetailMenu(name, ops.CurrentExit(ctx)) }, false)
+		if name == "" {
+			// "exit_test:" with no name would probe the
+			// default exit ("local" in TestExit terms) under
+			// an empty label; refuse it instead.
+			edit("出口名无效，请重新打开出口列表。", ExitsMenu(ops.ExitNames(ctx), ops.CurrentExit(ctx)))
+		} else {
+			edit("⏳ 正在测试出口…", Screen{})
+			h.editAsync(ctx, cb, func() string { return ops.TestExit(ctx, name) },
+				func() Screen { return ExitDetailMenu(name, ops.CurrentExit(ctx)) }, false)
+		}
 	case strings.HasPrefix(data, "exit_rename:"):
 		name := strings.TrimPrefix(data, "exit_rename:")
 		h.setPending(chatID, pendingFlow{Action: pendingRenameExit, Old: name, PromptMID: cbMID})
@@ -1312,18 +1397,37 @@ func (h *Handler) iosSendInline(ctx context.Context, cb CallbackQuery, generatio
 	}
 	h.mu.Lock()
 	h.init()
-	h.iosPages[iosKey{ChatID: chatID, SourceMID: sourceMID}] = photoMID
-	// Keep the map bounded (tgbot.py keeps the latest 16 per chat).
-	var keys []iosKey
-	for k := range h.iosPages {
-		if k.ChatID == chatID {
-			keys = append(keys, k)
-		}
+	key := iosKey{ChatID: chatID, SourceMID: sourceMID}
+	if _, exists := h.iosPages[key]; !exists {
+		h.iosOrder = append(h.iosOrder, key)
 	}
-	if len(keys) > 16 {
-		for _, k := range keys[:len(keys)-16] {
-			delete(h.iosPages, k)
+	h.iosPages[key] = photoMID
+	// Keep the map bounded (tgbot.py keeps the latest 16 per
+	// chat), evicting the OLDEST page in insertion order — the
+	// old code ranged the map and deleted whichever entries
+	// the runtime happened to visit first.
+	for {
+		count := 0
+		for k := range h.iosPages {
+			if k.ChatID == chatID {
+				count++
+			}
 		}
+		if count <= 16 {
+			break
+		}
+		oldest := -1
+		for i, k := range h.iosOrder {
+			if k.ChatID == chatID {
+				oldest = i
+				break
+			}
+		}
+		if oldest < 0 {
+			break
+		}
+		delete(h.iosPages, h.iosOrder[oldest])
+		h.iosOrder = append(h.iosOrder[:oldest], h.iosOrder[oldest+1:]...)
 	}
 	h.mu.Unlock()
 	h.popConsole(chatID)

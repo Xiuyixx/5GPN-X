@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -134,8 +133,10 @@ func (c *TelegramClient) GetUpdatesRaw(ctx context.Context, offset int64, timeou
 }
 
 func truncate4096(text string) string {
-	if len(text) > 4096 {
-		return text[:4096]
+	// Truncate on runes, never on bytes: a byte slice can split
+	// a multi-byte UTF-8 character and corrupt the message.
+	if r := []rune(text); len(r) > 4096 {
+		return string(r[:4096])
 	}
 	return text
 }
@@ -285,28 +286,11 @@ func markup(rows [][]Button) inlineMarkup {
 	return out
 }
 
-type OffsetStore struct {
-	mu   sync.Mutex
-	Path string
-}
-
-func (s *OffsetStore) Load() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, err := osReadFile(s.Path)
-	if err != nil {
-		return 0
-	}
-	n, _ := strconv.ParseInt(string(data), 10, 64)
-	return n
-}
-func (s *OffsetStore) Save(offset int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return osWriteFile(s.Path, []byte(strconv.FormatInt(offset, 10)))
-}
-
-var osReadFile = os.ReadFile
+// osWriteFile writes data atomically (temp file + rename) with
+// 0600 permissions, creating the parent directory when needed.
+// It backs StateStore.saveLocked; the old plain-offset store
+// (OffsetStore) and its Poll loop were superseded by
+// PollState/StateStore and are gone.
 var osWriteFile = func(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -333,33 +317,4 @@ var osWriteFile = func(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(name, path)
-}
-
-func Poll(ctx context.Context, client *TelegramClient, store *OffsetStore, handle func(context.Context, Update) error) error {
-	offset := store.Load()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		updates, err := client.GetUpdates(ctx, offset, 30)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Second):
-				continue
-			}
-		}
-		for _, update := range updates {
-			if err := handle(ctx, update); err != nil {
-				return err
-			}
-			if update.UpdateID >= offset {
-				offset = update.UpdateID + 1
-				if err := store.Save(offset); err != nil {
-					return err
-				}
-			}
-		}
-	}
 }

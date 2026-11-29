@@ -2,11 +2,13 @@ package install
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,10 +17,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
@@ -94,6 +99,11 @@ type UpdaterConfig struct {
 	// and deletes it on startup; without it the Bot would die
 	// mid-update and the user would never see the result.
 	UpdateNotifyPath string
+	// LockPath is the cross-process update lock file (flock).
+	// "" means /var/lib/5gpn/update.lock. Two Apply calls — or a
+	// Bot Apply and a CLI Install/Upgrade — must never interleave:
+	// they would clobber each other's backups and swaps.
+	LockPath string
 }
 
 // Updater is the manage.Updater backend.
@@ -131,6 +141,79 @@ func NewUpdater(cfg UpdaterConfig) *Updater {
 }
 
 func (u *Updater) httpClient() *http.Client { return u.cfg.HTTPClient }
+
+// updateMu serialises Apply / Rollback / Install / Upgrade inside
+// this process. It is only half the guard: the Bot (5gpn-go) and
+// the CLI (5gpn-ctl) are different processes, so the flock on the
+// lock file (acquireUpdateLock) excludes those too.
+var updateMu sync.Mutex
+
+// acquireUpdateLock takes the in-process mutex, then best-effort
+// takes an exclusive non-blocking flock on lockPath. The returned
+// release func undoes both. When the lock file cannot even be
+// opened (its directory does not exist or is not writable), the
+// flock is skipped with a log line and only the in-process mutex
+// guards the operation. When another process already holds the
+// flock, it returns an error: a second update must not start.
+func acquireUpdateLock(lockPath string) (func(), error) {
+	// Fail fast when another update holds the in-process mutex:
+	// an update that queued behind a running one would install
+	// over the just-installed binaries (and H3 would then refuse
+	// to overwrite the rollback backup, reporting a confusing
+	// backup error instead of "already in progress").
+	if !updateMu.TryLock() {
+		return nil, fmt.Errorf("another update is already in progress (in-process)")
+	}
+	releaseMu := func() { updateMu.Unlock() }
+	if lockPath == "" {
+		return releaseMu, nil
+	}
+	// The state dir may not exist yet on a fresh install (it is
+	// created later by the runtime-dir setup); create the lock
+	// file's parent so the flock is real, not a fallback.
+	// Best-effort: a failure falls through to the in-process
+	// mutex below.
+	_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		log.Printf("update: cannot open lock file %s (continuing with in-process lock only): %v", lockPath, err)
+		return releaseMu, nil
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		releaseMu()
+		return nil, fmt.Errorf("another update is already in progress (lock %s): %w", lockPath, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+		releaseMu()
+	}, nil
+}
+
+// lockPath is the flock file for this updater.
+func (u *Updater) lockPath() string {
+	if u.cfg.LockPath != "" {
+		return u.cfg.LockPath
+	}
+	return "/var/lib/5gpn/update.lock"
+}
+
+// releaseTagRe is the only tag shape fetchRelease accepts: an
+// optional leading v and exactly three numeric components. A tag
+// is interpolated into the GitHub API URL, so anything else is
+// rejected before use instead of being sent to the API.
+var releaseTagRe = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// maxDownloadBytes caps a single asset download (L4): a release
+// tarball is ~8 MB, so 64 MiB is several times the expected size
+// and a runaway / malicious response cannot fill the disk.
+const maxDownloadBytes = 64 << 20
+
+// maxBinaryBytes caps one extracted binary (L4): the binaries are
+// ~8 MB each; 64 MiB per file and twice that in total leave ample
+// headroom while bounding a malicious tarball.
+const maxBinaryBytes = 64 << 20
 
 func (u *Updater) systemctl() service.Systemctl {
 	if u.cfg.Systemctl != nil {
@@ -189,6 +272,9 @@ type githubRelease struct {
 }
 
 func (u *Updater) fetchRelease(ctx context.Context, tag string) (*githubRelease, error) {
+	if tag != "" && !releaseTagRe.MatchString(tag) {
+		return nil, fmt.Errorf("invalid release tag %q (want vX.Y.Z)", tag)
+	}
 	url := u.cfg.APIBase + "/repos/" + u.cfg.Repo + "/releases/latest"
 	if tag != "" {
 		url = u.cfg.APIBase + "/repos/" + u.cfg.Repo + "/releases/tags/" + tag
@@ -297,9 +383,19 @@ func (u *Updater) download(ctx context.Context, url, dir, name string) (string, 
 	if err != nil {
 		return "", err
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
+	// Cap the download: a response larger than maxDownloadBytes
+	// aborts instead of filling the disk (the release tarball is
+	// ~8 MB; the checksums file is a few hundred bytes).
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
 		f.Close()
+		_ = os.Remove(path)
 		return "", err
+	}
+	if n > maxDownloadBytes {
+		f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("download %s exceeds %d bytes", url, maxDownloadBytes)
 	}
 	return path, f.Close()
 }
@@ -352,6 +448,8 @@ func extractBinaries(tarball, dir string) (map[string]string, error) {
 		return nil, err
 	}
 	out := map[string]string{}
+	seen := map[string]bool{}
+	var total int64
 	tr := tar.NewReader(gz)
 	for {
 		hdr, err := tr.Next()
@@ -365,6 +463,10 @@ func extractBinaries(tarball, dir string) (map[string]string, error) {
 		if name != "5gpn-go" && name != "5gpn-ctl" {
 			continue
 		}
+		if seen[name] {
+			return nil, fmt.Errorf("tarball has duplicate entry %s", name)
+		}
+		seen[name] = true
 		if hdr.Typeflag != tar.TypeReg {
 			return nil, fmt.Errorf("tarball entry %s is not a regular file", name)
 		}
@@ -373,12 +475,25 @@ func extractBinaries(tarball, dir string) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := io.Copy(dst, tr); err != nil {
+		// Cap each binary and the total: a tarball that expands
+		// far beyond the ~8 MB binaries is rejected instead of
+		// filling the disk (the header size is not trusted).
+		n, err := io.Copy(dst, io.LimitReader(tr, maxBinaryBytes+1))
+		if err != nil {
 			dst.Close()
 			return nil, err
 		}
 		if err := dst.Close(); err != nil {
 			return nil, err
+		}
+		if n > maxBinaryBytes {
+			_ = os.Remove(path)
+			return nil, fmt.Errorf("tarball entry %s exceeds %d bytes", name, maxBinaryBytes)
+		}
+		total += n
+		if total > 2*maxBinaryBytes {
+			_ = os.Remove(path)
+			return nil, fmt.Errorf("tarball total exceeds %d bytes", 2*maxBinaryBytes)
 		}
 		out[name] = path
 	}
@@ -393,58 +508,266 @@ func (u *Updater) backupPath(binary, ver string) string {
 	return filepath.Join(u.cfg.BackupDir, binary+"."+strings.TrimPrefix(ver, "v"))
 }
 
+// swapJournal records a binary swap in progress, so a process
+// killed mid-swap can be recovered by the next Apply: the journal
+// names the target tag, the version the binaries came from, and
+// which binaries were backed up and swapped. It lives in BackupDir
+// next to the backups it describes, and is deleted on success.
+type swapJournal struct {
+	Tag      string   `json:"tag"`
+	FromVer  string   `json:"from_ver"`
+	BackedUp []string `json:"backed_up"`
+	Swapped  []string `json:"swapped"`
+}
+
+// swapJournalPath is where the in-progress swap journal lives.
+func (u *Updater) swapJournalPath() string {
+	return filepath.Join(u.cfg.BackupDir, "swap-journal.json")
+}
+
+func writeSwapJournal(path string, j swapJournal) error {
+	data, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o644)
+}
+
+// recoverSwapJournal restores the binaries a previous Apply left
+// half-swapped (a kill between the two renames), deletes the
+// journal, and reports whether anything was actually restored.
+// Binaries that were backed up but never swapped need no restore:
+// the live binary is still the old one. A journal with nothing
+// swapped is just cleaned up. Best-effort on the restore is NOT
+// enough here: proceeding with a half-swapped BinDir would install
+// the new release over a corrupt pair, so a failed restore is an
+// error and the journal is left for the operator.
+func (u *Updater) recoverSwapJournal(ctx context.Context) (bool, error) {
+	_ = ctx
+	path := u.swapJournalPath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	var j swapJournal
+	if err := json.Unmarshal(data, &j); err != nil {
+		return false, fmt.Errorf("corrupt swap journal %s: %w", path, err)
+	}
+	var errs []error
+	for _, binary := range j.Swapped {
+		backup := u.backupPath(binary, j.FromVer)
+		if _, err := os.Stat(backup); err != nil {
+			errs = append(errs, fmt.Errorf("no backup for %s: %w", binary, err))
+			continue
+		}
+		if err := u.restoreOne(backup, filepath.Join(u.cfg.BinDir, binary)); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", binary, err))
+		}
+	}
+	if len(errs) > 0 {
+		return false, errors.Join(errs...)
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if len(j.Swapped) > 0 {
+		log.Printf("update: recovered incomplete swap to %s (restored %v from backups for %s)", j.Tag, j.Swapped, j.FromVer)
+		return true, nil
+	}
+	log.Printf("update: removed stale swap journal (no binaries were swapped)")
+	return false, nil
+}
+
+// sameFileContent reports whether two files hold identical bytes.
+func sameFileContent(a, b string) (bool, error) {
+	da, err := os.ReadFile(a)
+	if err != nil {
+		return false, err
+	}
+	db, err := os.ReadFile(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(da, db), nil
+}
+
+// backupBinary copies the live binary to its backup path. An
+// existing backup is only kept when it is byte-identical to the
+// live binary (a retry after a restored partial swap). Anything
+// else means the backup is the only copy of a different binary —
+// overwriting it would destroy the rollback target — so the
+// update fails closed and names both files for the operator. A
+// failed copy removes the partial backup so a retry is not
+// blocked by a corrupt file.
+func (u *Updater) backupBinary(current, backup string) error {
+	if _, err := os.Stat(backup); err == nil {
+		same, err := sameFileContent(backup, current)
+		if err != nil {
+			return err
+		}
+		if same {
+			return nil
+		}
+		return fmt.Errorf("backup %s already exists and differs from the live binary %s; refusing to overwrite it (rollback target at risk) — remove it manually after verifying which binary it holds", backup, current)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := copyFile(current, backup, 0o755); err != nil {
+		_ = os.Remove(backup)
+		return err
+	}
+	return nil
+}
+
+// restoreOne copies a backed-up binary into BinDir atomically:
+// the content goes to a temp file in BinDir first, then a rename
+// inside BinDir puts it in place, so a kill mid-copy never leaves
+// a truncated live binary. The backup itself is kept.
+func (u *Updater) restoreOne(backup, current string) error {
+	dir := filepath.Dir(current)
+	f, err := os.CreateTemp(dir, ".restore-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	f.Close()
+	if err := copyFile(backup, tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := rename(tmp, current); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// restoreSwapped restores every binary in swapped from its backup
+// for fromVer, continuing past failures and joining the errors so
+// one bad restore never abandons the other binary.
+func (u *Updater) restoreSwapped(swapped []string, fromVer string) error {
+	var errs []error
+	for _, binary := range swapped {
+		if err := u.restoreOne(u.backupPath(binary, fromVer), filepath.Join(u.cfg.BinDir, binary)); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", binary, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// sweepStaleSwapTemps removes temp files a killed swap or restore
+// left in BinDir: the legacy <binary>.tmp-<pid> names, the
+// .tmp-* names renameFile uses now, and the .restore-* names
+// restoreOne uses. Best-effort; a failure to remove one is not
+// an update failure.
+func (u *Updater) sweepStaleSwapTemps() {
+	for _, pattern := range []string{"5gpn-go.tmp-*", "5gpn-ctl.tmp-*", ".tmp-*", ".restore-*"} {
+		matches, err := filepath.Glob(filepath.Join(u.cfg.BinDir, pattern))
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
+}
+
 // swapBinaries installs new binaries over BinDir, keeping the old
-// ones in BackupDir under the current version. On any failure it
-// attempts to put the old binaries back.
-func (u *Updater) swapBinaries(newFiles map[string]string, fromVer string) error {
+// ones in BackupDir under the current version. It runs in two
+// phases so a failure can never leave a half-swapped pair: first
+// BOTH binaries are backed up, then BOTH are swapped. A journal
+// in BackupDir records the progress; on success it is deleted, on
+// a restore failure it is left for the next Apply to recover.
+// On any failure it restores the already-swapped binaries.
+func (u *Updater) swapBinaries(newFiles map[string]string, fromVer, tag string) error {
 	if err := os.MkdirAll(u.cfg.BackupDir, 0o700); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(u.cfg.BinDir, 0o755); err != nil {
 		return err
 	}
-	swapped := []string{}
+	u.sweepStaleSwapTemps()
+	journalPath := u.swapJournalPath()
+	journal := swapJournal{Tag: tag, FromVer: fromVer}
+	if err := writeSwapJournal(journalPath, journal); err != nil {
+		return err
+	}
+	// Phase 1: back up BOTH binaries before swapping either.
+	// A backup-copy failure here leaves nothing swapped, so
+	// there is nothing to restore — but the journal is dropped
+	// (nothing was swapped) instead of being left stale.
 	for _, binary := range []string{"5gpn-go", "5gpn-ctl"} {
 		current := filepath.Join(u.cfg.BinDir, binary)
 		backup := u.backupPath(binary, fromVer)
 		if _, err := os.Stat(current); err == nil {
-			if err := copyFile(current, backup, 0o755); err != nil {
+			if err := u.backupBinary(current, backup); err != nil {
+				_ = os.Remove(journalPath)
+				return err
+			}
+			journal.BackedUp = append(journal.BackedUp, binary)
+			if err := writeSwapJournal(journalPath, journal); err != nil {
+				_ = os.Remove(journalPath)
 				return err
 			}
 		}
+	}
+	// Phase 2: swap both. A failure restores what already moved;
+	// a failed restore keeps the journal so the next Apply can
+	// recover the pair instead of installing over it.
+	for _, binary := range []string{"5gpn-go", "5gpn-ctl"} {
+		current := filepath.Join(u.cfg.BinDir, binary)
 		if err := renameFile(newFiles[binary], current); err != nil {
-			// Best-effort restore of what already moved. A
-			// failed restore must not be silent: BinDir would
-			// be left half-swapped with no record of it.
-			var restoreErr error
-			for _, done := range swapped {
-				if rerr := copyFile(u.backupPath(done, fromVer), filepath.Join(u.cfg.BinDir, done), 0o755); rerr != nil && restoreErr == nil {
-					restoreErr = rerr
-				}
+			// Restore the binaries already swapped
+			// (journal.Swapped). The current binary never moved:
+			// renameFile leaves the destination untouched on
+			// failure (a failed copy writes only the temp file).
+			if restoreErr := u.restoreSwapped(journal.Swapped, fromVer); restoreErr != nil {
+				return fmt.Errorf("swap %s: %w; restore of already-swapped binaries also failed: %v (journal retained at %s)", binary, err, restoreErr, journalPath)
 			}
-			if restoreErr != nil {
-				return fmt.Errorf("swap %s: %w; restore of already-swapped binaries also failed: %v", binary, err, restoreErr)
-			}
+			_ = os.Remove(journalPath)
 			return err
 		}
-		swapped = append(swapped, binary)
+		journal.Swapped = append(journal.Swapped, binary)
+		if err := writeSwapJournal(journalPath, journal); err != nil {
+			// The on-disk journal no longer reflects the swap
+			// (it still lists the previous Swapped set): restore
+			// what already moved using the in-memory journal,
+			// rather than leave a half-swapped pair behind a
+			// stale journal.
+			if restoreErr := u.restoreSwapped(journal.Swapped, fromVer); restoreErr != nil {
+				return fmt.Errorf("swap %s: journal update failed: %v; restore of already-swapped binaries also failed: %v (journal retained at %s)", binary, err, restoreErr, journalPath)
+			}
+			_ = os.Remove(journalPath)
+			return fmt.Errorf("swap %s: journal update failed: %w", binary, err)
+		}
+	}
+	if err := os.Remove(journalPath); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }
 
 // restoreBinaries puts the backed-up binaries for ver back into
-// BinDir (used on health-check failure).
+// BinDir (used on health-check failure and by Rollback). Each
+// binary is restored atomically via restoreOne, and a failure on
+// one never abandons the other: all errors are joined and
+// returned together.
 func (u *Updater) restoreBinaries(ver string) error {
+	var errs []error
 	for _, binary := range []string{"5gpn-go", "5gpn-ctl"} {
 		backup := u.backupPath(binary, ver)
 		if _, err := os.Stat(backup); err != nil {
-			return fmt.Errorf("no backup for %s %s: %w", binary, ver, err)
+			errs = append(errs, fmt.Errorf("no backup for %s %s: %w", binary, ver, err))
+			continue
 		}
-		if err := copyFile(backup, filepath.Join(u.cfg.BinDir, binary), 0o755); err != nil {
-			return err
+		if err := u.restoreOne(backup, filepath.Join(u.cfg.BinDir, binary)); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", binary, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // restartAndCheck restarts the gateway and waits for it to become
@@ -475,19 +798,23 @@ func (u *Updater) versionOf(ctx context.Context, binary string) (string, error) 
 	return strings.TrimPrefix(fields[1], "v"), nil
 }
 
-// checkNewVersion verifies the swapped-in gateway binary actually
-// reports the target release version. A health check alone cannot
+// checkNewVersion verifies BOTH swapped-in binaries actually
+// report the target release version. A health check alone cannot
 // catch a mislabelled tag or a stale cached tarball: the gateway
 // would come up healthy on the old version while the Bot reports
-// "已更新到 vX.Y.Z".
+// "已更新到 vX.Y.Z". Checking only 5gpn-go left 5gpn-ctl
+// unverified — a stale ctl would keep serving the old CLI while
+// the gateway runs the new one.
 func (u *Updater) checkNewVersion(ctx context.Context, tag string) error {
 	want := strings.TrimPrefix(tag, "v")
-	got, err := u.versionOf(ctx, filepath.Join(u.cfg.BinDir, "5gpn-go"))
-	if err != nil {
-		return fmt.Errorf("new binary version check failed: %w", err)
-	}
-	if got != want {
-		return fmt.Errorf("new binary reports version %q, want %q", got, want)
+	for _, binary := range []string{"5gpn-go", "5gpn-ctl"} {
+		got, err := u.versionOf(ctx, filepath.Join(u.cfg.BinDir, binary))
+		if err != nil {
+			return fmt.Errorf("new binary %s version check failed: %w", binary, err)
+		}
+		if got != want {
+			return fmt.Errorf("new binary %s reports version %q, want %q", binary, got, want)
+		}
 	}
 	return nil
 }
@@ -497,9 +824,35 @@ func (u *Updater) checkNewVersion(ctx context.Context, tag string) error {
 // is the human-readable outcome; on rollback it names both
 // versions. Notify fires at most once, only on the rollback path.
 func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
+	// Serialize with any other Apply / Rollback / Install /
+	// Upgrade in this process or another one (the Bot and the
+	// CLI are different processes): two updaters must never
+	// interleave their backups and swaps.
+	release, err := acquireUpdateLock(u.lockPath())
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	// A previous Apply killed mid-swap leaves a journal and a
+	// half-swapped pair; restore it before installing over it.
+	recovered, err := u.recoverSwapJournal(ctx)
+	if err != nil {
+		return "", fmt.Errorf("recovering incomplete swap: %w", err)
+	}
 	rel, err := u.fetchRelease(ctx, tag)
 	if err != nil {
 		return "", err
+	}
+	// Refuse a target that is not strictly newer: Apply must
+	// never downgrade (or reinstall the same version over a
+	// half-rolled-back pair). HasUpdate already gates on this,
+	// but Apply is also called directly with a tag.
+	cmp, err := compareVersions(rel.TagName, u.cfg.CurrentVersion)
+	if err != nil {
+		return "", err
+	}
+	if cmp <= 0 {
+		return "", fmt.Errorf("release %s is not newer than the current version %s; refusing to install", rel.TagName, u.cfg.CurrentVersion)
 	}
 	tarballName, checksumsName := assetNames(rel.TagName)
 	var assetURL, checksumsURL string
@@ -535,7 +888,7 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 		return "", err
 	}
 	fromVer := u.cfg.CurrentVersion
-	if err := u.swapBinaries(newFiles, fromVer); err != nil {
+	if err := u.swapBinaries(newFiles, fromVer, rel.TagName); err != nil {
 		return "", fmt.Errorf("install %s: %w", rel.TagName, err)
 	}
 	notifyOnce := func(msg string) {
@@ -568,9 +921,15 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 		notifyOnce(msg)
 		return msg, fmt.Errorf("update to %s failed; %s", rel.TagName, strings.ToLower(msg))
 	}
-	// Gateway is healthy on the new binaries. Write the
-	// update-complete marker BEFORE restarting the Bot: the
-	// restarted Bot (new binary) reads it on startup and tells
+	// Gateway is healthy on the new binaries. Prune old backup
+	// pairs (best-effort): keep the last 2 versions so the Bot
+	// still offers a rollback target, but old pairs do not
+	// accumulate forever.
+	if err := u.pruneBackups(2); err != nil {
+		log.Printf("update: prune old backups: %v", err)
+	}
+	// Write the update-complete marker BEFORE restarting the Bot:
+	// the restarted Bot (new binary) reads it on startup and tells
 	// the admins the new version, then deletes it. Without the
 	// marker the Bot would die mid-update and the user would
 	// never see the result.
@@ -583,7 +942,30 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	// serves the old binary), and the marker tells the next
 	// Bot start to report the update.
 	u.restartBot(ctx)
+	if recovered {
+		return fmt.Sprintf("已更新到 %s（已恢复上次未完成的更新）", rel.TagName), nil
+	}
 	return fmt.Sprintf("已更新到 %s", rel.TagName), nil
+}
+
+// pruneBackups removes backup pairs for all but the newest keep
+// versions (by backup mtime), so per-version backups do not
+// accumulate forever. The just-installed version's rollback target
+// (fromVer) is the newest pair and is always kept.
+func (u *Updater) pruneBackups(keep int) error {
+	vers := u.Versions()
+	if len(vers) <= keep {
+		return nil
+	}
+	var errs []error
+	for _, ver := range vers[keep:] {
+		for _, binary := range []string{"5gpn-go", "5gpn-ctl"} {
+			if err := os.Remove(u.backupPath(binary, ver)); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // restartBot restarts the Telegram Bot service so it runs the
@@ -604,7 +986,9 @@ func (u *Updater) updateNotifyPath() string {
 
 // writeUpdateNotify records the new version so the restarted Bot
 // can report it. Best-effort: a write failure only loses the
-// notification, never the update itself.
+// notification, never the update itself. The write is atomic
+// (temp file + rename) so a kill mid-write never leaves a torn
+// marker for the Bot to parse.
 func (u *Updater) writeUpdateNotify(tag string) error {
 	path := u.updateNotifyPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -614,7 +998,7 @@ func (u *Updater) writeUpdateNotify(tag string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return writeFileAtomic(path, data, 0o644)
 }
 
 // UpdateNotifyPath returns the update-complete marker path (the
@@ -623,7 +1007,17 @@ func UpdateNotifyPath() string { return "/var/lib/5gpn/update-notify.json" }
 
 // Rollback restores the backed-up binaries for tag, restarts, and
 // health-checks. Notify fires at most once, only on failure.
+// After the restart it verifies the restored gateway binary
+// actually reports the rollback target, and clears the
+// update-notify marker so the Bot does not report an update that
+// was undone. The whole operation takes the update lock, like
+// Apply, so it cannot race an install.
 func (u *Updater) Rollback(ctx context.Context, tag string) (string, error) {
+	release, err := acquireUpdateLock(u.lockPath())
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	ver := strings.TrimPrefix(tag, "v")
 	if err := u.restoreBinaries(ver); err != nil {
 		return "", err
@@ -635,14 +1029,30 @@ func (u *Updater) Rollback(ctx context.Context, tag string) (string, error) {
 		}
 		return "", fmt.Errorf("rollback to %s failed health check: %w", tag, err)
 	}
+	// The restore + restart succeeded, but is the binary really
+	// the target version? A mislabelled backup would leave the
+	// newer binary in place while the Bot reports a rollback.
+	got, err := u.versionOf(ctx, filepath.Join(u.cfg.BinDir, "5gpn-go"))
+	if err != nil {
+		return "", fmt.Errorf("rollback to %s: version check failed: %w", tag, err)
+	}
+	if got != ver {
+		return "", fmt.Errorf("rollback to %s: restored binary reports version %q", tag, got)
+	}
 	// The Bot was running the newer binary in memory; restart it
 	// to the restored binaries on disk (same reason as Apply).
 	u.restartBot(ctx)
+	// The "updated to" notice is no longer true: clear the
+	// marker so the next Bot start does not report it.
+	_ = os.Remove(u.updateNotifyPath())
 	return fmt.Sprintf("已回退到 %s", tag), nil
 }
 
 // Versions lists the backed-up versions, newest first (by backup
-// mtime).
+// mtime). A version is listed only when BOTH binaries have a
+// backup for it: a lone 5gpn-go.<ver> without its 5gpn-ctl.<ver>
+// pair cannot be rolled back to (restoreBinaries needs both),
+// so advertising it would offer a rollback that fails.
 func (u *Updater) Versions() []string {
 	entries, err := os.ReadDir(u.cfg.BackupDir)
 	if err != nil {
@@ -666,6 +1076,10 @@ func (u *Updater) Versions() []string {
 			continue
 		}
 		ver := strings.TrimPrefix(name, "5gpn-go.")
+		// Both halves of the pair must exist.
+		if _, err := os.Stat(u.backupPath("5gpn-ctl", ver)); err != nil {
+			continue
+		}
 		if prev, ok := seen[ver]; !ok || info.ModTime().After(prev) {
 			seen[ver] = info.ModTime()
 		}

@@ -152,9 +152,14 @@ func NewStateStore(statePath, legacyOffsetPath string) *StateStore {
 
 // Load reads the state file. A missing file seeds from the legacy
 // offset file when present (its value is the *next* offset, so the
-// last processed id is value-1). A corrupt file is reported, not
-// silently replayed: the caller decides (tgbot.py _load_offset
-// strict=True refuses unsafe replay).
+// last processed id is value-1). A corrupt file never fails the
+// load: the state file is rewritten on every update, so a crash or
+// power loss mid-write can leave it truncated, and failing here
+// would keep the Bot down across systemd restarts. Instead the
+// corrupt file is backed up to <path>.corrupt-<unix-ts> and the
+// store starts fresh (seeded from the legacy offset when present).
+// Replaying an update is guarded by Accept, so a fresh start is
+// safe; the backup keeps the corrupt bytes for diagnosis.
 func (s *StateStore) Load() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -179,7 +184,21 @@ func (s *StateStore) loadLocked() error {
 	}
 	var st stateFile
 	if err := json.Unmarshal(data, &st); err != nil {
-		return fmt.Errorf("invalid Telegram state in %s: %w", s.Path, err)
+		fmt.Fprintf(os.Stderr, "[warn] corrupt Telegram state in %s (%v); backing it up and starting fresh\n", s.Path, err)
+		backup := fmt.Sprintf("%s.corrupt-%d", s.Path, time.Now().Unix())
+		if rerr := os.Rename(s.Path, backup); rerr != nil {
+			fmt.Fprintf(os.Stderr, "[warn] could not back up corrupt Telegram state %s: %v\n", s.Path, rerr)
+		}
+		s.last = 0
+		s.pending = map[int64]int{}
+		if s.Offset != "" {
+			if n := LoadLegacyOffset(s.Offset); n > 0 {
+				s.last = n - 1
+			}
+		}
+		s.welcomeSent = false
+		s.loaded = true
+		return nil
 	}
 	s.last = st.Offset
 	s.pending = st.Pending
@@ -232,16 +251,28 @@ func (s *StateStore) Pending() map[int64]int {
 }
 
 // Accept records a new update before any side effect runs. It returns
-// false when the update was already processed (replay guard).
+// false when the update was already processed (replay guard) or when
+// the state could not be persisted: last only advances after a
+// successful save, so a failed save neither loses the update (the
+// next poll re-fetches it, since the offset never moved) nor
+// pretends it was processed. The save error is logged, not
+// discarded.
 func (s *StateStore) Accept(updateID int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if updateID <= s.last {
 		return false
 	}
+	prevLast := s.last
 	s.last = updateID
 	s.pending[updateID] = 1
-	return s.saveLocked() == nil
+	if err := s.saveLocked(); err != nil {
+		fmt.Fprintf(os.Stderr, "[warn] could not save Telegram state after accepting update %d: %v\n", updateID, err)
+		s.last = prevLast
+		delete(s.pending, updateID)
+		return false
+	}
+	return true
 }
 
 // BeginBackground records one more unit of background work for an

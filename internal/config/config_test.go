@@ -9,7 +9,7 @@ func TestConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	want := Default()
 	want.Apps["chatgpt"] = "DIRECT"
-	want.DNS.PublicGatewayIP = "177.0.143.27"
+	want.DNS.PublicGatewayIP = "203.0.113.27"
 	if err := want.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -20,8 +20,8 @@ func TestConfigRoundTrip(t *testing.T) {
 	if got.Apps["chatgpt"] != "DIRECT" || got.Final != "direct" {
 		t.Fatalf("round trip mismatch: %#v", got)
 	}
-	if got.DNS.PublicGatewayIP != "177.0.143.27" {
-		t.Fatalf("round trip public_gateway_ip = %q, want 177.0.143.27", got.DNS.PublicGatewayIP)
+	if got.DNS.PublicGatewayIP != "203.0.113.27" {
+		t.Fatalf("round trip public_gateway_ip = %q, want 203.0.113.27", got.DNS.PublicGatewayIP)
 	}
 	// Default leaves it empty: an unset public gateway follows
 	// GatewayIP (172.22.0.1) until deployment sets it.
@@ -91,22 +91,23 @@ func TestIPv4PreferredDefault(t *testing.T) {
 // a config written before default_exit existed derives it from
 // Final, and a legacy "smart" FINAL becomes a local default.
 func TestMigrateGatewayIPPreservesPublicIP(t *testing.T) {
-	// A config that still carries the legacy public-IP gateway
-	// IP migrates GatewayIP to the in-network address, and the
+	// A config that still carries a public-IP gateway IP
+	// migrates GatewayIP to the in-network address, and the
 	// public IP is preserved into PublicGatewayIP instead of
 	// being dropped (the 1.2.4 bug: public DoT then synthesised
-	// the unreachable 172.22.0.1).
+	// the unreachable 172.22.0.1). Any public value migrates,
+	// not just one exact legacy address.
 	cfg := Default()
-	cfg.DNS.GatewayIP = LegacyGatewayIP
+	cfg.DNS.GatewayIP = "203.0.113.27"
 	got, changed := MigrateGatewayIP(cfg)
 	if !changed {
-		t.Fatal("MigrateGatewayIP should report a change for the legacy value")
+		t.Fatal("MigrateGatewayIP should report a change for a public GatewayIP")
 	}
 	if got.DNS.GatewayIP != DefaultGatewayIP {
 		t.Fatalf("GatewayIP = %q, want %q", got.DNS.GatewayIP, DefaultGatewayIP)
 	}
-	if got.DNS.PublicGatewayIP != LegacyGatewayIP {
-		t.Fatalf("PublicGatewayIP = %q, want %q (legacy value preserved)", got.DNS.PublicGatewayIP, LegacyGatewayIP)
+	if got.DNS.PublicGatewayIP != "203.0.113.27" {
+		t.Fatalf("PublicGatewayIP = %q, want %q (public value preserved)", got.DNS.PublicGatewayIP, "203.0.113.27")
 	}
 	// An already-set PublicGatewayIP is never clobbered.
 	cfg.DNS.PublicGatewayIP = "203.0.113.9"
@@ -114,11 +115,20 @@ func TestMigrateGatewayIPPreservesPublicIP(t *testing.T) {
 	if got.DNS.PublicGatewayIP != "203.0.113.9" {
 		t.Fatalf("PublicGatewayIP = %q, want 203.0.113.9 (operator value kept)", got.DNS.PublicGatewayIP)
 	}
-	// Any other GatewayIP value is left untouched.
+	// A private GatewayIP value is left untouched, as is a
+	// loopback or non-IP value.
+	for _, v := range []string{"172.22.0.9", "10.0.0.9", "127.0.0.1", "not-an-ip"} {
+		cfg = Default()
+		cfg.DNS.GatewayIP = v
+		if _, changed := MigrateGatewayIP(cfg); changed {
+			t.Fatalf("MigrateGatewayIP should not touch non-public GatewayIP %q", v)
+		}
+	}
+	// Another public value migrates the same way.
 	cfg = Default()
-	cfg.DNS.GatewayIP = "203.0.113.7"
-	if _, changed := MigrateGatewayIP(cfg); changed {
-		t.Fatal("MigrateGatewayIP should not touch a non-legacy GatewayIP")
+	cfg.DNS.GatewayIP = "198.51.100.7"
+	if got, changed := MigrateGatewayIP(cfg); !changed || got.DNS.PublicGatewayIP != "198.51.100.7" {
+		t.Fatalf("MigrateGatewayIP(198.51.100.7) = %+v, changed=%v, want migration preserving the public IP", got.DNS, changed)
 	}
 }
 
@@ -134,6 +144,7 @@ func TestMigrateDefaultExit(t *testing.T) {
 		{"direct final", Config{Final: "DIRECT"}, "local", "DIRECT"},
 		{"explicit default wins over smart final", Config{Final: "smart", DefaultExit: "node1"}, "node1", "node1"},
 		{"legacy default value", Config{Final: "DIRECT", DefaultExit: "smart"}, "local", "DIRECT"},
+		{"smart default with named final", Config{Final: "node1", DefaultExit: "smart"}, "local", "DIRECT"},
 		{"already migrated", Config{Final: "node1", DefaultExit: "node1"}, "node1", "node1"},
 	}
 	for _, tc := range cases {

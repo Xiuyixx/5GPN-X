@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // Set is a loaded rule set: either a domain set (suffix/exact/keyword
@@ -24,6 +25,12 @@ type Set struct {
 	Source string
 	// CachedPath is the content-addressed cache file, when cached.
 	CachedPath string
+	// Fast-set conversions are cached on the Set itself (not in a
+	// package-level map keyed by *Set, which was never evicted):
+	// they die with the Set, and a Set is immutable once loaded
+	// so the conversion never goes stale.
+	cachedDomain atomic.Pointer[DomainSet]
+	cachedCIDR   atomic.Pointer[CIDRSet]
 }
 
 // MatchDomain reports whether domain matches the set (domain or

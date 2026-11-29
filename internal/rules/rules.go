@@ -32,6 +32,11 @@ const (
 	Final         Kind = "FINAL"
 )
 
+// BuiltinSpeedtestURL is the built-in default RULE-SET source
+// (see DefaultRulesText). The rules store caches the fetched set
+// so it is not re-downloaded on every SIGHUP reload.
+const BuiltinSpeedtestURL = "https://clashios.app/static/rules/speedtest-domain-set.yaml"
+
 // DefaultRulesText is the built-in default smart-routing rules
 // (lib/rules-default.conf). These are ALWAYS merged ahead of (higher
 // priority than) the imported rules.
@@ -75,32 +80,6 @@ type Rule struct {
 // Category returns the rule's action (its Target as written). Kept
 // for the historical name; rules no longer have categories.
 func (r Rule) Category() string { return r.Target }
-
-// Matches reports whether the rule matches a domain and/or IP. A
-// RULE-SET/GEOIP rule matches through its loaded Set; an
-// unresolved set never matches.
-func (r Rule) Matches(domain string, ip netip.Addr) bool {
-	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
-	switch r.Kind {
-	case Domain:
-		return domain != "" && domain == r.Value
-	case DomainSuffix:
-		return domain != "" && (domain == r.Value || strings.HasSuffix(domain, "."+r.Value))
-	case DomainKeyword:
-		return domain != "" && strings.Contains(domain, r.Value)
-	case IPCIDR:
-		return ip.IsValid() && r.prefix.Contains(ip)
-	case RuleSet, RuleSetAlt, GEOSITE, GEOIP:
-		if r.Set == nil {
-			return false
-		}
-		if domain != "" && r.Set.MatchDomain(domain) {
-			return true
-		}
-		return ip.IsValid() && r.Set.MatchIP(ip)
-	}
-	return false
-}
 
 // Parse parses custom rules (the historical contract): each line is
 // <type>,<value>,<target>, canonicalised by NormalizeLine
@@ -170,8 +149,28 @@ type Table struct {
 // after FINAL are an error. RULE-SET/GEOIP rules are resolved
 // through resolve (nil leaves Set unset). Every rule line is
 // canonicalised by NormalizeLine; the whole parse fails on the
-// first bad line, naming it.
+// first bad line, naming it. A rule whose set cannot be resolved
+// fails the whole parse too (see ParseTableWithResolveErrors for
+// the skipping variant the SIGHUP reload uses).
 func ParseTable(lines []string, validTarget func(string) bool, resolve func(kind Kind, value string) (*ruleset.Set, error)) (*Table, error) {
+	return parseTable(lines, validTarget, resolve, nil)
+}
+
+// ParseTableWithResolveErrors parses like ParseTable, except a
+// RULE-SET/GEOIP rule whose set fails to resolve is handled by
+// onResolveError: returning true skips that rule (it never routes),
+// returning false fails the whole parse. The caller decides per
+// rule — a dropped block rule would be fail-open, so block rules
+// must fail, while a proxy/direct rule for a dead third-party list
+// can be skipped with a log and the rest of the table still
+// compiles (a SIGHUP reload must not die because one list host
+// is down, or the new exit's bridge never starts and traffic is
+// fail-closed dropped).
+func ParseTableWithResolveErrors(lines []string, validTarget func(string) bool, resolve func(kind Kind, value string) (*ruleset.Set, error), onResolveError func(r Rule, err error) bool) (*Table, error) {
+	return parseTable(lines, validTarget, resolve, onResolveError)
+}
+
+func parseTable(lines []string, validTarget func(string) bool, resolve func(kind Kind, value string) (*ruleset.Set, error), onResolveError func(r Rule, err error) bool) (*Table, error) {
 	t := &Table{}
 	finalSeen := false
 	for lineNo, raw := range lines {
@@ -208,6 +207,9 @@ func ParseTable(lines []string, validTarget func(string) bool, resolve func(kind
 			case RuleSet, GEOIP:
 				set, err := resolve(r.Kind, r.Value)
 				if err != nil {
+					if onResolveError != nil && onResolveError(r, err) {
+						continue
+					}
 					return nil, fmt.Errorf("line %d: %w", lineNo+1, err)
 				}
 				r.Set = set

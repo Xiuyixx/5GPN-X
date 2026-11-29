@@ -18,6 +18,7 @@ type fakeCtl struct {
 	statuses         map[string]string
 	restarts         []string
 	reloadErr        error
+	restartErr       error
 	downAfterRestart bool
 }
 
@@ -36,7 +37,7 @@ func (f *fakeCtl) Restart(ctx context.Context, unit string) error {
 		}
 		f.statuses[unit] = "inactive"
 	}
-	return nil
+	return f.restartErr
 }
 func (f *fakeCtl) Reload(ctx context.Context, unit string) error { return f.reloadErr }
 func (f *fakeCtl) Status(ctx context.Context, unit string) string {
@@ -190,8 +191,8 @@ func TestLiveOpsDotDomainValidation(t *testing.T) {
 	if text, failed := ops.SetDotDomain(ctx, "not a domain"); failed != "" || !strings.Contains(text, "域名格式无效") {
 		t.Fatalf("SetDotDomain = %q %q", text, failed)
 	}
-	if got := ops.ForceSetDotDomain(ctx, "bad"); got != "域名格式无效。" {
-		t.Fatalf("ForceSetDotDomain = %q", got)
+	if got, changed := ops.ForceSetDotDomain(ctx, "bad"); got != "域名格式无效。" || changed {
+		t.Fatalf("ForceSetDotDomain = %q %v", got, changed)
 	}
 	if got := ops.SetDNS(ctx, "remote", "not-an-ip"); got != "DNS 格式无效。支持 IP 或 IP:53；多个地址用空格或逗号分隔。" {
 		t.Fatalf("SetDNS = %q", got)

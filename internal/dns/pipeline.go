@@ -178,12 +178,13 @@ func NewPipeline(cfg Config, exchanger Exchanger) (*Pipeline, error) {
 
 // publicGatewayIP resolves the synthesis address for public
 // sources from cfg (already defaulted): the configured public
-// gateway IP when set, else the in-network GatewayIP. Config
-// validation rejects an unparsable PublicGatewayIP, so a set
-// value always parses here.
+// gateway IP when set and IPv4, else the in-network GatewayIP.
+// Config validation rejects a non-IPv4 PublicGatewayIP, so a set
+// value always parses here; the To4 check is the backstop for
+// callers that build a Pipeline without validating.
 func publicGatewayIP(cfg Config) net.IP {
 	if cfg.PublicGatewayIP != "" {
-		if ip := net.ParseIP(cfg.PublicGatewayIP); ip != nil {
+		if ip := net.ParseIP(cfg.PublicGatewayIP); ip != nil && ip.To4() != nil {
 			return ip
 		}
 	}

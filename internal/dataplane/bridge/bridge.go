@@ -128,15 +128,6 @@ func ConfigForWireGuard(tag string, wg migrate.WireGuardExit, socksPort int) ([]
 	return Config(tag, m, socksPort)
 }
 
-// ConfigForDirect renders the bridge configuration for a direct exit
-// (SOCKS inbound + direct outbound).
-func ConfigForDirect(tag string, socksPort int) ([]byte, error) {
-	if err := validateBridgeArgs(tag, socksPort); err != nil {
-		return nil, err
-	}
-	return Config(tag, outbounds.Mapped{Outbound: outbounds.Direct(tag)}, socksPort)
-}
-
 func validateBridgeArgs(tag string, socksPort int) error {
 	if tag == "" {
 		return fmt.Errorf("bridge outbound tag is required")

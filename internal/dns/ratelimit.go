@@ -55,6 +55,14 @@ func (l *publicRateLimiter) allow(ip string) bool {
 		if len(l.buckets) >= l.maxBucket {
 			l.sweepLocked(now)
 		}
+		// maxBucket is a hard cap: when the sweep freed
+		// nothing, refuse the new IP instead of growing the
+		// table without bound (one scanner must not pin
+		// unbounded memory via fresh source IPs).
+		if len(l.buckets) >= l.maxBucket {
+			l.limited.Add(1)
+			return false
+		}
 		b = &rateBucket{tokens: l.burst, last: now}
 		l.buckets[ip] = b
 	}

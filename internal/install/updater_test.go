@@ -146,6 +146,10 @@ func newTestUpdater(t *testing.T, srv *httptest.Server, binDir, backupDir string
 		VersionOf: func(ctx context.Context, binary string) (string, error) {
 			return "1.3.1", nil
 		},
+		// A real lock file in the temp dir, so Apply exercises
+		// the flock path (and a second holder is actually
+		// excluded) instead of the best-effort fallback.
+		LockPath: filepath.Join(t.TempDir(), "update.lock"),
 	})
 	return u, ctl, &notified, notifyPath
 }
@@ -395,6 +399,13 @@ func TestUpdaterRollback(t *testing.T) {
 	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
 	if _, err := u.Apply(context.Background(), ""); err != nil {
 		t.Fatalf("Apply: %v", err)
+	}
+	// After the rollback the restored binary reports the old
+	// version (Rollback verifies it — L5); the VersionOf stub
+	// must follow the restored binaries, not keep returning the
+	// new version.
+	u.cfg.VersionOf = func(ctx context.Context, path string) (string, error) {
+		return "1.3.0", nil
 	}
 	res, err := u.Rollback(context.Background(), "1.3.0")
 	if err != nil {

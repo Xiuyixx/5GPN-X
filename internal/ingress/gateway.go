@@ -57,7 +57,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
@@ -191,6 +191,11 @@ func (a *ACMEChallenges) Delete(token string) {
 	}
 }
 
+// DefaultRelayIdleTimeout is the idle bound for a relayed TCP
+// connection with no traffic in either direction (90s, the same
+// value as the QUIC relayLoop IdleTimeout).
+const DefaultRelayIdleTimeout = 90 * time.Second
+
 // DefaultClientCIDR is the transparent-proxy client range
 // (172.22.0.0/16), the same default the DNS pipeline
 // (dns.DefaultPrivateCIDR) and the QUIC server
@@ -234,6 +239,13 @@ type GatewayConfig struct {
 	// sometimes reachable" into "always timed out". When a proxy
 	// exit exists and FINAL flips to it, restore 4s single.
 	DialTimeout time.Duration
+	// RelayIdleTimeout bounds an idle relayed connection (0 =
+	// DefaultRelayIdleTimeout, 90s, matching the QUIC
+	// relayLoop IdleTimeout): a connection with no traffic in
+	// either direction for this long is closed, so a dead
+	// client can never hold a relay slot (and its buffers)
+	// forever.
+	RelayIdleTimeout time.Duration
 	// GatewayIP / GatewayHost register this gateway with the
 	// egress self-connection guard (layer 1). GatewayHost is the
 	// DoT domain.
@@ -298,6 +310,9 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 10 * time.Second
+	}
+	if cfg.RelayIdleTimeout <= 0 {
+		cfg.RelayIdleTimeout = DefaultRelayIdleTimeout
 	}
 	if cfg.GatewayIP != nil {
 		egress.SetGatewayIP(cfg.GatewayIP)
@@ -452,25 +467,6 @@ func (g *Gateway) isClosing() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.closing
-}
-
-// isTemporaryAcceptError reports whether an accept error is worth
-// retrying: fd exhaustion (EMFILE/ENFILE), memory pressure
-// (ENOMEM), an aborted connection (ECONNABORTED), or a temporary
-// network error. Anything else (e.g. the listener being closed,
-// EINVAL on a bad socket) is permanent.
-func isTemporaryAcceptError(err error) bool {
-	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
-		errors.Is(err, syscall.ENOMEM) || errors.Is(err, syscall.ECONNABORTED) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Temporary() {
-		return true
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "too many open files") ||
-		strings.Contains(msg, "resource temporarily unavailable")
 }
 
 // Close stops the listeners. In-flight relays run to completion.
@@ -756,7 +752,7 @@ func (g *Gateway) handle(client net.Conn, port int, ctx context.Context) {
 	}
 
 	g.stats.Relayed.Add(1)
-	relayConn(client, br, upstream, upstream)
+	relayConn(client, br, upstream, upstream, g.cfg.RelayIdleTimeout)
 }
 
 // tryDeniedACME gives a client that failed the allowlist one
@@ -806,21 +802,79 @@ var relayBufPool = sync.Pool{
 	},
 }
 
+// activityReader records the time of the last successful read
+// into a shared stamp, so traffic in either relay direction
+// counts as activity for the whole connection.
+type activityReader struct {
+	r    io.Reader
+	last *atomic.Int64
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
 // relayConn pipes client<->upstream, reading the client side through
-// br so bytes buffered during sniffing are not lost.
-func relayConn(client net.Conn, clientSrc io.Reader, upstream net.Conn, upstreamSrc io.Reader) {
+// br so bytes buffered during sniffing are not lost. A connection
+// idle in BOTH directions for idleTimeout (<=0 =
+// DefaultRelayIdleTimeout) is closed: without this a dead client
+// held a relay slot and both copy goroutines forever (the QUIC
+// relayLoop already had this bound; the TCP relay had none).
+// Idle is judged on the connection as a whole — traffic in either
+// direction resets it — so a one-way flow (a download with a
+// silent server, a long poll) is never cut off by the other
+// direction's silence.
+func relayConn(client net.Conn, clientSrc io.Reader, upstream net.Conn, upstreamSrc io.Reader, idleTimeout time.Duration) {
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultRelayIdleTimeout
+	}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	// Watchdog: close both ends once the connection has been
+	// idle for the whole timeout, which unblocks both copies.
+	// The tick is at most a third of the timeout (capped at 5s),
+	// so detection lags the timeout by at most that much.
+	interval := idleTimeout / 3
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	stopWatchdog := make(chan struct{})
+	defer close(stopWatchdog)
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatchdog:
+				return
+			case <-ticker.C:
+				if time.Since(time.Unix(0, lastActivity.Load())) > idleTimeout {
+					_ = client.Close()
+					_ = upstream.Close()
+					return
+				}
+			}
+		}
+	}()
 	done := make(chan struct{}, 2)
 	bufUp := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bufUp)
 	bufDown := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bufDown)
 	go func() {
-		_, _ = io.CopyBuffer(upstream, clientSrc, *bufUp)
+		_, _ = io.CopyBuffer(upstream, &activityReader{r: clientSrc, last: &lastActivity}, *bufUp)
 		_ = closeWrite(upstream)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.CopyBuffer(client, upstreamSrc, *bufDown)
+		_, _ = io.CopyBuffer(client, &activityReader{r: upstreamSrc, last: &lastActivity}, *bufDown)
 		_ = closeWrite(client)
 		done <- struct{}{}
 	}()

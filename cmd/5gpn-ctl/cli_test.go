@@ -20,6 +20,7 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
 	"github.com/Xiuyixx/5GPN-X/internal/rules"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
+	"github.com/Xiuyixx/5GPN-X/internal/version"
 )
 
 // fakeSystemctl records systemctl calls and answers Status /
@@ -390,6 +391,27 @@ func (e *testEnv) writeFile(t *testing.T, path, content string) {
 }
 
 const ssURI = "ss://aes-256-gcm:password123@example.com:8388#SS-Plain"
+
+// TestVersionCommand: `5gpn-ctl version` / `--version` print the
+// binary version (the self-update backend verifies the swapped-in
+// 5gpn-ctl by running `<binary> version`, the same shape as
+// `5gpn-go version`; without this the post-update version check
+// cannot see 5gpn-ctl at all — M3).
+func TestVersionCommand(t *testing.T) {
+	e := newTestEnv(t)
+	want := "5gpn-ctl " + version.Version + "\n"
+	for _, args := range [][]string{{"version"}, {"--version"}} {
+		if code := e.run(args...); code != exitOK {
+			t.Fatalf("%v: got exit %d, want 0 (stderr %q)", args, code, e.errOut.String())
+		}
+		if e.out.String() != want {
+			t.Fatalf("%v: output %q, want %q", args, e.out.String(), want)
+		}
+	}
+	if code := e.run("version", "extra"); code != exitUsage {
+		t.Fatalf("version extra: got exit %d, want %d", code, exitUsage)
+	}
+}
 
 func TestHelpAndUnknown(t *testing.T) {
 	e := newTestEnv(t)

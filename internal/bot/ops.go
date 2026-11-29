@@ -68,8 +68,8 @@ func Reason(out string, n int) string {
 		picked = picked[len(picked)-n:]
 	}
 	text := strings.Join(picked, "\n")
-	if len(text) > 600 {
-		return text[:600] + "…"
+	if len([]rune(text)) > 600 {
+		return string([]rune(text)[:600]) + "…"
 	}
 	return text
 }
@@ -90,8 +90,8 @@ func TailOutput(out string, n, limit int) string {
 	if text == "" {
 		text = "(no output)"
 	}
-	if len(text) > limit {
-		return text[len(text)-limit:] + "…"
+	if r := []rune(text); len(r) > limit {
+		return string(r[len(r)-limit:]) + "…"
 	}
 	return text
 }
@@ -109,8 +109,10 @@ func MaskURISecret(uri string) string {
 	}
 	parsed, err := url.Parse(text)
 	if err != nil || parsed.Scheme == "" {
-		if len(text) > 24 {
-			return text[:24] + "…"
+		// Truncate on runes, never on bytes: a byte slice can
+		// split a multi-byte UTF-8 character and corrupt the label.
+		if r := []rune(text); len(r) > 24 {
+			return string(r[:24]) + "…"
 		}
 		return text
 	}
@@ -124,8 +126,8 @@ func MaskURISecret(uri string) string {
 	}
 	if parsed.Fragment != "" {
 		frag := parsed.Fragment
-		if len(frag) > 12 {
-			frag = frag[:12]
+		if len([]rune(frag)) > 12 {
+			frag = string([]rune(frag)[:12])
 		}
 		label += "#" + frag
 	}
@@ -190,7 +192,10 @@ func truncateRunes(s string, n int) string {
 }
 
 func b64decodeText(s string) string {
-	pad := strings.Repeat("=", (-len(s))%4)
+	// Go's % truncates toward zero, so (-len(s))%4 is negative
+	// whenever len(s)%4 != 0 and strings.Repeat panics on a
+	// negative count. The (4-len%4)%4 form is always 0..3.
+	pad := strings.Repeat("=", (4-len(s)%4)%4)
 	for _, dec := range []func(string) ([]byte, error){base64.URLEncoding.DecodeString, base64.StdEncoding.DecodeString} {
 		if data, err := dec(s + pad); err == nil {
 			return string(data)
@@ -425,7 +430,7 @@ func DNSArg(text string) string {
 			}
 			end := strings.Index(candidate, "]")
 			host = candidate[1:end]
-			if candidate[end:end+2] == "]:" {
+			if end+2 <= len(candidate) && candidate[end:end+2] == "]:" {
 				portText = candidate[end+2:]
 			} else {
 				portText = "53"
@@ -494,45 +499,6 @@ func FormatCheckExitRow(name, endpoint, state string) string {
 		}
 	}
 	return fmt.Sprintf("%s <b>%s</b>  %s — %s", mark, html.EscapeString(name), detail, html.EscapeString(label))
-}
-
-// ParseCheckExitsOutput parses --check-exits style output
-// (tgbot.py parse_check_exits_output).
-func ParseCheckExitsOutput(out string) [][3]string {
-	var rows [][3]string
-	splitRe := regexp.MustCompile(`\s{2,}`)
-	for _, raw := range strings.Split(StripANSI(out), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		parts := splitRe.Split(line, -1)
-		var name, endpoint, state string
-		if len(parts) >= 3 {
-			name = strings.TrimSpace(parts[0])
-			endpoint = strings.TrimSpace(parts[1])
-			if endpoint == "" {
-				endpoint = "-"
-			}
-			state = strings.TrimSpace(parts[2])
-		} else {
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
-			}
-			name = fields[0]
-			state = fields[len(fields)-1]
-			endpoint = strings.TrimSpace(strings.Join(fields[1:len(fields)-1], " "))
-			if endpoint == "" {
-				endpoint = "-"
-			}
-		}
-		if endpoint == "?" {
-			endpoint = "-"
-		}
-		rows = append(rows, [3]string{name, endpoint, state})
-	}
-	return rows
 }
 
 // FormatCheckResults renders check results like tgbot.py op_check_exits.
@@ -629,17 +595,21 @@ type Ops struct {
 	// LegacyRuleLines is the raw lines still written with a legacy
 	// category action; ExplainRule matches a sample domain and
 	// reports the rule that matched and what it means.
-	Apps              func(ctx context.Context) []manage.AppStatus
-	App               func(ctx context.Context, key string) (manage.AppStatus, bool)
-	AppEgressChoices  func(ctx context.Context) [][2]string
-	CheckApp          func(ctx context.Context, key string) (manage.AppCheck, error)
-	RuleProblems      func(ctx context.Context) (map[int]string, error)
-	LegacyRuleLines   func(ctx context.Context) []string
-	ExplainRule       func(ctx context.Context, sample string) (rule, effect string, err error)
-	DotStatus         func(ctx context.Context) string
-	DotDNSStatus      func(ctx context.Context) string
-	SetDotDomain      func(ctx context.Context, domain string) (string, string)
-	ForceSetDotDomain func(ctx context.Context, domain string) string
+	Apps             func(ctx context.Context) []manage.AppStatus
+	App              func(ctx context.Context, key string) (manage.AppStatus, bool)
+	AppEgressChoices func(ctx context.Context) [][2]string
+	CheckApp         func(ctx context.Context, key string) (manage.AppCheck, error)
+	RuleProblems     func(ctx context.Context) (map[int]string, error)
+	LegacyRuleLines  func(ctx context.Context) []string
+	ExplainRule      func(ctx context.Context, sample string) (rule, effect string, err error)
+	DotStatus        func(ctx context.Context) string
+	DotDNSStatus     func(ctx context.Context) string
+	SetDotDomain     func(ctx context.Context, domain string) (string, string)
+	// ForceSetDotDomain changes the DoT domain skipping the DNS
+	// check. The bool reports whether the domain actually
+	// changed, so the handler never has to match on the result
+	// text to know whether the force succeeded.
+	ForceSetDotDomain func(ctx context.Context, domain string) (string, bool)
 	SetDNS            func(ctx context.Context, kind, text string) string
 	RenewCert         func(ctx context.Context) string
 	RestartServices   func(ctx context.Context) string

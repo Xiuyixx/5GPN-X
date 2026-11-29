@@ -534,9 +534,9 @@ func TestBridgeConfigWireGuard(t *testing.T) {
 }
 
 func TestBridgeConfigDirect(t *testing.T) {
-	cfgBytes, err := ConfigForDirect("local", 11082)
+	cfgBytes, err := Config("local", outbounds.Mapped{Outbound: outbounds.Direct("local")}, 11082)
 	if err != nil {
-		t.Fatalf("ConfigForDirect error: %v", err)
+		t.Fatalf("Config direct error: %v", err)
 	}
 	var cfg map[string]any
 	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
@@ -551,12 +551,12 @@ func TestBridgeConfigDirect(t *testing.T) {
 
 func TestBridgeConfigErrors(t *testing.T) {
 	for _, port := range []int{0, -1, 65536, 70000} {
-		if _, err := ConfigForDirect("x", port); err == nil {
-			t.Errorf("ConfigForDirect port %d accepted, want error", port)
+		if _, err := Config("x", outbounds.Mapped{Outbound: outbounds.Direct("x")}, port); err == nil {
+			t.Errorf("Config port %d accepted, want error", port)
 		}
 	}
-	if _, err := ConfigForDirect("", 11080); err == nil {
-		t.Error("ConfigForDirect with empty tag accepted, want error")
+	if _, err := Config("", outbounds.Mapped{Outbound: outbounds.Direct("")}, 11080); err == nil {
+		t.Error("Config with empty tag accepted, want error")
 	}
 	if _, _, err := ConfigForURI("x", "not-a-uri", 11080); err == nil {
 		t.Error("ConfigForURI with a bad URI accepted, want error")
@@ -660,7 +660,7 @@ func TestSingBoxCheck(t *testing.T) {
 	}
 
 	// Direct and block bridge configs.
-	directCfg, err := ConfigForDirect("direct", port+1)
+	directCfg, err := Config("direct", outbounds.Mapped{Outbound: outbounds.Direct("direct")}, port+1)
 	if err != nil {
 		t.Fatal(err)
 	}

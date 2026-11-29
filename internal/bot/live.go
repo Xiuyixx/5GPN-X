@@ -981,15 +981,15 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			return "✅ <b>DoT 域名已更新</b>\n当前域名：<code>" + html.EscapeString(domain) + "</code>\n证书已签发并重载网关。iOS 用户请重新生成二维码。", ""
 		},
 
-		ForceSetDotDomain: func(ctx context.Context, domain string) string {
+		ForceSetDotDomain: func(ctx context.Context, domain string) (string, bool) {
 			domain = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(domain, ".")))
 			if !ValidDomain(domain) {
-				return "域名格式无效。"
+				return "域名格式无效。", false
 			}
 			if err := dns.ForceSetDoTDomain(dns.DoTDomainOptions{ConfDir: confDir, MosdnsDir: mosdnsDir, Domain: domain}); err != nil {
-				return "❌ <b>强制更换域名失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
+				return "❌ <b>强制更换域名失败</b>\n" + html.EscapeString(Reason(err.Error(), 4)), false
 			}
-			return "⚠️ <b>DoT 域名已强制更换</b>\n当前域名：<code>" + html.EscapeString(domain) + "</code>\n本次没有签发新证书。请排查端口 80 / certbot 后，再点 <b>续期证书</b>。"
+			return "⚠️ <b>DoT 域名已强制更换</b>\n当前域名：<code>" + html.EscapeString(domain) + "</code>\n本次没有签发新证书。请排查端口 80 / certbot 后，再点 <b>续期证书</b>。", true
 		},
 
 		SetDNS: func(ctx context.Context, kind, text string) string {
@@ -1032,9 +1032,15 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			// Restart list follows the new architecture (D26):
 			// gateway + current exit's bridge + iOS socket.
 			for _, svc := range RestartServiceUnits(currentExit()) {
-				_ = ctl.Restart(ctx, svc)
+				// A nil Restart error is not proof the unit
+				// came up (systemctl only reports the request
+				// was issued), and a non-nil error used to be
+				// discarded entirely while the verdict came
+				// from Status() alone. Both are checked now,
+				// as reloadGateway does.
+				restartErr := ctl.Restart(ctx, svc)
 				state := ctl.Status(ctx, svc)
-				ok := state == "active" || state == "listening"
+				ok := restartErr == nil && (state == "active" || state == "listening")
 				if !ok {
 					failed = true
 				}
@@ -1043,7 +1049,11 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 				if !ok {
 					mark = "❌"
 				}
-				results = append(results, mark+" "+html.EscapeString(label)+"（"+html.EscapeString(state)+"）")
+				line := mark + " " + html.EscapeString(label) + "（" + html.EscapeString(state) + "）"
+				if restartErr != nil {
+					line += "：重启失败：" + html.EscapeString(Reason(restartErr.Error(), 4))
+				}
+				results = append(results, line)
 			}
 			head := "✅ <b>服务已重启</b>"
 			if failed {
@@ -1063,7 +1073,16 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			if !loaded.Ready() {
 				return "❌ <b>规则更新失败</b>\n规则集尚未下载（cn-domain / geoip:cn 无可用缓存），请先运行 5gpn-ctl --update-rules"
 			}
-			_ = ctl.Restart(ctx, GatewayService)
+			// The restart is the update here (the gateway
+			// reloads the lists on start): a failed restart,
+			// or a gateway that did not come back up, must
+			// not be reported as success.
+			if err := ctl.Restart(ctx, GatewayService); err != nil {
+				return "❌ <b>规则更新失败</b>\n网关重启失败：" + html.EscapeString(Reason(err.Error(), 4))
+			}
+			if !service.IsActive(ctx, ctl, GatewayService) {
+				return "❌ <b>规则更新失败</b>\n网关重启后未启动，规则尚未生效。"
+			}
 			return "✅ <b>规则已更新</b>\n" +
 				fmt.Sprintf("• cn-domain：%d 域名", loaded.CNDomainCount()) + "\n" +
 				fmt.Sprintf("• geoip:cn：%d 前缀", loaded.GeoIPCNCount())

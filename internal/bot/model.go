@@ -43,18 +43,15 @@ type Screen struct {
 //   - 5gpn-tgbot — this Bot itself.
 //
 // Dynamic units: one 5gpn-singbox@<exit>.service per exit with a
-// bridge. Instance names are never hard-coded: callers pass the live
-// exit list (manage.ExitStore.Names, via the LiveOps exitNames
-// helper) and SingBoxServices derives the unit names from it, using
-// the same naming rule as install.SingBoxUnitName (mirrored here so
-// internal/bot does not import internal/install). "local" has no
+// bridge. Instance names are never hard-coded: SingBoxServiceName
+// derives the unit name from the exit name, using the same naming
+// rule as install.SingBoxUnitName (mirrored here so internal/bot
+// does not import internal/install). "local" has no
 // bridge (direct egress); every named exit does. There is no
 // "smart" router bridge anymore: the single policy engine lives in
 // the gateway, not in sing-box.
 //
 // Display split (all three derive from the same enumeration):
-//   - Logs menu: every service (LogServices) — journalctl can tail
-//     an inactive bridge's old logs, so all instances are listed.
 //   - Status card: the gateway, the *current* exit's bridge only
 //     (StatusItems) — every other bridge is stopped by design when
 //     it is not current, so listing all of them would report ❌ for
@@ -85,36 +82,6 @@ func SingBoxServiceName(exit string) string {
 // IsBridgeExit reports whether an exit has a sing-box bridge
 // instance: every named exit does; "local" (direct egress) does not.
 func IsBridgeExit(name string) bool { return name != "" && name != "local" }
-
-// BridgeExitNames returns the exit names that own a sing-box bridge:
-// the given names (minus "local"), deduplicated, in first-seen
-// order.
-func BridgeExitNames(exitNames []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, n := range exitNames {
-		if IsBridgeExit(n) && !seen[n] {
-			seen[n] = true
-			out = append(out, n)
-		}
-	}
-	return out
-}
-
-// SingBoxServices derives the bridge unit names for exitNames, in
-// input order, deduplicated, skipping "local" (no bridge) and empty
-// names.
-func SingBoxServices(exitNames []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, n := range exitNames {
-		if IsBridgeExit(n) && !seen[n] {
-			seen[n] = true
-			out = append(out, SingBoxServiceName(n))
-		}
-	}
-	return out
-}
 
 // StatusItems is the status-card service list: the gateway, the iOS
 // profile socket and the Bot itself.

@@ -20,7 +20,7 @@ var ipEchoURLs = []string{"https://api.ipify.org", "https://ifconfig.me/ip", "ht
 
 // ExitIP probes the current default exit's real egress IP (fix11).
 // The old Bot probe dialed the echo service directly from the Bot
-// process, so it always returned the server IP (177.0.143.27) even
+// process, so it always returned the server's own IP even
 // while a proxy exit was the default -- the display lied about
 // which egress the traffic actually used. ExitIP dials through
 // the CURRENT exit instead:
@@ -42,8 +42,8 @@ func (m *Manager) ExitIP(ctx context.Context) (string, error) {
 	case "", egress.Local, egress.Direct, "direct":
 		return probeIPEchoDirect(ctx)
 	}
-	if m.bridgeAddr != nil {
-		if addr, ok := m.bridgeAddr(cur); ok && addr != "" {
+	if bridgeAddr := m.bridgeAddrResolver(); bridgeAddr != nil {
+		if addr, ok := bridgeAddr(cur); ok && addr != "" {
 			return probeIPEchoViaSocks(ctx, addr)
 		}
 	}

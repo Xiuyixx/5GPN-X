@@ -16,8 +16,13 @@ import (
 // Tests inject a fake that writes a stub binary.
 type GoBuilder func(ctx context.Context, goBinary, sourceDir, pkg, dest string) error
 
-// DefaultGoBuilder runs `go build -ldflags=-s -w -o <dest> <pkg>` in
-// sourceDir.
+// DefaultGoBuilder runs `go build -ldflags=-s -w -o <tmp> <pkg>` in
+// sourceDir, then renames the temp file into place atomically.
+// Building straight to the live binary path truncated it in
+// place: a killed build (or a disk-full one) left a corrupt
+// half-built 5gpn-go at the path systemd would restart from. The
+// temp file lives in the destination directory so the rename is
+// on the same filesystem (no cross-device copy).
 //
 // GOTOOLCHAIN=local is forced so the build never tries to download a
 // toolchain over the network: the installer guarantees a go >= 1.23
@@ -33,11 +38,21 @@ func DefaultGoBuilder(ctx context.Context, goBinary, sourceDir, pkg, dest string
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, goBinary, "build", "-ldflags=-s -w", "-o", dest, pkg)
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".build-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+	cmd := exec.CommandContext(ctx, goBinary, "build", "-ldflags=-s -w", "-o", tmpPath, pkg)
 	cmd.Dir = sourceDir
 	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("go build %s: %w: %s", pkg, err, strings.TrimSpace(string(out)))
+	}
+	if err := renameFile(tmpPath, dest); err != nil {
+		return fmt.Errorf("install built %s: %w", pkg, err)
 	}
 	return nil
 }

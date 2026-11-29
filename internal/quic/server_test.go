@@ -640,3 +640,27 @@ func TestBareProxyDecisionDialsDirect(t *testing.T) {
 		t.Fatalf("QUIC dial targets = %v, want [api.example.test:443]", dialer.targets)
 	}
 }
+
+// One source spraying unsupported-version Initials gets at most
+// the burst of Version Negotiation replies (L40); a different
+// source is unaffected.
+func TestVersionNegotiationRateLimitedPerSource(t *testing.T) {
+	s, lc, _ := newTestServer(t, Config{}, Options{})
+	client := clientAddr(50011)
+	mkPkt := func() []byte {
+		pkt := fullHelloPacket(t)
+		pkt[1], pkt[2], pkt[3], pkt[4] = 0, 0, 0, 2 // version 0x00000002
+		return append(pkt, make([]byte, 1200-len(pkt))...)
+	}
+	for i := 0; i < 10; i++ {
+		s.handlePacket(mkPkt(), client, nil)
+	}
+	if got := lc.sentCount(); got != vnBurst {
+		t.Fatalf("VN replies to one spraying source = %d, want the burst of %d", got, vnBurst)
+	}
+	// A different source still gets its reply.
+	s.handlePacket(mkPkt(), clientAddr(50012), nil)
+	if got := lc.sentCount(); got != vnBurst+1 {
+		t.Fatalf("VN replies after a second source = %d, want %d", got, vnBurst+1)
+	}
+}

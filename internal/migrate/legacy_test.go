@@ -174,6 +174,15 @@ func TestLoadLegacyFullMigration(t *testing.T) {
 	if len(cfg.DNS.Upstream) != 3 || cfg.DNS.Upstream[0] != "1.1.1.1:53" || cfg.DNS.Upstream[2] != "9.9.9.9:53" {
 		t.Fatalf("dns upstream = %v", cfg.DNS.Upstream)
 	}
+	// M29: the split upstream lists survive migration too — the
+	// DoT race reads LocalUpstream, so a customised .local_dns
+	// must not silently revert to the defaults.
+	if len(cfg.DNS.RemoteUpstream) != 3 || cfg.DNS.RemoteUpstream[0] != "1.1.1.1:53" || cfg.DNS.RemoteUpstream[2] != "9.9.9.9:53" {
+		t.Fatalf("dns remote upstream = %v", cfg.DNS.RemoteUpstream)
+	}
+	if len(cfg.DNS.LocalUpstream) != 2 || cfg.DNS.LocalUpstream[0] != "101.226.4.6:53" || cfg.DNS.LocalUpstream[1] != "218.30.118.6:53" {
+		t.Fatalf("dns local upstream = %v", cfg.DNS.LocalUpstream)
+	}
 	if cfg.DNS.CertFile != "/etc/mosdns/certs/fullchain.pem" || cfg.DNS.KeyFile != "/etc/mosdns/certs/privkey.pem" {
 		t.Fatalf("dns certs = %#v", cfg.DNS)
 	}

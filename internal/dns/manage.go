@@ -86,7 +86,11 @@ func restoreOrRemoveFile(path, old string) {
 }
 
 func systemctlRestart(unit string) error {
-	return exec.Command("systemctl", "restart", unit).Run()
+	// Bounded: a wedged systemctl used to hang the --set-dns /
+	// --set-dot-domain caller forever (no timeout at all).
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "restart", unit).Run()
 }
 
 // DefaultConfigPath is the durable runtime config --set-dns writes

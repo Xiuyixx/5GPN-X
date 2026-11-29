@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -65,6 +66,13 @@ func (ins *Installer) Upgrade(ctx context.Context) error {
 	if err := ins.checkRoot(); err != nil {
 		return err
 	}
+	// Serialize with any other in-flight install / upgrade /
+	// self-update (see updateLock).
+	release, err := ins.updateLock()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := ins.CheckUpgradePrereqs(); err != nil {
 		return err
 	}
@@ -88,7 +96,12 @@ func (ins *Installer) Upgrade(ctx context.Context) error {
 		return err
 	}
 	if _, err := CreateBackup(backupDir, ins.UpgradeBackupRoots()); err != nil {
-		return err
+		// A failed backup leaves a half-written backup dir
+		// behind; remove it so a later upgrade does not mistake
+		// it for a usable restore point (and so the disk does
+		// not fill with partial backups). No backup was made.
+		_ = os.RemoveAll(backupDir)
+		return fmt.Errorf("upgrade backup failed (no backup was made; the partial backup dir was removed): %w", err)
 	}
 	// The upgrade log lives inside the backup, as in main_upgrade.
 	upgradeLog := filepath.Join(backupDir, "upgrade.log")
@@ -104,7 +117,7 @@ func (ins *Installer) Upgrade(ctx context.Context) error {
 	if err := r.RunStep("更新程序并检查已有服务", func(w io.Writer) error {
 		return ins.UpgradeCode(ctx)
 	}); err != nil {
-		return fmt.Errorf("upgrade failed; backup retained at %s: %w", backupDir, err)
+		return fmt.Errorf("upgrade failed; manual restore: tar -xzf %s/config-code.tar.gz -C / (backup retained at %s): %w", backupDir, backupDir, err)
 	}
 	if err := WriteInstalledCommit(ins.Paths.BaseDir, target); err != nil {
 		return err
@@ -120,8 +133,10 @@ func (ins *Installer) Upgrade(ctx context.Context) error {
 // deployment. Stages (upgrade_stage labels) run in order; any
 // failure rolls the snapshot back, reloads the daemon and restarts
 // the units that were active before the upgrade, and leaves the
-// snapshot on disk when the rollback itself fails.
-func (ins *Installer) UpgradeCode(ctx context.Context) error {
+// snapshot on disk when the rollback itself fails. A rollback
+// failure is part of the returned error (with the snapshot path),
+// never silently discarded.
+func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
 	snapshotPaths := UpgradeSnapshotPaths(ins.Paths, ins.Host.Config.SysctlFile)
 	// U5: the new upgrade steps mutate paths the base list does
 	// not cover — the THP unit and pgw-exit nft file (firewall +
@@ -144,16 +159,44 @@ func (ins *Installer) UpgradeCode(ctx context.Context) error {
 		return err
 	}
 	committed := false
+	// quicProxyWasInstalled / quicProxyWasActive record the
+	// leftover quic-proxy.service state before the retire stage,
+	// so a failed upgrade can put it back (M6).
+	var quicProxyWasInstalled, quicProxyWasActive bool
 	defer func() {
 		if committed {
 			return
 		}
-		// The conntrack sysctl migration is undone first (as in
-		// upgrade_rollback), then the snapshot restore.
-		_ = ins.Host.RollbackPushConntrackTimeout(ctx)
-		_ = txn.Rollback(ctx, ins.daemonReload, func(ctx context.Context, unit string) error {
+		// Undo the conntrack sysctl migration and the snapshot
+		// restore. Either failing is part of the returned error:
+		// a silent rollback failure used to report only the
+		// original stage error while the host was left
+		// half-rolled-back.
+		var rbErrs []error
+		if rerr := ins.Host.RollbackPushConntrackTimeout(ctx); rerr != nil {
+			rbErrs = append(rbErrs, fmt.Errorf("undo conntrack sysctl migration: %w", rerr))
+		}
+		if rerr := txn.Rollback(ctx, ins.daemonReload, func(ctx context.Context, unit string) error {
 			return ins.Services.Restart(ctx, unit)
-		})
+		}); rerr != nil {
+			rbErrs = append(rbErrs, rerr)
+		}
+		// Undo the quic-proxy retire: the upgrade failed, so the
+		// leftover unit goes back to its pre-upgrade state
+		// (enabled, and running again when it was active).
+		if quicProxyWasInstalled {
+			if rerr := ins.restoreQUICProxy(ctx, quicProxyWasActive); rerr != nil {
+				rbErrs = append(rbErrs, rerr)
+			}
+		}
+		if len(rbErrs) > 0 {
+			joined := errors.Join(rbErrs...)
+			if err != nil {
+				err = fmt.Errorf("%w; upgrade rollback failed (snapshot retained at %s): %v", err, txn.Dir(), joined)
+			} else {
+				err = fmt.Errorf("upgrade rollback failed (snapshot retained at %s): %v", txn.Dir(), joined)
+			}
+		}
 	}()
 
 	txn.SetStage("dns-preflight")
@@ -282,7 +325,9 @@ func (ins *Installer) UpgradeCode(ctx context.Context) error {
 	// so it can no longer grab the port; it is never reinstalled or
 	// re-enabled.
 	txn.SetStage("retire-quic-proxy")
-	if err := ins.retireQUICProxy(ctx); err != nil {
+	installed, active, err := ins.retireQUICProxy(ctx)
+	quicProxyWasInstalled, quicProxyWasActive = installed, active
+	if err != nil {
 		return err
 	}
 
@@ -294,6 +339,13 @@ func (ins *Installer) UpgradeCode(ctx context.Context) error {
 		if !service.IsActive(ctx, ins.ServicesCtl(), unit) {
 			return fmt.Errorf("%s failed to start", unit)
 		}
+	}
+
+	// The restart loop only checked IsActive; verify the gateway
+	// actually serves DoT before declaring the upgrade a success
+	// (same check the self-update backend uses after a swap).
+	if err := ins.waitGatewayHealthy(ctx); err != nil {
+		return fmt.Errorf("gateway unhealthy after upgrade restart: %w", err)
 	}
 
 	_ = local // local upstreams were validated in preflight; the
@@ -342,20 +394,43 @@ func (ins *Installer) upgradeDNSPreflight() (remote, local []string, err error) 
 // :443. It is a no-op when no such unit is installed or running.
 // The unit file itself is left in place (uninstall removes it);
 // only its enablement and runtime state are retired.
-func (ins *Installer) retireQUICProxy(ctx context.Context) error {
+// retireQUICProxy disables and stops a leftover quic-proxy.service
+// (retire M12). It returns whether the unit was installed and
+// whether it was active before retiring, so a failed upgrade can
+// put it back (restoreQUICProxy); the state is returned even when
+// the retire itself fails, so the rollback path can still restore
+// a half-retired unit.
+func (ins *Installer) retireQUICProxy(ctx context.Context) (installed, active bool, err error) {
 	ctl := ins.ServicesCtl()
-	installed := ctl.UnitFileExists(ctx, UnitQUICProxy)
-	running := service.IsActive(ctx, ctl, UnitQUICProxy)
-	if !installed && !running {
-		return nil
+	installed = ctl.UnitFileExists(ctx, UnitQUICProxy)
+	active = service.IsActive(ctx, ctl, UnitQUICProxy)
+	if !installed && !active {
+		return false, false, nil
 	}
 	if err := ins.Services.Disable(ctx, UnitQUICProxy, false); err != nil {
-		return fmt.Errorf("disable quic-proxy.service: %w", err)
+		return installed, active, fmt.Errorf("disable quic-proxy.service: %w", err)
 	}
 	if err := ins.Services.Stop(ctx, UnitQUICProxy); err != nil {
-		return fmt.Errorf("stop quic-proxy.service: %w", err)
+		return installed, active, fmt.Errorf("stop quic-proxy.service: %w", err)
 	}
 	ins.log().Info("已退役旧 quic-proxy.service（disable + stop），UDP :443 改由网关进程内 QUIC 服务接管")
+	return installed, active, nil
+}
+
+// restoreQUICProxy undoes retireQUICProxy after a failed upgrade:
+// re-enable the unit, and restart it when it was active before
+// retiring. Without this the upgrade failure leaves the
+// (previously running) quic-proxy down and nothing on UDP :443.
+func (ins *Installer) restoreQUICProxy(ctx context.Context, wasActive bool) error {
+	if err := ins.Services.Enable(ctx, UnitQUICProxy, false); err != nil {
+		return fmt.Errorf("re-enable quic-proxy.service: %w", err)
+	}
+	if !wasActive {
+		return nil
+	}
+	if err := ins.Services.Restart(ctx, UnitQUICProxy); err != nil {
+		return fmt.Errorf("restart quic-proxy.service: %w", err)
+	}
 	return nil
 }
 

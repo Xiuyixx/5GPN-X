@@ -67,7 +67,7 @@ func readCurrentExitFile(t *testing.T, path string) string {
 
 func TestOpenMigratesLegacyTextConfig(t *testing.T) {
 	rules := "DOMAIN-SUFFIX,example.com,direct\nDOMAIN-SUFFIX,ai.example,AI\nDOMAIN,blocked.example,block\nFINAL,direct\n"
-	paths, dir := legacyTree(t, rules, "AI=direct\n", "smart", "177.0.143.27")
+	paths, dir := legacyTree(t, rules, "AI=direct\n", "smart", "203.0.113.27")
 	m, err := Open(paths)
 	if err != nil {
 		t.Fatalf("Open = %v", err)
@@ -91,8 +91,8 @@ func TestOpenMigratesLegacyTextConfig(t *testing.T) {
 	if cfg.DNS.GatewayIP != "172.22.0.1" {
 		t.Fatalf("migrated gateway_ip = %q, want 172.22.0.1", cfg.DNS.GatewayIP)
 	}
-	if cfg.DNS.PublicGatewayIP != "177.0.143.27" {
-		t.Fatalf("migrated public_gateway_ip = %q, want 177.0.143.27", cfg.DNS.PublicGatewayIP)
+	if cfg.DNS.PublicGatewayIP != "203.0.113.27" {
+		t.Fatalf("migrated public_gateway_ip = %q, want 203.0.113.27", cfg.DNS.PublicGatewayIP)
 	}
 	// The removed "smart" mode migrates to a local default exit.
 	if cfg.DefaultExit != "local" {
@@ -164,7 +164,7 @@ func TestOpenMigratesGatewayIPInExistingJSON(t *testing.T) {
 	paths, _ := legacyTree(t, "", "", "", "")
 	// Write a deployed 1.2.0 JSON by hand (no legacy migration).
 	cfg := config.Default()
-	cfg.DNS.GatewayIP = "177.0.143.27"
+	cfg.DNS.GatewayIP = "203.0.113.27"
 	if err := os.MkdirAll(filepath.Dir(paths.Config), 0o755); err != nil {
 		t.Fatal(err)
 	}

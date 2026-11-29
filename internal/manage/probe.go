@@ -42,10 +42,7 @@ func (m *Manager) Probe(ctx context.Context, target string) *trace.Trace {
 //     report that there is no bridge to test.
 func (m *Manager) TestEgress(ctx context.Context, name string) (time.Duration, error) {
 	start := time.Now()
-	remote := m.probeRemote
-	if remote == "" {
-		remote = defaultProbeRemote
-	}
+	remote := m.probeRemoteOrDefault()
 	if name == "" || name == egress.Direct || name == egress.Local {
 		dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
@@ -61,8 +58,8 @@ func (m *Manager) TestEgress(ctx context.Context, name string) (time.Duration, e
 		return 0, fmt.Errorf("unknown exit %q", name)
 	}
 	addr, ok := "", false
-	if m.bridgeAddr != nil {
-		addr, ok = m.bridgeAddr(name)
+	if bridgeAddr := m.bridgeAddrResolver(); bridgeAddr != nil {
+		addr, ok = bridgeAddr(name)
 	}
 	if ok && addr != "" {
 		if err := egress.VerifyEgress(addr, 8*time.Second); err != nil {
@@ -70,14 +67,14 @@ func (m *Manager) TestEgress(ctx context.Context, name string) (time.Duration, e
 		}
 		return time.Since(start), nil
 	}
-	if m.switchVerifier != nil {
+	if switchVerifier := m.switchVerifierFn(); switchVerifier != nil {
 		exit, err := m.ExitStore().LoadExit(name)
 		if err != nil {
 			return 0, err
 		}
 		vctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		if err := m.switchVerifier(vctx, exit); err != nil {
+		if err := switchVerifier(vctx, exit); err != nil {
 			return 0, err
 		}
 		return time.Since(start), nil

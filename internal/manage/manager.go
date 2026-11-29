@@ -17,7 +17,6 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/dns"
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
-	"github.com/Xiuyixx/5GPN-X/internal/node"
 	"github.com/Xiuyixx/5GPN-X/internal/policy"
 	"github.com/Xiuyixx/5GPN-X/internal/rules"
 	"github.com/Xiuyixx/5GPN-X/internal/ruleset"
@@ -141,7 +140,7 @@ func Open(paths Paths) (*Manager, error) {
 		}
 		if migrated, changed := config.MigrateGatewayIP(cfg); changed {
 			cfg = migrated
-			notes = append(notes, "gateway_ip 177.0.143.27 -> 172.22.0.1 (one-time migration)")
+			notes = append(notes, "gateway_ip <public IP> -> 172.22.0.1 (one-time migration)")
 		}
 		if err := backupTextConfig(paths.Legacy); err != nil {
 			return nil, fmt.Errorf("back up text config before migration: %w", err)
@@ -156,14 +155,15 @@ func Open(paths Paths) (*Manager, error) {
 		}
 		notes = append(notes, "migrated legacy text config to "+paths.Config+" (rules.conf/policy-map.conf backed up to .bak)")
 	} else if migrated, changed := config.MigrateGatewayIP(cfg); changed {
-		// P7: a deployed JSON that still names the legacy public
+		// P7: a deployed JSON that still names a legacy public
 		// gateway IP is migrated once, in place (atomic save).
-		// Only the exact legacy value is ever rewritten.
+		// Any public GatewayIP value is rewritten, not one
+		// exact address.
 		cfg = migrated
 		if err := cfg.Save(paths.Config); err != nil {
 			return nil, fmt.Errorf("migrate gateway_ip: %w", err)
 		}
-		notes = append(notes, "gateway_ip 177.0.143.27 -> 172.22.0.1 (one-time migration)")
+		notes = append(notes, "gateway_ip <public IP> -> 172.22.0.1 (one-time migration)")
 	}
 	// Default-exit migration: a config written before default_exit
 	// existed (or one still carrying the removed "smart" mode)
@@ -459,6 +459,39 @@ func (m *Manager) refreshDefaultExitLocked() {
 // exit; "" when unknown).
 func (m *Manager) DefaultExit() string { return m.currentDefaultExit() }
 
+// bridgeAddrResolver, switchVerifierFn, fetchRuleSetFn and
+// probeRemoteOrDefault snapshot the process-wired hooks under
+// RLock: the setters take the write lock, so an unsynchronised
+// read here would race a concurrent Set* call (M22). Callers
+// snapshot once and then call the snapshot outside the lock —
+// the hooks themselves never touch Manager.mu.
+func (m *Manager) bridgeAddrResolver() func(string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.bridgeAddr
+}
+
+func (m *Manager) switchVerifierFn() func(context.Context, *egress.Exit) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.switchVerifier
+}
+
+func (m *Manager) fetchRuleSetFn() func(context.Context, string, string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.fetchRuleSet
+}
+
+func (m *Manager) probeRemoteOrDefault() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.probeRemote == "" {
+		return defaultProbeRemote
+	}
+	return m.probeRemote
+}
+
 // SetRulesStore attaches the rules.Store this manager's decision
 // table is compiled from, and wires its Apply hook (D21/D16): every
 // successful Regen atomically replaces the manager's table, so
@@ -473,6 +506,11 @@ func (m *Manager) SetRulesStore(s *rules.Store) {
 		return
 	}
 	m.rulesStore.Store(s)
+	// M16: the exit store's rules-file guards/rewrites flock the
+	// same lock the rules store serialises through.
+	if m.exits != nil {
+		m.exits.SetRoutingLock(s.Lock)
+	}
 	s.Apply = func(md *rules.Model) error {
 		m.refreshFromModel(md)
 		return nil
@@ -563,7 +601,23 @@ func (m *Manager) reloadAppTargetsLocked() {
 
 // reloadLocked is Reload with Manager.mu already held (write).
 func (m *Manager) reloadLocked() error {
+	// M17: snapshot the pre-reload state up front. reloadConfigLocked
+	// replaces m.cfg and invalidates the engine, and the
+	// current-exit sync mutates cfg.Final/DefaultExit, before
+	// refreshRulesLocked runs — so on any error below the caller
+	// would otherwise be left with the new config (and no engine)
+	// but the old table. Restore the snapshot on every error
+	// return, mirroring saveAndReloadLocked's rollback for saves.
+	prevCfg := clone(m.cfg)
 	prevDefault := m.defaultExit
+	prevEngine := m.engine.Load()
+	prevTable := m.table.Load()
+	restore := func() {
+		m.cfg = prevCfg
+		m.defaultExit = prevDefault
+		m.table.Store(prevTable)
+		m.engine.Store(prevEngine)
+	}
 	m.refreshDefaultExitLocked()
 	// Keep the config fallback in sync with the default exit the
 	// current-exit file names: without an attached rules store the
@@ -595,10 +649,12 @@ func (m *Manager) reloadLocked() error {
 		m.engine.Store(nil)
 	}
 	if err := m.refreshRulesLocked(); err != nil {
+		restore()
 		return err
 	}
 	m.refreshBuiltinSetsLocked()
 	if err := m.bringUpDefaultExitLocked(); err != nil {
+		restore()
 		return err
 	}
 	// The single engine always applies, so a reload always
@@ -606,6 +662,7 @@ func (m *Manager) reloadLocked() error {
 	// closing the f3cd52b gap where a named exit was fail-closed
 	// at startup because its bridge was never started.
 	if err := m.preStartRuleExitsLocked(context.Background()); err != nil {
+		restore()
 		return err
 	}
 	// A switch away from a named default stops its bridge when
@@ -792,92 +849,6 @@ func (m *Manager) SetBot(token string, admins []int64) error {
 	return m.saveLocked()
 }
 
-func (m *Manager) AddURI(raw string) (config.EgressConfig, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	e, err := node.ParseURI(raw)
-	if err != nil {
-		return config.EgressConfig{}, err
-	}
-	for _, existing := range m.cfg.Egress {
-		if existing.Name == e.Name {
-			return config.EgressConfig{}, fmt.Errorf("egress %q already exists", e.Name)
-		}
-	}
-	m.cfg.Egress = append(m.cfg.Egress, e)
-	if err := m.saveLocked(); err != nil {
-		return config.EgressConfig{}, err
-	}
-	return e, nil
-}
-
-func (m *Manager) DeleteEgress(name string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if name == "DIRECT" || name == m.cfg.Final {
-		return fmt.Errorf("cannot delete active or DIRECT egress")
-	}
-	found := false
-	kept := make([]config.EgressConfig, 0, len(m.cfg.Egress))
-	for _, e := range m.cfg.Egress {
-		if e.Name == name {
-			found = true
-			continue
-		}
-		kept = append(kept, e)
-	}
-	if !found {
-		return fmt.Errorf("unknown egress %q", name)
-	}
-	m.cfg.Egress = kept
-	return m.saveLocked()
-}
-
-func (m *Manager) RenameEgress(oldName, newName string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.renameEgressLocked(oldName, newName); err != nil {
-		return err
-	}
-	return m.saveLocked()
-}
-
-// renameEgressLocked is the config-only half of a rename: update the
-// egress entry, the default and any app overrides that pointed at
-// the old name. RenameExit (the file-backed rename) reuses it.
-func (m *Manager) renameEgressLocked(oldName, newName string) error {
-	if oldName == "DIRECT" || newName == "DIRECT" || oldName == "" || newName == "" {
-		return fmt.Errorf("invalid egress name")
-	}
-	for _, e := range m.cfg.Egress {
-		if e.Name == newName {
-			return fmt.Errorf("egress %q already exists", newName)
-		}
-	}
-	found := false
-	for i := range m.cfg.Egress {
-		if m.cfg.Egress[i].Name == oldName {
-			m.cfg.Egress[i].Name = newName
-			found = true
-		}
-	}
-	if !found {
-		return fmt.Errorf("unknown egress %q", oldName)
-	}
-	if m.cfg.Final == oldName {
-		m.cfg.Final = newName
-	}
-	if m.cfg.DefaultExit == oldName {
-		m.cfg.DefaultExit = newName
-	}
-	for key, target := range m.cfg.Apps {
-		if target == oldName {
-			m.cfg.Apps[key] = newName
-		}
-	}
-	return nil
-}
-
 // SetDefault sets the default exit (the FINAL fallback for unmatched
 // foreign traffic): "local"/"direct"/"DIRECT" means direct egress,
 // anything else must be a configured exit. It keeps Final in sync
@@ -934,6 +905,15 @@ func (m *Manager) SetApp(ctx context.Context, appKey, target string) error {
 	}
 	// No mode switch anymore: the single engine always runs, so
 	// an app rule takes effect whatever the default exit is.
+	// The hooks are snapshotted under RLock (M22) so a concurrent
+	// Set* call cannot race the reads below.
+	bridgeAddr := m.bridgeAddrResolver()
+	switchVerifier := m.switchVerifierFn()
+	// verifiedViaBridge records which gate proved the exit: the
+	// M20 re-check below only re-resolves the bridge when the
+	// bridge was the prover (a switchVerifier-proved exit has
+	// no running bridge to re-resolve by design).
+	verifiedViaBridge := false
 	if target != "" && target != "DIRECT" {
 		// Verify the exit end-to-end before switching the app
 		// to it (5gpn-next SetAppEgress verifies 8s): the
@@ -943,22 +923,23 @@ func (m *Manager) SetApp(ctx context.Context, appKey, target string) error {
 		// ctl without a data plane) the engine-wired path is
 		// the last line of defence, as in SwitchEgress.
 		verified := false
-		if m.bridgeAddr != nil {
-			if addr, ok := m.bridgeAddr(target); ok && addr != "" {
+		if bridgeAddr != nil {
+			if addr, ok := bridgeAddr(target); ok && addr != "" {
 				if err := egress.VerifyEgress(addr, 8*time.Second); err != nil {
 					return fmt.Errorf("exit %q verification failed, %s keeps its previous setting: %w", target, app.Name, err)
 				}
 				verified = true
+				verifiedViaBridge = true
 			}
 		}
-		if !verified && m.switchVerifier != nil {
+		if !verified && switchVerifier != nil {
 			exit, err := m.ExitStore().LoadExit(target)
 			if err != nil {
 				return fmt.Errorf("exit %q cannot be read: %w", target, err)
 			}
 			vctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
-			if err := m.switchVerifier(vctx, exit); err != nil {
+			if err := switchVerifier(vctx, exit); err != nil {
 				return fmt.Errorf("exit %q verification failed, %s keeps its previous setting: %w", target, app.Name, err)
 			}
 		}
@@ -969,17 +950,35 @@ func (m *Manager) SetApp(ctx context.Context, appKey, target string) error {
 	// the background refresh (or the next switch) fills the
 	// lists in. Only when a fetcher is wired (production); unit
 	// tests leave it nil and never touch the network.
-	if target != "" && m.fetchRuleSet != nil {
-		for _, l := range app.Lists {
-			lctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			_, _ = m.fetchRuleSet(lctx, apps.RuleSetName(l), apps.ListURL(l))
-			cancel()
+	if target != "" {
+		if fetchRuleSet := m.fetchRuleSetFn(); fetchRuleSet != nil {
+			for _, l := range app.Lists {
+				lctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_, _ = fetchRuleSet(lctx, apps.RuleSetName(l), apps.ListURL(l))
+				cancel()
+			}
 		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := egress.ValidateTarget(m.cfg, target); err != nil {
 		return err
+	}
+	// M20: re-check under the write lock, immediately before the
+	// save — the exit verified above may have been deleted, or
+	// its bridge may have gone away, in the meantime. A named
+	// target must still exist, and when a bridge resolver is
+	// wired its bridge must still resolve; otherwise the app
+	// keeps its previous setting.
+	if target != "" && target != "DIRECT" {
+		if !m.exits.Exists(target) {
+			return fmt.Errorf("exit %q no longer exists, %s keeps its previous setting", target, app.Name)
+		}
+		if verifiedViaBridge && bridgeAddr != nil {
+			if addr, ok := bridgeAddr(target); !ok || addr == "" {
+				return fmt.Errorf("exit %q has no running bridge anymore, %s keeps its previous setting", target, app.Name)
+			}
+		}
 	}
 	if m.cfg.Apps == nil {
 		m.cfg.Apps = map[string]string{}

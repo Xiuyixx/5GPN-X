@@ -19,7 +19,7 @@ import (
 // pick the reply source from the route to the client — 172.22.0.1 for
 // clients on the tunnel network — even when the client dialled a
 // different synthetic gateway IP (historically the server's public
-// IP, 177.0.143.27). RFC 9000 §9 requires a QUIC client to drop
+// IP, 203.0.113.27 in TEST-NET-3 documentation form). RFC 9000 §9 requires a QUIC client to drop
 // packets from an unknown server address, so every compliant client
 // (aioquic, Chrome, quic-go) drops the handshake. Replying from
 // the recorded destination address — the address the client

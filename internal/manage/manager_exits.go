@@ -14,14 +14,15 @@ import (
 
 // Manager-level exit operations.
 //
-// These are the file-backed counterparts of the older config-only
-// methods (AddURI / DeleteEgress / RenameEgress / SetDefault): they
+// These are the only exit add/delete/rename operations: they
 // perform the ExitStore filesystem transaction first and then keep
 // config.Config in sync (egress entry, Final, app overrides), so the
-// Go config and the on-disk exit tree never disagree. The config-only
-// methods are left untouched for the callers that only manage the
-// in-memory config (notably the existing tests and cmd/5gpn-go's
-// list-exits / set-exit, which M12 will rewire to these methods).
+// Go config and the on-disk exit tree never disagree. The old
+// config-only methods (AddURI / DeleteEgress / RenameEgress) were
+// deleted: they touched only config.Config, bypassing the file
+// store and the switch verification gates, so a config entry could
+// claim an exit that did not exist on disk (or vice versa).
+// SetDefault remains, as a thin wrapper over SwitchEgress.
 //
 // A config entry missing for a file-backed exit (e.g. a legacy tree
 // migrated before the config existed) is not an error here: the
@@ -70,6 +71,8 @@ func (m *Manager) SetAddVerifier(fn func(ctx context.Context, exit *egress.Exit)
 // skipping verification. The gateway/ctl processes do not wire
 // this; they verify through bridgeAddr / the engine.
 func (m *Manager) SetSwitchVerifier(fn func(ctx context.Context, exit *egress.Exit) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.switchVerifier = fn
 }
 
@@ -79,6 +82,8 @@ func (m *Manager) SetSwitchVerifier(fn func(ctx context.Context, exit *egress.Ex
 // wire the ruleset Fetcher; unit tests leave it nil so SetApp
 // never touches the network.
 func (m *Manager) SetFetchRuleSet(fn func(ctx context.Context, name, url string) (string, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.fetchRuleSet = fn
 }
 
@@ -184,7 +189,23 @@ func (m *Manager) AddExitWireGuard(name, wgConf string) (ExitInfo, error) {
 func (m *Manager) DeleteExit(ctx context.Context, name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// M15: the rules/app cleanup must not land before the exit
+	// itself is gone — a failed store delete used to leave the
+	// rules and app splits dropped while the exit still existed.
+	// Snapshot the rules file and the app splits first, drop
+	// them, and restore both from the snapshot if the store
+	// delete fails. (The drop has to precede the store delete:
+	// the store refuses to delete an exit its rules still
+	// reference, so a pure delete-first reorder cannot work.)
+	var origRules []string
+	var haveOrigRules bool
+	var origApps map[string]string
+	var origAppsChanged map[string]int64
 	if s := m.rulesStore.Load(); s != nil && s.RulesPath != "" {
+		if lines, err := rules.LoadFile(s.RulesPath); err == nil {
+			origRules = lines
+			haveOrigRules = true
+		}
 		lines, err := rules.LoadFile(s.RulesPath)
 		if err == nil {
 			kept := make([]string, 0, len(lines))
@@ -207,11 +228,35 @@ func (m *Manager) DeleteExit(ctx context.Context, name string) error {
 			}
 		}
 	} else if m.exits != nil && m.exits.Paths().RulesFile != "" {
-		if err := dropRulesTargetFile(m.exits.Paths().RulesFile, name); err != nil {
+		if lines, err := rules.LoadFile(m.exits.Paths().RulesFile); err == nil {
+			origRules = lines
+			haveOrigRules = true
+		}
+		if err := m.exits.dropRulesTargetLocked(name); err != nil {
 			return fmt.Errorf("cannot remove exit %q: dropping its rules failed: %w", name, err)
 		}
 	}
+	restoreRules := func() error {
+		if !haveOrigRules {
+			return nil
+		}
+		if s := m.rulesStore.Load(); s != nil && s.RulesPath != "" {
+			return s.SetRules(origRules)
+		}
+		if m.exits != nil && m.exits.Paths().RulesFile != "" {
+			return writeFileAtomic(m.exits.Paths().RulesFile, []byte(strings.Join(origRules, "\n")), 0o644)
+		}
+		return nil
+	}
 	// Apps split to the deleted exit fall back to the default.
+	origApps = make(map[string]string, len(m.cfg.Apps))
+	for k, v := range m.cfg.Apps {
+		origApps[k] = v
+	}
+	origAppsChanged = make(map[string]int64, len(m.cfg.AppsChanged))
+	for k, v := range m.cfg.AppsChanged {
+		origAppsChanged[k] = v
+	}
 	for key, target := range m.cfg.Apps {
 		if target == name {
 			delete(m.cfg.Apps, key)
@@ -219,6 +264,11 @@ func (m *Manager) DeleteExit(ctx context.Context, name string) error {
 		}
 	}
 	if err := m.exits.DeleteExit(ctx, name); err != nil {
+		m.cfg.Apps = origApps
+		m.cfg.AppsChanged = origAppsChanged
+		if rerr := restoreRules(); rerr != nil {
+			return fmt.Errorf("cannot remove exit %q: %w (restoring its rules also failed: %v)", name, err, rerr)
+		}
 		return err
 	}
 	// Deleting the active exit switches current-exit to local first.
@@ -251,8 +301,8 @@ func (m *Manager) RenameExit(ctx context.Context, oldName, newName string) error
 	}
 	// A rename of the current exit renames current-exit with it.
 	m.refreshDefaultExitLocked()
-	// Lenient config sync: unlike RenameEgress, a missing config
-	// entry is not an error -- the file rename already succeeded.
+	// Lenient config sync: a missing config entry is not an error
+	// -- the file rename already succeeded.
 	for i := range m.cfg.Egress {
 		if m.cfg.Egress[i].Name == oldName {
 			m.cfg.Egress[i].Name = newName
@@ -308,8 +358,24 @@ func (m *Manager) ApplyCurrentExit(ctx context.Context, name string) (bool, []st
 			m.cfg.DefaultExit = name
 		}
 		if err := m.saveAndReloadLocked(prevCfg); err != nil {
-			if prevDefault != "" && prevDefault != name {
-				_ = m.exits.SetExit(ctx, prevDefault)
+			// M18: the store rollback is part of the failure,
+			// not a best-effort footnote. prevDefault == ""
+			// means the previous current-exit could not even
+			// be read (CurrentExit only returns "" on a read
+			// error), so there is no known exit to roll back
+			// to — say so explicitly instead of silently
+			// leaving the store on the new exit while the
+			// config rolled back to the old one.
+			switch {
+			case prevDefault == "":
+				return changed, warnings, fmt.Errorf("%w; cannot roll back current-exit: previous exit unknown", err)
+			case prevDefault == name:
+				return changed, warnings, err
+			default:
+				if rerr := m.exits.SetExit(ctx, prevDefault); rerr != nil {
+					m.refreshDefaultExitLocked()
+					return changed, warnings, fmt.Errorf("%w; rolling back current-exit to %q also failed: %v", err, prevDefault, rerr)
+				}
 				m.refreshDefaultExitLocked()
 			}
 			return changed, warnings, err

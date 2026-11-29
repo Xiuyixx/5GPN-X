@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
 
 	mdns "github.com/miekg/dns"
 )
@@ -19,6 +20,7 @@ type Server struct {
 	dotServer *mdns.Server
 	pipeline  *Pipeline
 	mu        sync.Mutex
+	closed    bool
 	// OnRewrite is passed through to the DoT pipeline (see Pipeline).
 	OnRewrite func(clientIP net.IP, host string)
 	// OnDecision / OnResponse / OnUpstream / OnRateLimit are passed
@@ -130,19 +132,42 @@ func (s *Server) Listen() error {
 	// from DoT — it binds after DoT, and a bind failure only
 	// logs a warning. A diagnostic port must never drag :853
 	// (or, via Runtime.Serve, :80/:443) down with it.
-	tcp, err := net.Listen("tcp", s.cfg.DNSListen)
-	if err != nil {
+	if err := s.startPlaintextLocked(); err != nil {
 		s.logf("dns: plaintext diagnostic listener %s unavailable, continuing without it: %v", s.cfg.DNSListen, err)
 		return nil
 	}
+	return nil
+}
+
+// startPlaintextLocked (re)binds the plaintext diagnostic
+// listener and installs its server. The caller holds s.mu.
+func (s *Server) startPlaintextLocked() error {
+	tcp, err := net.Listen("tcp", s.cfg.DNSListen)
+	if err != nil {
+		return err
+	}
+	plain := s.pipeline.clonePlaintext()
 	s.tcp = tcp
-	plain := pipeline.clonePlaintext()
 	s.tcpServer = &mdns.Server{Listener: tcp, Handler: plain}
 	return nil
 }
+
+func (s *Server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *Server) currentTCPServer() *mdns.Server {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tcpServer
+}
+
 func (s *Server) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	var first error
 	if s.tcpServer != nil {
 		if err := s.tcpServer.Shutdown(); err != nil && first == nil {
@@ -181,24 +206,75 @@ func (s *Server) Serve(ctx context.Context) error {
 	if h, ok := s.dotServer.Handler.(*Pipeline); ok {
 		h.StartGC(ctx)
 	}
-	errs := make(chan error, 2)
-	running := 0
+	// DoT is the primary listener: only its failure (or ctx end)
+	// ends Serve. The plaintext diagnostic listener runs under a
+	// supervisor that restarts it with backoff when it dies, so
+	// a dead :5353 never kills DoT.
+	dotErr := make(chan error, 1)
+	go func() { dotErr <- s.dotServer.ActivateAndServe() }()
 	if s.tcpServer != nil {
-		running++
-		go func() { errs <- s.tcpServer.ActivateAndServe() }()
-	}
-	if s.dotServer != nil {
-		running++
-		go func() { errs <- s.dotServer.ActivateAndServe() }()
-	}
-	if running == 0 {
-		return fmt.Errorf("DNS server has no listeners")
+		go s.servePlaintext(ctx)
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case err := <-errs:
+	case err := <-dotErr:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
+	}
+}
+
+// servePlaintext serves the plaintext diagnostic listener,
+// restarting it with backoff (1s doubling to 30s) when it
+// errors, until ctx ends, the server is closed, or the listener
+// is gone. A listener error is a log line, never a DoT outage.
+func (s *Server) servePlaintext(ctx context.Context) {
+	backoff := time.Second
+	for {
+		srv := s.currentTCPServer()
+		if srv == nil {
+			return
+		}
+		err := srv.ActivateAndServe()
+		if ctx.Err() != nil || s.isClosed() {
+			return
+		}
+		s.logf("dns: plaintext diagnostic listener %s failed (%v); restarting in %v", s.cfg.DNSListen, err, backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if ctx.Err() != nil || s.isClosed() {
+			return
+		}
+		s.mu.Lock()
+		restarted := false
+		if s.tcpServer == srv {
+			// Free the old listener's port before rebinding.
+			if s.tcp != nil {
+				_ = s.tcp.Close()
+				s.tcp = nil
+			}
+			s.tcpServer = nil
+			if err := s.startPlaintextLocked(); err != nil {
+				s.logf("dns: plaintext diagnostic listener %s restart failed: %v", s.cfg.DNSListen, err)
+			} else {
+				s.logf("dns: plaintext diagnostic listener %s restarted", s.cfg.DNSListen)
+				restarted = true
+			}
+		}
+		s.mu.Unlock()
+		if restarted {
+			backoff = time.Second
+		} else if backoff < 30*time.Second {
+			backoff *= 2
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+		}
 	}
 }
 func loadTLSCertificate(cfg Config) (tls.Certificate, error) {

@@ -6,7 +6,7 @@
 
 ## 出口管理
 
-默认出口为 `local`（本机公网 IP 直出）。未命中的境外流量走默认出口；自定义规则、应用分流和国内直连永远优先于默认出口。
+全新安装的默认出口为 `local`（本机公网 IP 直出），可由操作员更改。未命中的境外流量走默认出口；自定义规则、应用分流和国内直连永远优先于默认出口。
 
 ```bash
 # WireGuard：导入你自己准备好的 WireGuard client 配置
@@ -35,7 +35,7 @@ remote-dns: on
 
 ## 智能分流
 
-单一策略引擎 + 默认出口，没有 `smart` 模式。判定顺序：**自定义规则 → 应用分流 → 内置修正 → 默认出口**。
+单一策略引擎 + 默认出口，没有 `smart` 模式。判定顺序：**内置前置（私网段、`172.22.0.0/16` 自连保护、APNs、Gmail、DoH 拦截）→ 自定义规则 → 应用分流 → 内置修正（国内直连）→ 默认出口**。内置前置规则优先于自定义规则。
 
 规则动作只有四种：`direct`（直连）、`block`（拒绝）、`proxy`（走默认出口）、`proxy:<出口名>`（走指定出口）。规则写在 `/etc/5gpn/rules.conf`，`FINAL` 必须在最后一行：
 
@@ -60,7 +60,7 @@ sudo /opt/5gpn/bin/5gpn-ctl --add-ruleset 'https://example.com/openai.list' prox
 
 规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`GEOIP`、`RULE-SET`、`FINAL`。
 
-- `GEOSITE` 已废弃，写了会自动按同名 `RULE-SET` 处理；规则集按名加载（MetaCubeX 文本 `.list`），不再用 `.mrs` 二进制。
+- `GEOSITE` 已废弃，写了会自动按同名 `RULE-SET` 处理；GEOSITE 的 `.mrs` 二进制形式已废弃，改为按名加载 MetaCubeX 文本 `.list`；RULE-SET 本身仍接受 `.mrs`、YAML 与纯文本格式。
 - `GEOIP` 只有 `CN` 有数据，其他国家会报错。
 - 规则命中但出口不存在时连接直接丢弃，不回落直连（fail-closed）。
 - 改规则、改应用分流、改出口后都会通知网关重载，不用手动重启。
@@ -136,7 +136,7 @@ sudo /opt/5gpn/bin/5gpn-ctl --setup-tgbot
 
 | 端口 | 协议 | 范围 | 用途 |
 | --- | --- | --- | --- |
-| 80 | TCP | 客户端网段（ACME 时临时公网） | HTTP 透明代理 / HTTP-01 |
+| 80 | TCP | 客户端网段；同时常驻应答 ACME http-01（公网可达） | HTTP 透明代理 / HTTP-01 |
 | 443 | TCP | 客户端网段 | HTTPS 透明代理 |
 | 443 | UDP | 客户端网段 | QUIC 透明代理 |
 | 853 | TCP | 公网 | DNS over TLS |
@@ -206,5 +206,5 @@ sudo /opt/5gpn/bin/5gpn-ctl --update-rules
 - Go DNS 管线：国内域名走国内 DNS 返回真实地址直连；其余域名返回网关地址，流量进入 TCP/QUIC 代理；所有来源的 AAAA 查询返回 NOERROR/NODATA。
 - 网关接管 `:80`/`:443` TCP 与 `:443` UDP QUIC，peek SNI/Host 还原目标后按单一策略引擎重新拨号；出站由当前出口控制，出口切换基于 `ip rule fwmark` + 独立路由表，只影响代理进程出站，不影响 SSH、DNS、证书续期。
 - URI 类出口由锁定版 sing-box 桥接（SOCKS5）提供，网关按单一策略引擎分流，无 TUN。
-- `push.apple.com` 及其子域默认返回真实地址，避免 APNs 的 TCP/5223 连接被送到不支持该端口的网关；显式 `--proxy-domain` 覆盖仍优先。
-- Gmail/Googlemail 的 IMAP、SMTP、POP 主机名保持真实地址，避免邮件端口被错误送入 Web 代理。
+- `push.apple.com` 及其子域默认返回真实地址，避免 APNs 的 TCP/5223 连接被送到不支持该端口的网关；`push.apple.com` 与 `dns.google` 等内置例外不可被自定义规则或显式 `--proxy-domain` 覆盖。
+- Gmail/Googlemail 的 IMAP、SMTP、POP 主机名走网关代理（DoT 返回网关地址，网关从服务器直拨）。

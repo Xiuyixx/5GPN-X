@@ -1,12 +1,14 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -169,10 +171,33 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		tmp.Close()
 		return err
 	}
+	// Sync the file before the rename, and the directory after
+	// it: without both, a power loss can lose the new content
+	// (or leave the old name) even though the rename returned.
+	// This matters most for the .installed-commit marker, which
+	// is the only record of which commit is deployed.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	return fsyncDir(dir)
+}
+
+// fsyncDir persists a directory entry (a rename / create inside
+// it) to disk.
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // ValidateSourceDir ports the bootstrap's source-path guards: the
@@ -194,8 +219,8 @@ func ValidateSourceDir(sourceDir, runtimeDir string) error {
 	if err == nil && real != clean {
 		return fmt.Errorf("source path must not contain symlinks: %q resolves to %q", sourceDir, real)
 	}
-	runtimeReal, err := filepath.EvalSymlinks(runtimeDir)
-	if err != nil {
+	runtimeReal, rerr := filepath.EvalSymlinks(runtimeDir)
+	if rerr != nil {
 		runtimeReal = filepath.Clean(runtimeDir)
 	}
 	sourceReal := clean
@@ -222,17 +247,28 @@ func checkSourceParents(sourceDir string) error {
 			check = filepath.Dir(check)
 			continue
 		}
-		var owner uint32
+		var owner, group uint32
 		if st, ok := info.Sys().(*syscall.Stat_t); ok {
 			owner = st.Uid
+			group = st.Gid
 		}
 		perm := info.Mode().Perm()
 		if int(owner) != euid {
 			return fmt.Errorf("source parent must be root-owned: %s", check)
 		}
-		groupOtherWritable := perm&0o022 != 0
-		sticky := perm&0o1000 != 0
-		if groupOtherWritable && (check == parent || !sticky) {
+		// NB: FileMode.Perm() masks to 0777, so the sticky bit
+		// must be read from the full mode, not from perm.
+		sticky := info.Mode()&os.ModeSticky != 0
+		// Writable by a non-root user: other-write, or
+		// group-write when the group is not root. A root:root
+		// 0770 directory is writable only by root, so its
+		// group-write bit does not let any other user in (this
+		// is also what Go's t.TempDir creates). The sticky bit
+		// protects deeper ancestors (only the owner can rename
+		// inside one); the immediate parent is held to the
+		// strict rule either way.
+		writableByOthers := perm&0o002 != 0 || (perm&0o020 != 0 && group != 0)
+		if writableByOthers && (check == parent || !sticky) {
 			return fmt.Errorf("source parent must not be writable by other users: %s", check)
 		}
 		check = filepath.Dir(check)
@@ -268,10 +304,24 @@ func (RealGitRunner) run(ctx context.Context, dir string, args ...string) (strin
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	// Capture stderr separately: cmd.Output discards it, so a
+	// failed git invocation used to report only the exit status
+	// and whatever stdout happened to hold — never the actual
+	// git error message.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if se := strings.TrimSpace(stderr.String()); se != "" {
+			if msg != "" {
+				msg += ": " + se
+			} else {
+				msg = se
+			}
+		}
 		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "),
-			err, strings.TrimSpace(string(out)))
+			err, msg)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -340,6 +390,15 @@ func PrepareSource(ctx context.Context, git GitRunner, sourceDir, commit string)
 			}
 			if err := git.Checkout(ctx, sourceDir, commit); err != nil {
 				return fmt.Errorf("checkout source: %w", err)
+			}
+			// The tree was clean before the checkout, but a
+			// checkout can still leave it dirty (a hook, a
+			// failed file write, a concurrent edit): verify
+			// it is clean before building from it.
+			if status, err := git.StatusPorcelain(ctx, sourceDir); err != nil {
+				return fmt.Errorf("check source status after checkout: %w", err)
+			} else if strings.TrimSpace(status) != "" {
+				return fmt.Errorf("source tree is dirty after checkout at %s: %s", commit, strings.TrimSpace(status))
 			}
 			return verifySourceHEAD(ctx, git, sourceDir, commit)
 		}
@@ -417,7 +476,43 @@ func replaceSourceAtomically(stage, sourceDir string) error {
 	if err := os.Rename(stage, sourceDir); err != nil {
 		return fmt.Errorf("unable to publish clean source; old source preserved at %s/source; prepared checkout: %s: %w", backup, stage, err)
 	}
+	// The new tree is in place: prune older source backups so
+	// they do not accumulate on disk, keeping only the latest
+	// one (the rollback copy for this replace).
+	pruneSourceBackups(sourceDir)
 	return nil
+}
+
+// pruneSourceBackups removes <source>.backup-*/ directories older
+// than the newest one in the source's parent directory.
+// Best-effort: a failure to list or remove one is not a prepare
+// failure.
+func pruneSourceBackups(sourceDir string) {
+	parent := filepath.Dir(sourceDir)
+	pattern := filepath.Join(parent, filepath.Base(sourceDir)+".backup-*")
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) <= 1 {
+		return
+	}
+	type backup struct {
+		path string
+		mod  time.Time
+	}
+	var backups []backup
+	for _, m := range matches {
+		info, err := os.Stat(m)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		backups = append(backups, backup{m, info.ModTime()})
+	}
+	if len(backups) <= 1 {
+		return
+	}
+	sort.Slice(backups, func(i, j int) bool { return backups[i].mod.After(backups[j].mod) })
+	for _, b := range backups[1:] {
+		_ = os.RemoveAll(b.path)
+	}
 }
 
 func verifySourceHEAD(ctx context.Context, git GitRunner, sourceDir, commit string) error {

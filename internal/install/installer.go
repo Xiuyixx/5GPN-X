@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -212,6 +213,13 @@ type Installer struct {
 	// Confirm asks the user to confirm uninstall. Nil means
 	// decline. (The shell read the answer from stdin.)
 	Confirm func() (bool, error)
+	// HealthCheck verifies the gateway is actually serving after
+	// a start/restart (unit active + TCP dial :853). Nil means
+	// the production check. Tests set it to return nil (nothing
+	// listens on :853 in the sandbox). HealthTimeout bounds the
+	// wait; 0 means the default (30s).
+	HealthCheck   func(ctx context.Context) error
+	HealthTimeout time.Duration
 
 	// reuseConfig is set by collectParams when a previous install
 	// was detected and FGPN_FORCE_RECONFIG is unset: the run only
@@ -272,6 +280,63 @@ func (ins *Installer) checkRoot() error {
 		return ins.CheckRoot()
 	}
 	return logx.CheckRoot(ins.log())
+}
+
+// updateLock serializes Install / Upgrade with any other
+// in-flight update (the Bot's self-update, a CLI --upgrade, a
+// second admin): without it two installers interleave their
+// binary swaps and backups. Best-effort on the flock (see
+// acquireUpdateLock): on hosts where the state dir is not
+// writable only the in-process mutex applies.
+func (ins *Installer) updateLock() (func(), error) {
+	return acquireUpdateLock(filepath.Join(ins.Paths.StateDir, "update.lock"))
+}
+
+// healthTimeout returns the gateway health wait, default 30s.
+func (ins *Installer) healthTimeout() time.Duration {
+	if ins.HealthTimeout > 0 {
+		return ins.HealthTimeout
+	}
+	return 30 * time.Second
+}
+
+// gatewayHealthy reports whether the gateway unit is active AND
+// the DoT port accepts a TCP connection — the same check the
+// self-update backend uses after a binary swap. IsActive alone
+// only says systemd started the process, not that it is serving.
+func (ins *Installer) gatewayHealthy(ctx context.Context) error {
+	if ins.HealthCheck != nil {
+		return ins.HealthCheck(ctx)
+	}
+	if !service.IsActive(ctx, ins.ServicesCtl(), UnitGateway) {
+		return fmt.Errorf("%s is not active", UnitGateway)
+	}
+	d := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", "127.0.0.1:853")
+	if err != nil {
+		return fmt.Errorf("dial 127.0.0.1:853: %w", err)
+	}
+	_ = conn.Close()
+	return nil
+}
+
+// waitGatewayHealthy polls gatewayHealthy until it succeeds or
+// the timeout expires (one probe per second, ctx-aware). A
+// process that just restarted needs a moment to bind :853.
+func (ins *Installer) waitGatewayHealthy(ctx context.Context) error {
+	deadline := time.Now().Add(ins.healthTimeout())
+	for {
+		if err := ins.gatewayHealthy(ctx); err == nil {
+			return nil
+		} else if time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func (ins *Installer) swapSystem() logx.SwapSystem {
@@ -351,6 +416,13 @@ func (ins *Installer) Install(ctx context.Context) error {
 	if err := ins.checkRoot(); err != nil {
 		return err
 	}
+	// Serialize with any other in-flight install / upgrade /
+	// self-update (see updateLock).
+	release, err := ins.updateLock()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if _, err := logx.InitInstallLogAt(ins.Paths.LogPath, now()); err != nil {
 		return err
 	}
@@ -530,6 +602,14 @@ func (ins *Installer) resolveTargetCommit(ctx context.Context) (string, error) {
 func (ins *Installer) prepareSource(ctx context.Context, target string) error {
 	if ins.Git == nil {
 		return fmt.Errorf("no git runner: cannot verify the source tree is at %s", target)
+	}
+	// ValidateSourceDir is the symlink / traversal / ownership
+	// guard for the source tree; it was dead in production
+	// (only tests called it) — run it before building from the
+	// tree so a hostile or mis-owned /opt/5gpn-source cannot be
+	// built and installed.
+	if err := ValidateSourceDir(ins.Paths.SourceDir, ins.Paths.BaseDir); err != nil {
+		return err
 	}
 	return PrepareSource(ctx, ins.Git, ins.Paths.SourceDir, target)
 }
@@ -750,8 +830,10 @@ func (ins *Installer) ensureGoToolchain(ctx context.Context) error {
 		return err
 	}
 	// Login-shell convenience, as in install_deps (best effort).
-	_ = writeFileAtomic("/etc/profile.d/go.sh",
-		[]byte("export PATH=$PATH:/usr/local/go/bin\n"), 0o644)
+	if err := writeFileAtomic("/etc/profile.d/go.sh",
+		[]byte("export PATH=$PATH:/usr/local/go/bin\n"), 0o644); err != nil {
+		ins.log().Warn(fmt.Sprintf("write /etc/profile.d/go.sh: %v", err))
+	}
 	return nil
 }
 
@@ -1013,10 +1095,13 @@ func (ins *Installer) startServices(ctx context.Context, w io.Writer) error {
 	if err := ins.StageFinalize(ctx, w); err != nil {
 		return err
 	}
-	if !service.IsActive(ctx, ins.ServicesCtl(), UnitGateway) {
-		return fmt.Errorf("%s failed to start after install", UnitGateway)
+	// IsActive alone only says systemd started the process; verify
+	// the gateway actually serves DoT before reporting success
+	// (same check the self-update backend and UpgradeCode use).
+	if err := ins.waitGatewayHealthy(ctx); err != nil {
+		return fmt.Errorf("%s failed to start after install: %w", UnitGateway, err)
 	}
-	fmt.Fprintln(w, "self-check: 5gpn-go.service is active")
+	fmt.Fprintln(w, "self-check: 5gpn-go.service is active and serving DoT")
 	return nil
 }
 
