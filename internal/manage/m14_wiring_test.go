@@ -41,6 +41,16 @@ func (f fakeRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body))), Header: make(http.Header), Request: r}, nil
 }
 
+// fakeRulesetClient returns an HTTP client that serves the builtin
+// Speedtest rule set (the one remote RULE-SET in DefaultRulesText)
+// and 404s everything else, so rule compilation never touches the
+// network. Reuses the m14 fakeRoundTripper.
+func fakeRulesetClient() *http.Client {
+	return &http.Client{Transport: fakeRoundTripper{bodies: map[string][]byte{
+		"https://clashios.app/static/rules/speedtest-domain-set.yaml": []byte("DOMAIN-SUFFIX,speedtest.net\n"),
+	}}}
+}
+
 type d21Tree struct {
 	dir   string
 	mgr   *Manager
