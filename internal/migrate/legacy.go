@@ -656,8 +656,15 @@ func loadMosDNS(cfg *config.Config, dir string, extras *MigratedExtras) error {
 		}
 	}
 
+	// 1.3.0 (P3/P7): the public IP belongs in PublicGatewayIP,
+	// the address public DoT sources are synthesised — GatewayIP
+	// is the in-network gateway address (172.22.0.1, from
+	// Default()). The 1.2.0 line wrote the public IP into
+	// GatewayIP, and the MigrateGatewayIP rewrite then dropped
+	// it, so a fresh install left PublicGatewayIP empty and
+	// public DoT synthesised the unreachable 172.22.0.1.
 	if extras.DNS.PublicIP != "" {
-		cfg.DNS.GatewayIP = extras.DNS.PublicIP
+		cfg.DNS.PublicGatewayIP = extras.DNS.PublicIP
 	}
 	if len(extras.DNS.RemoteUpstreams) > 0 {
 		cfg.DNS.Upstream = append([]string(nil), extras.DNS.RemoteUpstreams...)

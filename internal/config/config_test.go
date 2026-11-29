@@ -90,6 +90,38 @@ func TestIPv4PreferredDefault(t *testing.T) {
 // TestMigrateDefaultExit pins the smart-mode removal migration:
 // a config written before default_exit existed derives it from
 // Final, and a legacy "smart" FINAL becomes a local default.
+func TestMigrateGatewayIPPreservesPublicIP(t *testing.T) {
+	// A config that still carries the legacy public-IP gateway
+	// IP migrates GatewayIP to the in-network address, and the
+	// public IP is preserved into PublicGatewayIP instead of
+	// being dropped (the 1.2.4 bug: public DoT then synthesised
+	// the unreachable 172.22.0.1).
+	cfg := Default()
+	cfg.DNS.GatewayIP = LegacyGatewayIP
+	got, changed := MigrateGatewayIP(cfg)
+	if !changed {
+		t.Fatal("MigrateGatewayIP should report a change for the legacy value")
+	}
+	if got.DNS.GatewayIP != DefaultGatewayIP {
+		t.Fatalf("GatewayIP = %q, want %q", got.DNS.GatewayIP, DefaultGatewayIP)
+	}
+	if got.DNS.PublicGatewayIP != LegacyGatewayIP {
+		t.Fatalf("PublicGatewayIP = %q, want %q (legacy value preserved)", got.DNS.PublicGatewayIP, LegacyGatewayIP)
+	}
+	// An already-set PublicGatewayIP is never clobbered.
+	cfg.DNS.PublicGatewayIP = "203.0.113.9"
+	got, _ = MigrateGatewayIP(cfg)
+	if got.DNS.PublicGatewayIP != "203.0.113.9" {
+		t.Fatalf("PublicGatewayIP = %q, want 203.0.113.9 (operator value kept)", got.DNS.PublicGatewayIP)
+	}
+	// Any other GatewayIP value is left untouched.
+	cfg = Default()
+	cfg.DNS.GatewayIP = "203.0.113.7"
+	if _, changed := MigrateGatewayIP(cfg); changed {
+		t.Fatal("MigrateGatewayIP should not touch a non-legacy GatewayIP")
+	}
+}
+
 func TestMigrateDefaultExit(t *testing.T) {
 	cases := []struct {
 		name      string

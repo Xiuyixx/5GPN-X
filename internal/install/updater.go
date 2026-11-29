@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -78,6 +79,11 @@ type UpdaterConfig struct {
 	// HealthCheck verifies the gateway after a (re)start. Nil
 	// means the default (is-active + TCP dial 127.0.0.1:853).
 	HealthCheck func(ctx context.Context) error
+	// VersionOf runs a binary's `version` subcommand and returns
+	// the version it reports ("1.2.5", no leading v). Nil means
+	// the real exec of <binary> version. Overridden in tests
+	// (the test tarballs hold text stubs, not executables).
+	VersionOf func(ctx context.Context, binary string) (string, error)
 	// HealthTimeout bounds the post-restart health poll. Default
 	// 30s.
 	HealthTimeout time.Duration
@@ -407,9 +413,17 @@ func (u *Updater) swapBinaries(newFiles map[string]string, fromVer string) error
 			}
 		}
 		if err := os.Rename(newFiles[binary], current); err != nil {
-			// Best-effort restore of what already moved.
+			// Best-effort restore of what already moved. A
+			// failed restore must not be silent: BinDir would
+			// be left half-swapped with no record of it.
+			var restoreErr error
 			for _, done := range swapped {
-				_ = copyFile(u.backupPath(done, fromVer), filepath.Join(u.cfg.BinDir, done), 0o755)
+				if rerr := copyFile(u.backupPath(done, fromVer), filepath.Join(u.cfg.BinDir, done), 0o755); rerr != nil && restoreErr == nil {
+					restoreErr = rerr
+				}
+			}
+			if restoreErr != nil {
+				return fmt.Errorf("swap %s: %w; restore of already-swapped binaries also failed: %v", binary, err, restoreErr)
 			}
 			return err
 		}
@@ -440,6 +454,42 @@ func (u *Updater) restartAndCheck(ctx context.Context) error {
 		return fmt.Errorf("restart 5gpn-go.service: %w", err)
 	}
 	return u.waitHealthy(ctx)
+}
+
+// versionOf runs <binary> version and returns the version it
+// reports ("1.2.5", no leading v). The test seam (cfg.VersionOf)
+// overrides the exec.
+func (u *Updater) versionOf(ctx context.Context, binary string) (string, error) {
+	if u.cfg.VersionOf != nil {
+		return u.cfg.VersionOf(ctx, binary)
+	}
+	out, err := exec.CommandContext(ctx, binary, "version").Output()
+	if err != nil {
+		return "", err
+	}
+	// "5gpn-go 1.2.5\n" -> "1.2.5".
+	fields := strings.Fields(string(out))
+	if len(fields) != 2 {
+		return "", fmt.Errorf("unexpected version output %q", string(out))
+	}
+	return strings.TrimPrefix(fields[1], "v"), nil
+}
+
+// checkNewVersion verifies the swapped-in gateway binary actually
+// reports the target release version. A health check alone cannot
+// catch a mislabelled tag or a stale cached tarball: the gateway
+// would come up healthy on the old version while the Bot reports
+// "已更新到 vX.Y.Z".
+func (u *Updater) checkNewVersion(ctx context.Context, tag string) error {
+	want := strings.TrimPrefix(tag, "v")
+	got, err := u.versionOf(ctx, filepath.Join(u.cfg.BinDir, "5gpn-go"))
+	if err != nil {
+		return fmt.Errorf("new binary version check failed: %w", err)
+	}
+	if got != want {
+		return fmt.Errorf("new binary reports version %q, want %q", got, want)
+	}
+	return nil
 }
 
 // Apply installs the given release tag ("" = latest) with
@@ -493,22 +543,30 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 			u.cfg.Notify(msg)
 		}
 	}
-	if err := u.restartAndCheck(ctx); err != nil {
-		// Health check failed: roll back to the backed-up
+	updateErr := u.restartAndCheck(ctx)
+	if updateErr == nil {
+		// The gateway is up, but is it the new version? A
+		// health check alone cannot catch a mislabelled tag or
+		// a stale cached tarball.
+		updateErr = u.checkNewVersion(ctx, rel.TagName)
+	}
+	if updateErr != nil {
+		// The new binaries did not come up healthy, or did not
+		// report the target version: roll back to the backed-up
 		// binaries and restart again.
 		rbErr := u.restoreBinaries(fromVer)
 		var reErr error
 		if rbErr == nil {
 			reErr = u.restartAndCheck(ctx)
 		}
-		msg := fmt.Sprintf("自更新到 %s 后健康检查失败（%v），已回退到 %s", rel.TagName, err, fromVer)
+		msg := fmt.Sprintf("自更新到 %s 失败（%v），已回退到 %s", rel.TagName, updateErr, fromVer)
 		if rbErr != nil {
-			msg = fmt.Sprintf("自更新到 %s 后健康检查失败（%v），回退也失败（%v），请手动处理", rel.TagName, err, rbErr)
+			msg = fmt.Sprintf("自更新到 %s 失败（%v），回退也失败（%v），请手动处理", rel.TagName, updateErr, rbErr)
 		} else if reErr != nil {
-			msg = fmt.Sprintf("自更新到 %s 后健康检查失败（%v），已回退到 %s，但重启后健康检查仍失败（%v），请手动处理", rel.TagName, err, fromVer, reErr)
+			msg = fmt.Sprintf("自更新到 %s 失败（%v），已回退到 %s，但重启后健康检查仍失败（%v），请手动处理", rel.TagName, updateErr, fromVer, reErr)
 		}
 		notifyOnce(msg)
-		return msg, fmt.Errorf("update to %s failed health check; %s", rel.TagName, strings.ToLower(msg))
+		return msg, fmt.Errorf("update to %s failed; %s", rel.TagName, strings.ToLower(msg))
 	}
 	// Gateway is healthy on the new binaries. Write the
 	// update-complete marker BEFORE restarting the Bot: the

@@ -167,9 +167,18 @@ const LegacyGatewayIP = "177.0.143.27"
 // installs inherit Default() already) or any other value is left
 // untouched — only the exact legacy value is ever rewritten, so a
 // deliberate operator override is never clobbered.
+//
+// The legacy value is preserved into PublicGatewayIP when that
+// field is empty: it is the host's public IP, the address public
+// DoT sources must be synthesised. Dropping it (the old behaviour)
+// left PublicGatewayIP empty and public DoT synthesised the
+// unreachable 172.22.0.1.
 func MigrateGatewayIP(cfg Config) (Config, bool) {
 	if cfg.DNS.GatewayIP != LegacyGatewayIP {
 		return cfg, false
+	}
+	if cfg.DNS.PublicGatewayIP == "" {
+		cfg.DNS.PublicGatewayIP = LegacyGatewayIP
 	}
 	cfg.DNS.GatewayIP = DefaultGatewayIP
 	return cfg, true

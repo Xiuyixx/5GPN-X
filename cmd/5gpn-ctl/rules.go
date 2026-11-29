@@ -152,6 +152,12 @@ func (c *CLI) reloadGatewayForExit(ctx context.Context) error {
 		if err := svc.Restart(ctx, service.UnitGoRuntime); err != nil {
 			return fmt.Errorf("exit switched but hot reload failed (%v) and restart %s failed: %w", reloadErr, service.UnitGoRuntime, err)
 		}
+		// systemctl restart returning 0 only means the restart was
+		// issued: verify the gateway actually came up before
+		// reporting the switch as active.
+		if !service.IsActive(ctx, svc.Systemctl(), service.UnitGoRuntime) {
+			return fmt.Errorf("exit switched but hot reload failed (%v) and %s did not come up after restart", reloadErr, service.UnitGoRuntime)
+		}
 		return nil
 	}
 }

@@ -2,7 +2,7 @@
 
 本文是 5GPN-X 的安装操作指南。想快速开始时只需执行 README 中的命令；本页用于需要升级、自动化安装或排查失败的场景。
 
-[返回首页](../README.md) · [日常管理与配置参考](GUIDE.md)
+[返回首页](../README.md) · [日常管理与配置参考](MANAGEMENT.md)
 
 ## 1. 安装前检查
 
@@ -10,7 +10,7 @@
 - 架构为 `amd64` 或 `arm64`，内存至少 512 MB（推荐 1 GB 以上）。
 - 以 root 运行，并准备公网 IPv4。
 - 将一个域名的 A 记录指向服务器公网 IP；安装器会再次验证。
-- 检查端口：公网 TCP 853（DoT）、TCP 80（证书验证），需要时开放 TCP 8111（iOS 描述文件）；指定私网需要 TCP 80/443 和 UDP 443。默认 `FIREWALL_MODE=preserve`，安装器不会接管主机防火墙。
+- 检查端口：公网 TCP 853（DoT）、TCP 80（证书验证），需要时开放 TCP 8111（iOS 描述文件）；客户端网段（透明代理）需要 TCP 80/443 和 UDP 443。默认 `FIREWALL_MODE=preserve`，安装器不会接管主机防火墙。
 
 ## 2. 首次安装
 
@@ -20,15 +20,15 @@
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
 ```
 
-按提示输入安装信息：每个问题都是一块独立内容（步骤编号、说明、`>` 输入标记各占一行），每答一项都会确认一次，留空的可选项会明确显示“未填”，最后显示汇总、按回车开始安装：**网关域名**（必填，需已 A 记录指向本机；脚本先校验解析，解析到别的 IP 时会问是否继续）、**证书邮箱**（可留空，用于接收证书到期提醒；不填则用 `admin@域名`）、**落地节点链接**（可留空，装完后也可在 Bot 里添加；填了会加为 `node1` 出口，默认出口仍为本机直出）、**Telegram Bot Token**（可留空，输入时不显示，只显示“已填写（已隐藏）”）与**你的 Telegram 数字 ID**（只有填了 Bot Token 时才问，多个用英文逗号分隔；这是你的 Telegram 数字 ID，不是用户名，给 @userinfobot 发 `/id` 即可获取。填了 Token 但没填 ID 时会重新问，并明确问你是否确认跳过 Bot 配置）。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
+按提示输入安装信息：每个问题都是一块独立内容（步骤编号、说明、`>` 输入标记各占一行），每答一项都会确认一次，留空的可选项会明确显示“未填”，最后显示汇总、按回车开始安装：**网关域名**（必填，需已 A 记录指向本机；脚本先校验解析，解析到别的 IP 时会问是否继续）、**证书邮箱**（可留空，用于接收证书到期提醒；不填则用 `admin@域名`）、**Telegram Bot Token**（可留空，输入时可见、便于核对，逐条确认时显示“已填写（已隐藏）”，汇总里正常显示 Token 值）与**你的 Telegram 数字 ID**（只有填了 Bot Token 时才问，多个用英文逗号分隔；这是你的 Telegram 数字 ID，不是用户名，给 @userinfobot 发 `/id` 即可获取。填了 Token 但没填 ID 时会重新问，并明确问你是否确认跳过 Bot 配置）。落地节点不在提问里，只接受环境变量 `PGW_NODE`（填了会加为 `node1` 出口，默认出口仍为本机直出）。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
 
-无交互环境请在 `sudo` 后预先提供至少 `DOMAIN`（可选 `EMAIL`、`PGW_NODE`、`TG_BOT_TOKEN`、`TG_ADMIN_IDS`；或设 `FGPN_NONINTERACTIVE=1` 跳过所有提问）：
+无交互环境请在 `sudo` 后预先提供至少 `DOMAIN`（可选 `EMAIL`、`PGW_NODE`、`TG_BOT_TOKEN`、`TG_ADMIN_IDS`；或设 `FGPN_NONINTERACTIVE=1` 跳过所有提问，旧前缀、为兼容保留）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
 ```
 
-脚本固定安装 Release `v1.2.4`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
+脚本固定安装 Release `v1.2.5`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
 
 手动安装（备选）：把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
 
@@ -36,8 +36,10 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 git clone https://github.com/Xiuyixx/5GPN-X.git /opt/5gpn-source
 cd /opt/5gpn-source
 go build -o 5gpn-ctl ./cmd/5gpn-ctl
-sudo ./5gpn-ctl
+PGW_COMMIT=$(git rev-parse HEAD) sudo ./5gpn-ctl
 ```
+
+安装器需要 `PGW_COMMIT`（40 位完整 SHA）来确定安装目标；不设时通过 git 解析 `main`（需联网）。
 
 按提示输入域名；证书邮箱可通过 `EMAIL` 设置。直接在终端运行 `./5gpn-ctl` 时，未设 `DOMAIN` 会在终端提示输入（安装器从标准输入读取；管道输入 EOF 时直接报 DOMAIN 缺失，不会空转）。落地节点（`PGW_NODE`）、Bot Token（`TG_BOT_TOKEN`）与管理员 ID（`TG_ADMIN_IDS`）同样可通过环境变量提供。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
 
@@ -53,11 +55,11 @@ sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 
 ### 固定到已审核提交（可选）
 
-安装器需要 `PGW_COMMIT` 为 40 位完整 SHA 才能确定安装目标（生产 CLI 不接 Git，无法自行解析 `main`）；一键安装脚本会把它设为所装 Release 对应的提交。如需固定到另一版本，可把 `PGW_COMMIT` 设为该提交的完整 SHA。自定义源码目录使用 `PGW_SRC_DIR`，必须是独立、非符号链接且父目录不可被普通用户写入的路径。
+安装器需要 `PGW_COMMIT` 为 40 位完整 SHA 才能确定安装目标；不设时通过 git 解析 `main`（需联网）。一键安装脚本会把它设为所装 Release 对应的提交。如需固定到另一版本，可把 `PGW_COMMIT` 设为该提交的完整 SHA。自定义源码目录使用 `PGW_SRC_DIR`，必须是独立、非符号链接且父目录不可被普通用户写入的路径。
 
 ## 3. 升级
 
-重复执行同一条安装命令即可。安装器会自动识别首次安装、旧安装和当前提交：
+升级用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade`（或 Bot 里点“检查更新”），不要重跑一键安装命令（已安装的服务器上会被拒绝）。升级时：
 
 - 保留域名、DNS、出口、规则、证书和 Bot 状态；不会重新运行首次安装向导。
 - 先在 `/var/backups/5gpn/upgrade.*` 保存 root-only 备份和日志。
@@ -65,7 +67,7 @@ sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 - 升级失败会保留 `.install-attempt`、备份和日志；修复问题后重跑即可。
 - 有未提交修改的 Git 源码会先备份；非 Git 源码目录不会被自动覆盖。
 
-完整 Git checkout 中构建出的 `5gpn-ctl` 直接使用本地源码目录（`PGW_SRC_DIR`，默认 `/opt/5gpn-source`），不会自动拉取新提交。手动维护源码时，先自行检出已审核提交，再运行 `sudo ./5gpn-ctl --upgrade`；这一方式不经过提交标记发布流程。一般用户仍建议重跑上面的安装命令。
+完整 Git checkout 中构建出的 `5gpn-ctl` 会把源码目录准备到 `PGW_COMMIT` 指定的提交再构建：干净检出时 fetch + 检出该提交；脏检出、非 Git 目录或缺失时用干净克隆替换（旧树归档保留，不删除）。手动维护源码时，先自行检出已审核提交，再运行 `PGW_COMMIT=<检出的完整 SHA> sudo ./5gpn-ctl --upgrade`；这一方式不经过提交标记发布流程。一般用户仍建议用 `5gpn-ctl --upgrade` 或 Bot 的检查更新。
 
 `--status`、`--update-rules` 等管理参数由 `5gpn-ctl` 本身处理，不会误触发安装或升级。
 
@@ -76,11 +78,11 @@ sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 - 事务内失败会尝试恢复已快照的程序、托管配置及活动服务；恢复失败时保留快照位置。失败标记包括 `.install-attempt` 和 `.upgrade-attempt`，以终端提示为准。
 - 离线升级使用已有规则缓存，不自动联网补齐。缓存缺失、为空或非法时拒绝发布并指出文件；ChinaList 允许 `cn`、`top`、`wang` 和 Punycode 顶级后缀。请先排查缓存，不要删除现有规则来绕过校验。
 - 旧的非 Git `/opt/5gpn` 运行目录不必删除或改名。只有源码目录不算已安装；运行配置不完整时会拒绝升级，避免覆盖。源码检出或备份失败会保持旧源码不变。
-- 不自动迁移古老的 dnsdist-only 部署或任意手工修改的 systemd 配置。旧 sing-box 出口的迁移限制见 [常见问题](GUIDE.md#常见问题)。
+- 不自动迁移古老的 dnsdist-only 部署或任意手工修改的 systemd 配置。旧 sing-box 出口的迁移限制见 [常见问题](MANAGEMENT.md#常见问题)。
 
 ## 4. 常用管理命令
 
-日常管理命令（状态、规则、出口、DNS、Bot）见 [日常管理与配置参考](GUIDE.md#命令参考)，`5gpn-ctl --help` 为准。不要直接编辑生成配置；优先使用 `5gpn-ctl` 或 Telegram Bot 管理。
+日常管理命令（状态、规则、出口、DNS、Bot）见 [日常管理与配置参考](MANAGEMENT.md#命令参考)，`5gpn-ctl --help` 为准。不要直接编辑生成配置；优先使用 `5gpn-ctl` 或 Telegram Bot 管理。
 
 ## 5. 失败排查
 
@@ -123,7 +125,7 @@ dig +tls @dns.example.com -p 853 youtube.com
 
 安装会修改系统服务、路由和网络规则，建议在维护窗口操作并保留云厂商控制台。默认不清空主机防火墙；`FIREWALL_MODE=auto` 增量放行所需端口，`FIREWALL_MODE=managed` 才会接管 INPUT 防火墙，使用前请确认 SSH 端口。
 
-sing-box 使用锁定版本 `1.14.5` 及 SHA256 校验；mihomo（`1.19.28`）与 mosdns（`5.3.4`）的旧锁定值仅作兼容解析，不再下载或安装。
+sing-box 使用锁定版本 `1.14.5` 及 SHA256 校验；mihomo 与 mosdns 已退役，不再下载或安装，旧版本号只出现在历史说明里。
 
 安装意味着信任本仓库 GitHub `main`；固定 SHA 可以复现源码，但不是发布签名认证。首次安装涉及的系统包、网络规则和服务更改不支持跨阶段全量回滚；升级中的局部事务保护也不等于整台主机能原子恢复。
 

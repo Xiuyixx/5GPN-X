@@ -217,6 +217,13 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			if err := ctl.Restart(ctx, service.UnitGoRuntime); err != nil {
 				return fmt.Errorf("出口已切换，但网关热重载失败（%v）且重启 %s 失败：%w", reloadErr, service.UnitGoRuntime, err)
 			}
+			// systemctl restart returning 0 only means the restart
+			// was issued: verify the gateway actually came up
+			// before reporting success, or the switch is announced
+			// while the gateway is down.
+			if !service.IsActive(ctx, ctl, service.UnitGoRuntime) {
+				return fmt.Errorf("出口已切换，但网关热重载失败（%v）且重启 %s 后网关未启动", reloadErr, service.UnitGoRuntime)
+			}
 		}
 		return nil
 	}

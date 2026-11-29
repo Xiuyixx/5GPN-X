@@ -15,8 +15,10 @@ import (
 )
 
 type fakeCtl struct {
-	statuses map[string]string
-	restarts []string
+	statuses         map[string]string
+	restarts         []string
+	reloadErr        error
+	downAfterRestart bool
 }
 
 func (f *fakeCtl) DaemonReload(ctx context.Context) error { return nil }
@@ -28,9 +30,15 @@ func (f *fakeCtl) Start(ctx context.Context, unit string) error             { re
 func (f *fakeCtl) Stop(ctx context.Context, unit string) error              { return nil }
 func (f *fakeCtl) Restart(ctx context.Context, unit string) error {
 	f.restarts = append(f.restarts, unit)
+	if f.downAfterRestart {
+		if f.statuses == nil {
+			f.statuses = map[string]string{}
+		}
+		f.statuses[unit] = "inactive"
+	}
 	return nil
 }
-func (f *fakeCtl) Reload(ctx context.Context, unit string) error { return nil }
+func (f *fakeCtl) Reload(ctx context.Context, unit string) error { return f.reloadErr }
 func (f *fakeCtl) Status(ctx context.Context, unit string) string {
 	if s, ok := f.statuses[unit]; ok {
 		return s
@@ -366,5 +374,37 @@ func TestLiveOpsStatusShowsDefaultExitAndType(t *testing.T) {
 	// And switching to smart is refused explicitly.
 	if got := ops.SetExit(ctx, "smart"); !strings.Contains(got, "smart 模式已取消") {
 		t.Fatalf("SetExit(smart) = %q, want the smart-removed message", got)
+	}
+}
+
+// TestReloadGatewayVerifiesGatewayAfterRestartFallback pins the
+// restart-fallback check: a reload that falls back to a restart
+// must not report success when the gateway does not come back
+// up. systemctl restart returning 0 only means the restart was
+// issued.
+func TestReloadGatewayVerifiesGatewayAfterRestartFallback(t *testing.T) {
+	_, _, ctl, store := testLiveOps(t)
+	// Hot reload fails, restart succeeds, gateway stays down.
+	ctl.reloadErr = errTestReload
+	ctl.downAfterRestart = true
+	if store.DNSUpdater == nil {
+		t.Fatal("NewLiveOps must wire store.DNSUpdater to reloadGateway")
+	}
+	err := store.DNSUpdater()
+	if err == nil {
+		t.Fatal("reloadGateway must fail when the gateway does not come up after the restart fallback")
+	}
+	if !strings.Contains(err.Error(), "未启动") {
+		t.Fatalf("reloadGateway error = %v, want it to say the gateway did not come up", err)
+	}
+	if len(ctl.restarts) != 1 || ctl.restarts[0] != service.UnitGoRuntime {
+		t.Fatalf("restarts = %v, want one restart of the gateway", ctl.restarts)
+	}
+
+	// Same failure, but the gateway does come back up: success.
+	_, _, ctlB, storeB := testLiveOps(t)
+	ctlB.reloadErr = errTestReload
+	if err := storeB.DNSUpdater(); err != nil {
+		t.Fatalf("reloadGateway with a successful restart fallback = %v, want nil", err)
 	}
 }

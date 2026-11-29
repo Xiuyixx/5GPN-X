@@ -127,3 +127,34 @@ func TestN6ProxyDomainHotReloadsWhenActive(t *testing.T) {
 		t.Fatalf("restart calls = %d, want 0 (%v)", n, e.ctl.callList())
 	}
 }
+
+// TestN6SetExitRestartFallbackVerifiesGatewayIsUp pins the
+// restart-fallback check: a reload that falls back to a restart
+// must fail when the gateway does not come back up, even though
+// systemctl restart returned 0. Reporting "Default exit active"
+// while the gateway is down would leave the user believing the
+// switch took effect.
+func TestN6SetExitRestartFallbackVerifiesGatewayIsUp(t *testing.T) {
+	e := newTestEnv(t)
+	if code := e.run("--add-exit", "node1", ssURI); code != exitOK {
+		t.Fatalf("--add-exit: exit %d: %s", code, e.errOut.String())
+	}
+	setGatewayActiveD30(e, "active")
+	e.ctl.reloadErr = errors.New("systemctl: unit has no ExecReload")
+	e.ctl.downAfterRestart = true
+	if code := e.run("--set-exit", "node1"); code != exitErr {
+		t.Fatalf("--set-exit with a gateway that stays down after restart: exit %d, want %d (out %q)", code, exitErr, e.out.String())
+	}
+	if !strings.Contains(e.errOut.String(), "did not come up after restart") {
+		t.Fatalf("--set-exit stderr %q, want it to say the gateway did not come up", e.errOut.String())
+	}
+	if n := countRestartCallsD30(e); n != 1 {
+		t.Fatalf("restart calls = %d, want 1 (%v)", n, e.ctl.callList())
+	}
+	// The switch itself stays saved (as with the other failure
+	// paths): only the "active" report is withheld.
+	cur, err := e.mgr.ExitStore().CurrentExit()
+	if err != nil || cur != "node1" {
+		t.Fatalf("current exit = %q, err %v, want node1 (the switch stays saved)", cur, err)
+	}
+}

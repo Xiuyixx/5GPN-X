@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 *.zip
 .ruff_cache/
+
+# Working notes (never push: may contain real server IPs/domains)
+/notes/

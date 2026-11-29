@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/cert"
+	"github.com/Xiuyixx/5GPN-X/internal/config"
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"github.com/Xiuyixx/5GPN-X/internal/dns"
 	"github.com/Xiuyixx/5GPN-X/internal/host"
@@ -303,9 +304,16 @@ func New(env Env, paths Paths) *Installer {
 		tty = true
 	}
 	return &Installer{
-		Env:           env,
-		Paths:         paths,
-		Commit:        env.Commit,
+		Env:    env,
+		Paths:  paths,
+		Commit: env.Commit,
+		// The installer builds from the source tree, so it must own
+		// the git runner that stages it: without one, Upgrade()
+		// resolved the target commit but rebuilt whatever stale
+		// checkout happened to be in /opt/5gpn-source and still
+		// reported success (1.2.3). Callers that need fakes replace
+		// Git after New returns, as they do the other managers.
+		Git:           RealGitRunner{},
 		TTY:           tty,
 		Services:      service.NewManager(svcCfg, nil),
 		ServiceConfig: svcCfg,
@@ -357,6 +365,12 @@ func (ins *Installer) Install(ctx context.Context) error {
 	target, err := ins.resolveTargetCommit(ctx)
 	if err != nil {
 		return err
+	}
+	// Stage the target commit's source tree before any build:
+	// without this, a stale checkout is rebuilt and the install
+	// reports success on the old version (1.2.3).
+	if err := ins.prepareSource(ctx, target); err != nil {
+		return fmt.Errorf("prepare source at %s: %w", target, err)
 	}
 	if err := WriteAttempt(ins.Paths.BaseDir, ModeInstall, target); err != nil {
 		return err
@@ -503,6 +517,21 @@ func (ins *Installer) resolveTargetCommit(ctx context.Context) (string, error) {
 	}
 	ins.Commit = commit
 	return commit, nil
+}
+
+// prepareSource stages the target commit's source tree before any
+// build. A nil Git runner is a loud error, never a silent skip:
+// the 1.2.3 upgrade rebuilt the stale checkout in
+// /opt/5gpn-source and printed "升级完成" while still running the
+// old version, because nothing verified the source was at the
+// target commit. PrepareSource fetches + checks out the target in
+// a clean tree, or replaces a dirty / non-git / missing tree with a
+// clean clone (the old tree is archived, never deleted).
+func (ins *Installer) prepareSource(ctx context.Context, target string) error {
+	if ins.Git == nil {
+		return fmt.Errorf("no git runner: cannot verify the source tree is at %s", target)
+	}
+	return PrepareSource(ctx, ins.Git, ins.Paths.SourceDir, target)
 }
 
 // StageEnvironment ports install_stage_environment: OS detection,
@@ -880,7 +909,39 @@ func (ins *Installer) installNodesAndConfig(ctx context.Context, w io.Writer) er
 	if err := ins.installExitsAndProfile(ctx); err != nil {
 		return err
 	}
-	return nil
+	// An existing config that still lacks public_gateway_ip gets
+	// it from the detected public IP (fresh installs get it from
+	// the migration instead, see migrate.loadMosDNS).
+	return ins.ensurePublicGatewayIP()
+}
+
+// ensurePublicGatewayIP fills the runtime config's
+// dns.public_gateway_ip from the detected public IP when it is
+// empty, and never clobbers an operator-set value. The installer
+// used to detect the public IP but only write it to the
+// /etc/mosdns/.public_ip state file, so an existing install left
+// the config field empty and public DoT synthesised the
+// unreachable 172.22.0.1. A missing config file is left alone:
+// the gateway's first Open migrates the state file into the
+// config (migrate.LoadLegacy), so there is nothing to fill yet.
+func (ins *Installer) ensurePublicGatewayIP() error {
+	publicIP := ins.state.PublicIP
+	if publicIP == "" {
+		return nil
+	}
+	configPath := filepath.Join(ins.Paths.ConfDir(), "5gpn-go.json")
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if cfg.DNS.PublicGatewayIP != "" {
+		return nil
+	}
+	cfg.DNS.PublicGatewayIP = publicIP
+	return cfg.Save(configPath)
 }
 
 // installExitsAndProfile lays out the exit tree and (fresh install
@@ -956,33 +1017,6 @@ func (ins *Installer) startServices(ctx context.Context, w io.Writer) error {
 		return fmt.Errorf("%s failed to start after install", UnitGateway)
 	}
 	fmt.Fprintln(w, "self-check: 5gpn-go.service is active")
-	return nil
-}
-
-// StageDeploy is the pre-P7 deploy stage, kept for direct callers:
-// binaries, DNS state, tuning, firewall, exits, iOS profile,
-// low-memory limits and units, in the historical order. Install()
-// no longer uses it (it runs the 8 fine-grained steps instead).
-func (ins *Installer) StageDeploy(ctx context.Context, w io.Writer) error {
-	if err := ins.installBinaries(ctx, w); err != nil {
-		return err
-	}
-	if err := ins.writeDNSState(ctx); err != nil {
-		return err
-	}
-	if err := ins.applyFirewallAndTuning(ctx); err != nil {
-		return err
-	}
-	if err := ins.installExitsAndProfile(ctx); err != nil {
-		return err
-	}
-	if err := ins.installUnits(ctx); err != nil {
-		return err
-	}
-	fmt.Fprintf(w, "systemd units installed: %s, %s\n", UnitGateway, UnitSingBoxTemplate)
-	if err := ins.Services.RemoveLegacyUnits(ctx); err != nil {
-		return err
-	}
 	return nil
 }
 

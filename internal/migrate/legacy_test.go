@@ -166,8 +166,9 @@ func TestLoadLegacyFullMigration(t *testing.T) {
 		t.Fatalf("bot admins = %v", cfg.Bot.Admins)
 	}
 
-	// Config.DNS from mosdns state.
-	if cfg.DNS.GatewayIP != "203.0.113.7" || cfg.DNS.DoTListen != "0.0.0.0:853" {
+	// Config.DNS from mosdns state: the public IP lands in
+	// PublicGatewayIP, GatewayIP stays the in-network address.
+	if cfg.DNS.PublicGatewayIP != "203.0.113.7" || cfg.DNS.GatewayIP != "172.22.0.1" || cfg.DNS.DoTListen != "0.0.0.0:853" {
 		t.Fatalf("dns = %#v", cfg.DNS)
 	}
 	if len(cfg.DNS.Upstream) != 3 || cfg.DNS.Upstream[0] != "1.1.1.1:53" || cfg.DNS.Upstream[2] != "9.9.9.9:53" {
@@ -312,7 +313,9 @@ func TestLoadLegacyMosDNSConfigYAMLFallback(t *testing.T) {
 	if extras.DNS.CacheSize != 12345 || extras.DNS.PublicIP != "203.0.113.9" {
 		t.Fatalf("dns fallback = %#v", extras.DNS)
 	}
-	if cfg.DNS.GatewayIP != "203.0.113.9" || cfg.DNS.CertFile != "/etc/mosdns/certs/fullchain.pem" {
+	// The public IP from the rendered config lands in
+	// PublicGatewayIP; GatewayIP stays the in-network address.
+	if cfg.DNS.PublicGatewayIP != "203.0.113.9" || cfg.DNS.GatewayIP != "172.22.0.1" || cfg.DNS.CertFile != "/etc/mosdns/certs/fullchain.pem" {
 		t.Fatalf("cfg dns = %#v", cfg.DNS)
 	}
 }

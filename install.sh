@@ -7,13 +7,15 @@
 #
 # Interactive (like 5gpn-next): the script asks for each piece of
 # install information on the terminal — domain, certificate email,
-# landing-node link, Telegram Bot token and admin IDs — reading from
+# Telegram Bot token and admin IDs (4 questions; a landing-node
+# link is env-only via PGW_NODE) — reading from
 # /dev/tty so it works even when piped in via `curl | bash` (stdin
 # is the script itself). Each question is a block on its own lines
 # (step header, explanation, `>` marker), printed on stderr, so
 # the prompt text and the typed input never share a line; the token
-# is silenced with stty and never shown, every answer is confirmed,
-# and a summary is shown before the install starts. Anything
+# is read visibly (echo on) so a typo can be spotted, only the
+# per-answer confirmation masks it, and a summary is shown before
+# the install starts. Anything
 # already set in the environment is used as-is and not asked again.
 #
 # Unattended (no prompts), pass the values on the sudo command line:
@@ -56,7 +58,7 @@ set -euo pipefail
 # installed-commit marker the installer writes always matches what
 # was built. Do NOT follow "latest": the self-update backend keys
 # off tags, and latest can move under the user.
-VERSION="1.2.4"
+VERSION="1.2.5"
 COMMIT="b9867fdd062a36943726c3a45f31a55c4cc2354c"
 REPO="Xiuyixx/5GPN-X"
 
@@ -94,8 +96,8 @@ download() {
 # you are and what to type. All prompt output goes to stderr (the
 # terminal even when piped). Every answer is read visibly (echo on),
 # including the Bot token, so a typo can be spotted while typing;
-# only the confirmation and summary mask the token
-# ("已填写（已隐藏）"), never its value.
+# only the per-answer confirmation masks the token
+# ("已填写（已隐藏）"); the summary shows its value.
 
 # prompt_block <step> <total> <title> <detail>
 #   Prints one question block on the terminal (stderr).
@@ -323,8 +325,8 @@ ask_block 2 4 EMAIL "证书邮箱" "用于接收证书到期提醒（可留空�
 EMAIL="$ASK_BLOCK_VALUE"
 
 # The Bot token is read visibly (echo on, so a typo can be spotted)
-# but never printed in a confirmation or the summary — only a
-# masked "已填写（已隐藏）".
+# but never printed in a per-answer confirmation — only a masked
+# "已填写（已隐藏）"; the summary shows its value.
 ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过）" "" "silent" "将跳过 Bot 配置"
 TG_BOT_TOKEN="$ASK_BLOCK_VALUE"
 

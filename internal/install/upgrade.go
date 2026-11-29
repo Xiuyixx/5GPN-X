@@ -72,6 +72,12 @@ func (ins *Installer) Upgrade(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Stage the target commit's source tree before any build:
+	// without this, a stale checkout is rebuilt and the upgrade
+	// reports success on the old version (1.2.3).
+	if err := ins.prepareSource(ctx, target); err != nil {
+		return fmt.Errorf("prepare source at %s: %w", target, err)
+	}
 	backupDir, err := func() (string, error) {
 		if err := os.MkdirAll(ins.Paths.BackupDir, 0o700); err != nil {
 			return "", fmt.Errorf("create upgrade backup dir: %w", err)
@@ -169,6 +175,14 @@ func (ins *Installer) UpgradeCode(ctx context.Context) error {
 	// must fail here, before any binary is rebuilt.
 	txn.SetStage("dependencies")
 	if err := ins.StageDependencies(ctx, io.Discard); err != nil {
+		return err
+	}
+
+	// The public IP is detected by StageDependencies; an existing
+	// config that still lacks public_gateway_ip gets it now, so
+	// the upgraded gateway stops synthesising the unreachable
+	// 172.22.0.1 for public DoT sources.
+	if err := ins.ensurePublicGatewayIP(); err != nil {
 		return err
 	}
 

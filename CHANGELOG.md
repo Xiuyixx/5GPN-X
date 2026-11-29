@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.5 — 2026-11-29
+
+全面审查后的一批修复：升级静默不换版本、安装器不写 `public_gateway_ip`，以及文档里一批过时说法与错数。
+
+- 升级：`5gpn-ctl --upgrade` 之前只校验目标提交、不碰源码目录，旧二进制配新 `PGW_COMMIT` 也会“升级完成”却仍跑旧版（1.2.3 事故）。现安装与升级都在构建前把源码准备到目标提交（干净检出 fetch + 检出，脏树/非 Git 树用干净克隆替换、旧树归档），没法准备就大声失败；安装器正式接上 Git runner。回归测试钉死构建前准备源码与准备失败即报错。
+- 安装：安装器检测到公网 IP 却只写 `/etc/mosdns/.public_ip` 状态文件，从不写 `dns.public_gateway_ip`，全新安装的公网 DoT 会合成不可达的 172.22.0.1（之前每次都要手工补）。现三处补齐：迁移时公网 IP 进 `public_gateway_ip`（不再进 `GatewayIP`）、已迁移配置里旧 `GatewayIP` 的值保留进 `public_gateway_ip`、安装/升级时现有配置缺失该字段就用检测到的公网 IP 补上；三个回归测试钉死。
+- 可靠性：热重载失败走重启兜底时，重启返回 0 就报“已切换”——现重启后校验网关真的起来了，没起来就报错（Bot 与 CLI 两处）；Bot 自更新只做健康检查，现换完二进制后跑 `5gpn-go version` 核对版本号，对不上就回退（贴错标签/缓存旧包不再谎报“已更新到 vX.Y.Z”），换二进制中途恢复失败也不再静默丢弃。
+- 清理：删掉无调用者的 `DecideMode`、`CheckRuntimeComplete`、`StageDeploy`（`PrepareSource` 已接线，不再是死代码）；`ReadInstalledCommit`/`ReadAttempt` 是标记读取接口，保留。
+- 文档：手动安装与“检出再升级”都补上 `PGW_COMMIT`（不设时通过 git 解析 `main`）；升级一节不再说“重跑安装命令”（会被拒绝），改为 `5gpn-ctl --upgrade` 或 Bot 检查更新；去掉不存在的落地节点提问（4 个问题，`PGW_NODE` 只走环境变量）；删掉不存在的 `cmd/quic-proxy`（QUIC 由 `5gpn-go` 进程内提供）；包数 27 改为 29 个 internal 包 + 2 个 cmd 包；“单二进制”改为“单模块、多二进制”；低内存阈值 1 GB 改为约 1.3 GB；Token 输入与汇总的描述按实际行为修正（输入时可见、逐条确认时隐藏、汇总里显示）；规则类型补上 `IP-CIDR6`；`docs/GUIDE.md` 改名为 `docs/MANAGEMENT.md`；根目录含真实服务器信息的 8 份工作笔记移入 git-ignored 的 `notes/`，永不推送。
+
 ## 1.2.4 — 2026-11-29
 
 修热重载在全新安装上永远失败的 bug：没有自定义规则时网关没有 rules.conf，SIGHUP 重载在编译规则表时直接报错，Bot 里加出口、切出口后新出口的桥接起不来，国际流量被 fail-closed 全丢掉（2026-11-29 晚国外断网，HKBN-WTT 30 分钟内被丢 10766 次）。重启网关可临时恢复。

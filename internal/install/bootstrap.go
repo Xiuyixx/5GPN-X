@@ -58,48 +58,7 @@ const (
 	// ModeUpgrade upgrades an existing complete runtime, preserving
 	// configuration and data.
 	ModeUpgrade Mode = "upgrade"
-	// ModeCurrent means the installed commit already equals the
-	// target and no attempt marker is left: nothing to do.
-	ModeCurrent Mode = "current"
 )
-
-// DecideMode mirrors the no-argument branch of bootstrap_install:
-// a complete runtime upgrades (or is already current); anything
-// else installs fresh, even when a previous attempt or a domain
-// file is left behind ("保留已有输入并重试首次安装").
-func DecideMode(target, installed string, runtimeComplete, attemptExists bool) Mode {
-	if runtimeComplete {
-		if installed == target && !attemptExists {
-			return ModeCurrent
-		}
-		return ModeUpgrade
-	}
-	return ModeInstall
-}
-
-// CheckRuntimeComplete mirrors the shell's runtime_complete test:
-// the .installed-commit marker exists, or the domain file is
-// non-empty AND the DNS state exists AND the 5gpn-go binary is
-// executable. The shell tested /etc/mosdns/config.yaml for the DNS
-// leg; the Go installer tests the rendered config or the
-// .remote_dns state file the DNS stage writes, since the native Go
-// DNS still renders config.yaml but may run from state alone.
-// (The retired quic-proxy binary used to be the binary leg; P3
-// replaced it with 5gpn-go, which now owns UDP :443 in-process.)
-func CheckRuntimeComplete(baseDir, confDir, mosdnsDir, goBinary string) bool {
-	if fileNonEmpty(filepath.Join(baseDir, ".installed-commit")) {
-		return true
-	}
-	if !fileNonEmpty(filepath.Join(confDir, ".domain")) {
-		return false
-	}
-	dnsOK := fileExists(filepath.Join(mosdnsDir, "config.yaml")) ||
-		fileNonEmpty(filepath.Join(mosdnsDir, ".remote_dns"))
-	if !dnsOK {
-		return false
-	}
-	return isExecutable(goBinary)
-}
 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)

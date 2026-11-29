@@ -138,6 +138,13 @@ func newTestUpdater(t *testing.T, srv *httptest.Server, binDir, backupDir string
 		HealthTimeout:    50 * time.Millisecond,
 		Notify:           func(msg string) { notified = append(notified, msg) },
 		UpdateNotifyPath: notifyPath,
+		// The test tarballs hold text stubs, not executables:
+		// report the fake release's version instead of execing
+		// them. Tests that need a different answer override
+		// u.cfg.VersionOf after construction.
+		VersionOf: func(ctx context.Context, binary string) (string, error) {
+			return "1.3.1", nil
+		},
 	})
 	return u, ctl, &notified, notifyPath
 }
@@ -255,6 +262,40 @@ func TestUpdaterApplyHealthFailureRollsBack(t *testing.T) {
 	}
 	if !strings.Contains((*notified)[0], "回退到 1.3.0") {
 		t.Fatalf("notify = %q", (*notified)[0])
+	}
+}
+
+// TestUpdaterApplyVersionMismatchRollsBack pins the version-check
+// half of the self-update fix: a healthy gateway is not enough —
+// when the swapped-in binary reports the old version (mislabelled
+// tag, stale cached tarball), Apply must roll back instead of
+// telling the admins "已更新到 v1.3.1" while the old version is
+// still running.
+func TestUpdaterApplyVersionMismatchRollsBack(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHub(t, tarball, checksums, name)
+	binDir, backupDir := testUpdaterEnv(t)
+	u, ctl, notified, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	// The new binary still reports the old version.
+	u.cfg.VersionOf = func(ctx context.Context, binary string) (string, error) {
+		return "1.3.0", nil
+	}
+	res, err := u.Apply(context.Background(), "")
+	if err == nil {
+		t.Fatal("Apply with a version-mismatched binary must fail")
+	}
+	if !strings.Contains(res, "1.3.0") || !strings.Contains(res, "回退到 1.3.0") {
+		t.Fatalf("Apply result = %q, want the mismatch named and a rollback", res)
+	}
+	// Old binaries are back in place.
+	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "old-go\n" {
+		t.Fatalf("5gpn-go = %q after rollback, want the old binary", got)
+	}
+	if len(ctl.restarts) != 2 {
+		t.Fatalf("restarts = %v, want update + rollback restarts", ctl.restarts)
+	}
+	if len(*notified) != 1 {
+		t.Fatalf("notified %d times, want exactly once: %v", len(*notified), *notified)
 	}
 }
 

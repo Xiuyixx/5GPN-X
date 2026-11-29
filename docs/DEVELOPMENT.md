@@ -6,7 +6,6 @@
 
 - `cmd/5gpn-ctl/`：Go 管理 CLI（完整选项见 `--help`），无参数即安装，`--upgrade` 升级。
 - `cmd/5gpn-go/`：Go 网关运行时入口与管理命令。
-- `cmd/quic-proxy/`：QUIC 诊断工具。
 - `internal/`：Go 包——安装器（`install`）、管理（`manage`）、DNS 分流（`dns`）、入站网关（`ingress`）、数据面 sing-box 桥（`dataplane`）、出口与节点（`egress`、`node`）、规则（`rules`、`ruleset`、`policy`、`runtime`）、Bot（`bot`）、证书（`cert`）、主机与服务（`host`、`service`）等。
 - `docs/`：面向用户的安装、日常管理和配置参考；不要把实现细节堆回 README 主路径。
 - Go 测试与代码同目录（`*_test.go`），`go test ./...` 运行。
@@ -24,6 +23,6 @@ go build ./...
 go test ./...
 ```
 
-APNs DNS 分流、规则与出口行为由 `internal/dns`、`internal/policy`、`internal/rules` 的 Go 测试覆盖；QUIC 由 `cmd/quic-proxy` 的 Go 测试覆盖（`TestConfiguredDNS` 需外部 DNS，在无外网的沙箱里会失败，属已知环境限制）。
+APNs DNS 分流、规则与出口行为由 `internal/dns`、`internal/policy`、`internal/rules` 的 Go 测试覆盖；QUIC 由 `internal/quic` 的 Go 测试覆盖。
 
 测试应在隔离环境中运行；不要在真实服务器上执行安装、升级、卸载或依赖系统服务的测试。修改用户可见文档时，检查 README 中的链接。

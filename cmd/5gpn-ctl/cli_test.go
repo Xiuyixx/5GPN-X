@@ -35,6 +35,11 @@ type fakeSystemctl struct {
 	// reloadErr makes Reload fail (N6 test seam: a failed hot
 	// reload must fall back to a restart).
 	reloadErr error
+	// downAfterRestart makes a successful Restart leave the unit
+	// inactive (the gateway did not come back up): the restart
+	// fallback must verify the gateway is up before reporting
+	// success.
+	downAfterRestart bool
 }
 
 func newFakeSystemctl() *fakeSystemctl {
@@ -83,6 +88,11 @@ func (f *fakeSystemctl) Stop(ctx context.Context, unit string) error {
 }
 func (f *fakeSystemctl) Restart(ctx context.Context, unit string) error {
 	f.record("restart " + unit)
+	if f.downAfterRestart {
+		f.mu.Lock()
+		f.states[unit] = "inactive"
+		f.mu.Unlock()
+	}
 	return f.restartErr
 }
 func (f *fakeSystemctl) Reload(ctx context.Context, unit string) error {

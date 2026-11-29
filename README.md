@@ -3,10 +3,10 @@
 服务器端透明代理网关：客户端无需安装代理软件，通过加密 DNS 和服务端分流访问网络。
 
 - 默认透明代理客户端网段：`172.22.0.0/16`
-- 当前版本：**1.2.4**（见 [CHANGELOG](CHANGELOG.md)）
+- 当前版本：**1.2.5**（见 [CHANGELOG](CHANGELOG.md)）
 - 支持：Ubuntu 20.04+、Debian 11+、RHEL 系 8+、Fedora 39+；`amd64` / `arm64`
 
-> 当前架构：全量 Go 实现，单模块单二进制部署。Go 网关直接接管入站流量（TCP/QUIC），sing-box 只做每出口一个 SOCKS5 协议桥，不用 TUN、不用 mihomo。旧 Shell/Python 实现已退役；`install.sh` 只是下载预构建安装器的一键引导脚本。Web 面板和广告拦截不在本项目范围内。
+> 当前架构：全量 Go 实现，单模块、多二进制部署（`5gpn-go` 与 `5gpn-ctl`）。Go 网关直接接管入站流量（TCP/QUIC），sing-box 只做每出口一个 SOCKS5 协议桥，不用 TUN、不用 mihomo。旧 Shell/Python 实现已退役；`install.sh` 只是下载预构建安装器的一键引导脚本。Web 面板和广告拦截不在本项目范围内。
 
 > [!IMPORTANT]
 > 本项目适用于合法的企业专网、定向内网卡、测试和学习场景。它不是通用 VPN，也不会替代客户端网络接入条件。
@@ -20,7 +20,7 @@
 3. 按需放行端口：公网 TCP `80`（Let's Encrypt 证书验证，网关直接应答 ACME http-01，续期不停服）、公网 TCP `853`（DNS over TLS）、客户端网段 TCP `80/443` 与 UDP `443`（透明代理）、公网 TCP `8111`（iOS 描述文件下载）。
 4. 保留云厂商控制台或其他带外入口。默认 `FIREWALL_MODE=preserve`，安装器不接管现有主机防火墙。
 
-最低内存 512 MB，推荐 1 GB 以上；低于约 1 GB 时自动使用低内存配置。
+最低内存 512 MB，推荐 1 GB 以上；低于约 1.3 GB 时自动使用低内存配置。
 
 ### 2. 首次安装
 
@@ -30,7 +30,7 @@
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
 ```
 
-按提示输入安装信息（网关域名、证书邮箱、落地节点、Telegram Bot Token、管理员数字 ID；后几项可留空，装完也能在 Bot 里配）。详细说明、全部提问与无交互安装见 [docs/INSTALL.md](docs/INSTALL.md)。
+按提示输入 4 项安装信息（网关域名、证书邮箱、Telegram Bot Token、管理员数字 ID；邮箱、Token、管理员 ID 可留空）。落地节点不在提问里，只接受环境变量 `PGW_NODE`（填了会加为 `node1` 出口）；Bot 也可在装完后用 `5gpn-ctl --setup-tgbot` 配置。详细说明、全部提问与无交互安装见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 手动安装（备选）：
 
@@ -38,8 +38,10 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 git clone https://github.com/Xiuyixx/5GPN-X.git /opt/5gpn-source
 cd /opt/5gpn-source
 go build -o 5gpn-ctl ./cmd/5gpn-ctl
-sudo ./5gpn-ctl
+PGW_COMMIT=$(git rev-parse HEAD) sudo ./5gpn-ctl
 ```
+
+安装器需要 `PGW_COMMIT`（40 位完整 SHA）来确定安装目标；不设时通过 git 解析 `main`（需联网）。
 
 - 安装日志：`/var/log/5gpn-install.log`
 - 源码目录：`/opt/5gpn-source`；运行数据：`/opt/5gpn`
@@ -47,7 +49,7 @@ sudo ./5gpn-ctl
 ### 3. 客户端接入
 
 - **Android**：设置 → 网络和互联网 → 私人 DNS，填写 DoT 域名。
-- **iOS / iPadOS**：扫描安装时生成的二维码，或打开 `http://<你的域名>:8111/ios-dot.mobileconfig`。描述文件名为 `5GPN-X`，仅在蜂窝网络启用 DoT，连接 Wi‑Fi 时自动停用。重新生成：`sudo /opt/5gpn/bin/5gpn-ctl -ios`。
+- **iOS / iPadOS**：扫描 Bot 里“iOS 二维码”生成的二维码，或打开 `http://<你的域名>:8111/ios-dot.mobileconfig`。描述文件名为 `5GPN-X`，仅在蜂窝网络启用 DoT，连接 Wi‑Fi 时自动停用。重新生成：`sudo /opt/5gpn/bin/5gpn-ctl -ios`。
 - **Windows / macOS / Linux**：系统 DoT 设置，或用 Stubby / cloudflared 指向域名的 `853` 端口。
 
 ## 能力与工作方式
@@ -102,7 +104,7 @@ sudo /opt/5gpn/bin/5gpn-ctl --add-exit <name> [wg.conf | proxy-uri]
 sudo /opt/5gpn/bin/5gpn-ctl -ios
 ```
 
-不要直接编辑生成的配置；出口、规则、DNS 和 Bot 优先使用 `5gpn-ctl` 或 Telegram Bot 管理。出口、规则、DNS 的详细说明见 [docs/GUIDE.md](docs/GUIDE.md)。
+不要直接编辑生成的配置；出口、规则、DNS 和 Bot 优先使用 `5gpn-ctl` 或 Telegram Bot 管理。出口、规则、DNS 的详细说明见 [docs/MANAGEMENT.md](docs/MANAGEMENT.md)。
 
 ## 升级与故障排查
 
@@ -118,7 +120,7 @@ sudo tail -n 120 /var/log/5gpn-install.log    # 安装或升级失败时
 ## 文档导航
 
 - [安装、升级与排障](docs/INSTALL.md)
-- [日常管理与配置参考](docs/GUIDE.md)
+- [日常管理与配置参考](docs/MANAGEMENT.md)
 - [项目结构与开发检查](docs/DEVELOPMENT.md)
 - [版本变更记录](CHANGELOG.md)
 
@@ -135,14 +137,16 @@ sudo tail -n 120 /var/log/5gpn-install.log    # 安装或升级失败时
 ```text
 cmd/5gpn-ctl/    # Go 管理 CLI，无参数即安装
 cmd/5gpn-go/     # Go 网关运行时入口与管理命令
-cmd/quic-proxy/  # QUIC 诊断工具
-internal/        # 27 个 Go 包：apps bot cert config dataplane dns egress
+internal/        # 29 个 Go 包：apps bot cert config dataplane/bridge
+                 #   dataplane/outbounds dataplane/process dns egress
                  #   fw hint host ingress install logx manage migrate
                  #   node policy probe profile quic rules ruleset
                  #   runtime service trace version whatsapp
 docs/            # 安装、管理、开发文档
 VERSION          # 项目展示版本（Go 代码内的唯一来源见 internal/version）
 ```
+
+QUIC 由 `5gpn-go` 进程内提供（`internal/quic`），没有独立的诊断二进制。
 
 Go 代码约 5 万行（`cmd/` + `internal/`，不含测试），模块 `github.com/Xiuyixx/5GPN-X`（Go 1.23），直接依赖仅 `github.com/miekg/dns` 与 `github.com/skip2/go-qrcode`。本地检查：
 

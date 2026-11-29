@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Xiuyixx/5GPN-X/internal/cert"
+	"github.com/Xiuyixx/5GPN-X/internal/config"
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"github.com/Xiuyixx/5GPN-X/internal/host"
 	"github.com/Xiuyixx/5GPN-X/internal/logx"
@@ -199,6 +200,7 @@ func (f *fakeHostExecutor) LookPath(name string) (string, error) {
 type testInstallerFixture struct {
 	ins    *Installer
 	ctl    *fakeSystemctl
+	git    *fakeGit  // the Git runner New wires (fake: no git binary)
 	events *[]string // ordered stage seam events
 	root   string
 }
@@ -315,6 +317,12 @@ func testInstaller(t *testing.T) *testInstallerFixture {
 
 	// --- seams ---
 	ins.CheckRoot = func() error { return nil }
+	// The installer stages the target commit's source tree before
+	// any build (fix (a)): the fake pretends the tree is already
+	// a clean checkout at the target commit, so no git binary or
+	// network is ever touched.
+	git := &fakeGit{head: testCommit, status: ""}
+	ins.Git = git
 	ins.PublicIP = func(ctx context.Context) (string, error) { return "203.0.113.7", nil }
 	ins.InstallPackages = func(ctx context.Context, pkgMgr string, pkgs []string) error {
 		record("packages:" + pkgMgr)
@@ -356,7 +364,7 @@ func testInstaller(t *testing.T) *testInstallerFixture {
 	}
 	ins.Logger = logx.New(io.Discard, io.Discard, false)
 
-	return &testInstallerFixture{ins: ins, ctl: ctl, events: &events, root: root}
+	return &testInstallerFixture{ins: ins, ctl: ctl, git: git, events: &events, root: root}
 }
 
 func eventIndex(events []string, prefix string) int {
@@ -826,5 +834,92 @@ func TestStageFinalizeEnablesTgBot(t *testing.T) {
 	}
 	if !fx.ctl.saw("restart", UnitTgBot) {
 		t.Errorf("tgbot service was not started during finalize; calls = %v", fx.ctl.calls)
+	}
+}
+
+// TestInstallPreparesSourceBeforeBuild pins fix (a): Install must
+// stage the target commit's source tree before any build. The
+// 1.2.3 upgrade rebuilt whatever stale checkout was in the source
+// dir and reported success while still running the old version,
+// because nothing verified the source was at the target commit.
+func TestInstallPreparesSourceBeforeBuild(t *testing.T) {
+	fx := testInstaller(t)
+	if err := fx.ins.Install(context.Background()); err != nil {
+		t.Fatalf("Install = %v", err)
+	}
+	if len(fx.git.clones) == 0 && len(fx.git.fetches) == 0 {
+		t.Fatalf("Install never prepared the source tree (no clone/fetch recorded); the stale-checkout bug is back")
+	}
+	if _, err := os.Stat(fx.ins.Paths.SourceDir); err != nil {
+		t.Fatalf("source dir was not staged: %v", err)
+	}
+}
+
+// TestInstallFailsWhenSourcePreparationFails pins the loud-failure
+// half of fix (a): when the source tree cannot be staged at the
+// target commit, Install must fail instead of rebuilding the stale
+// tree and reporting success.
+func TestInstallFailsWhenSourcePreparationFails(t *testing.T) {
+	fx := testInstaller(t)
+	fx.ins.Git = &fakeGit{
+		head:     testCommit,
+		status:   "",
+		cloneErr: errFake("clone failed"),
+		fetchErr: errFake("fetch failed"),
+	}
+	if err := fx.ins.Install(context.Background()); err == nil {
+		t.Fatal("Install with an unpreparable source should fail, not report success")
+	} else if !strings.Contains(err.Error(), "prepare source") {
+		t.Fatalf("Install error = %v, want it to name the source preparation", err)
+	}
+}
+
+// TestEnsurePublicGatewayIPFillsExistingConfig pins fix (b): an
+// existing runtime config that still lacks public_gateway_ip gets
+// it from the detected public IP, so public DoT stops synthesising
+// the unreachable 172.22.0.1.
+func TestEnsurePublicGatewayIPFillsExistingConfig(t *testing.T) {
+	fx := testInstaller(t)
+	configPath := filepath.Join(fx.ins.Paths.ConfDir(), "5gpn-go.json")
+	cfg := config.Default()
+	if err := cfg.Save(configPath); err != nil {
+		t.Fatal(err)
+	}
+	fx.ins.state.PublicIP = "203.0.113.7"
+	if err := fx.ins.ensurePublicGatewayIP(); err != nil {
+		t.Fatalf("ensurePublicGatewayIP = %v", err)
+	}
+	got, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DNS.PublicGatewayIP != "203.0.113.7" {
+		t.Fatalf("PublicGatewayIP = %q, want 203.0.113.7", got.DNS.PublicGatewayIP)
+	}
+	// An already-set value is never clobbered.
+	cfg.DNS.PublicGatewayIP = "198.51.100.5"
+	if err := cfg.Save(configPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.ins.ensurePublicGatewayIP(); err != nil {
+		t.Fatalf("ensurePublicGatewayIP = %v", err)
+	}
+	got, err = config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DNS.PublicGatewayIP != "198.51.100.5" {
+		t.Fatalf("PublicGatewayIP = %q, want 198.51.100.5 (operator value kept)", got.DNS.PublicGatewayIP)
+	}
+	// A missing config file is left alone: the gateway's first
+	// Open migrates the state file into the config.
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.ins.ensurePublicGatewayIP(); err != nil {
+		t.Fatalf("ensurePublicGatewayIP = %v", err)
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("ensurePublicGatewayIP created a config file it should not have: %v", err)
 	}
 }

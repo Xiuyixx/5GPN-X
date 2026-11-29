@@ -83,9 +83,16 @@ func TestOpenMigratesLegacyTextConfig(t *testing.T) {
 	if cfg.Policy["AI"] != "DIRECT" {
 		t.Fatalf("migrated policy AI = %q, want DIRECT", cfg.Policy["AI"])
 	}
-	// The legacy public-IP gateway IP was migrated once.
+	// The legacy public IP now lands directly in
+	// public_gateway_ip (1.3.0 semantics): GatewayIP stays the
+	// in-network address, and there is no gateway_ip rewrite
+	// note to record — the public IP was never put in
+	// GatewayIP, so MigrateGatewayIP has nothing to rewrite.
 	if cfg.DNS.GatewayIP != "172.22.0.1" {
 		t.Fatalf("migrated gateway_ip = %q, want 172.22.0.1", cfg.DNS.GatewayIP)
+	}
+	if cfg.DNS.PublicGatewayIP != "177.0.143.27" {
+		t.Fatalf("migrated public_gateway_ip = %q, want 177.0.143.27", cfg.DNS.PublicGatewayIP)
 	}
 	// The removed "smart" mode migrates to a local default exit.
 	if cfg.DefaultExit != "local" {
@@ -112,10 +119,12 @@ func TestOpenMigratesLegacyTextConfig(t *testing.T) {
 		}
 	}
 	// The migration is recorded, and a second Open is a no-op.
+	// (No gateway_ip rewrite note: the public IP landed
+	// directly in public_gateway_ip, so MigrateGatewayIP had
+	// nothing to rewrite.)
 	notes := m.MigrationNotes()
-	joined := strings.Join(notes, "\n")
-	if !strings.Contains(joined, "gateway_ip 177.0.143.27 -> 172.22.0.1") {
-		t.Fatalf("migration notes missing gateway_ip entry: %v", notes)
+	if !strings.Contains(strings.Join(notes, "\n"), "migrated legacy text config to ") {
+		t.Fatalf("migration notes missing legacy migration entry: %v", notes)
 	}
 	m2, err := Open(paths)
 	if err != nil {

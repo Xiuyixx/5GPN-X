@@ -41,7 +41,7 @@ func memSnapshot() (heap, rss uint64) {
 // and reports the heap/RSS delta. It exists to ground the
 // systemd MemoryMax value (P7): run it with
 // `go test -bench Gateway1024TCP -benchtime=1x -run=^$` and record
-// the numbers in P7_NOTES.md. It asserts nothing about absolute
+// the numbers in notes/P7_NOTES.md. It asserts nothing about absolute
 // memory — the sandbox and the server differ — it only reports.
 //
 // N comes from FGPN_PRESSURE_N (default 800): the sandbox fd
