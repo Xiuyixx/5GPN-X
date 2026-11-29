@@ -303,7 +303,7 @@ func MonitorStateText(after, cooldownMin int, disabled, wired bool) string {
 		"冷却期：<b>" + strconv.Itoa(cooldownMin) + "</b> 分钟\n" +
 		"告警：<b>" + state + "</b>"
 	if !wired {
-		text += "\n\n⚠️ 当前 Bot 进程未接入健康监控（监控在网关进程内采样），此处显示的是已写入配置的值；修改后网关在下次热重载（SIGHUP）时应用。"
+		text += "\n\n⚠️ 当前 Bot 进程未接入健康监控（监控在网关进程内采样），此处显示的是已写入配置的值；修改后 Bot 会立即通知网关热重载（SIGHUP）应用。"
 	}
 	return text
 }
