@@ -137,6 +137,27 @@ func TestCertbotArgs(t *testing.T) {
 	if got := CertbotRenewArgs("dns.example.com", "ops@example.com", authHook, cleanupHook, false); !reflect.DeepEqual(got, wantFresh) {
 		t.Errorf("CertbotRenewArgs(fresh) = %v, want %v", got, wantFresh)
 	}
+	// Extra SANs go on the same lineage right after the primary
+	// domain, so the exact set of identifiers differs from the
+	// primary alone (the Let's Encrypt rate-limit escape hatch).
+	wantExtraIssue := []string{
+		"certonly", "--manual", "--preferred-challenges", "http",
+		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
+		"-d", "dns.example.com", "-d", "kfc.dns.example.com",
+		"--agree-tos", "-n", "--keep-until-expiring", "-m", "admin@dns.example.com",
+	}
+	if got := CertbotGatewayIssueArgs("dns.example.com", "admin@dns.example.com", authHook, cleanupHook, "kfc.dns.example.com"); !reflect.DeepEqual(got, wantExtraIssue) {
+		t.Errorf("CertbotGatewayIssueArgs(extra) = %v, want %v", got, wantExtraIssue)
+	}
+	wantExtraRenew := []string{
+		"certonly", "--manual", "--preferred-challenges", "http",
+		"--manual-auth-hook", authHook, "--manual-cleanup-hook", cleanupHook,
+		"-d", "dns.example.com", "-d", "kfc.dns.example.com", "--force-renewal",
+		"--agree-tos", "-n", "-m", "ops@example.com",
+	}
+	if got := CertbotRenewArgs("dns.example.com", "ops@example.com", authHook, cleanupHook, true, "kfc.dns.example.com"); !reflect.DeepEqual(got, wantExtraRenew) {
+		t.Errorf("CertbotRenewArgs(extra) = %v, want %v", got, wantExtraRenew)
+	}
 	for _, args := range [][]string{wantGatewayIssue, wantRenew, wantFresh} {
 		for _, a := range args {
 			if a == "--standalone" || a == "--pre-hook" || a == "--post-hook" {
