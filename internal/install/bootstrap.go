@@ -1,0 +1,473 @@
+package install
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Bootstrap paths and repository, identical to install.sh.
+const (
+	// DefaultSourceDir is SOURCE_DIR in bootstrap_install
+	// (PGW_SRC_DIR overrides it).
+	DefaultSourceDir = "/opt/5gpn-source"
+	// DefaultRuntimeDir is RUNTIME_DIR in bootstrap_install.
+	DefaultRuntimeDir = "/opt/5gpn"
+	// DefaultStateDir is the runtime state dir (/var/lib/5gpn:
+	// the Bot offset and state files). The gateway unit declares
+	// it writable (DefaultGatewayReadWritePaths) and the installer
+	// creates it (installUnits); a missing entry fails the unit
+	// with status=226/NAMESPACE.
+	DefaultStateDir = "/var/lib/5gpn"
+	// Repo is the GitHub repository (owner/name).
+	Repo = "Xiuyixx/5GPN-X"
+	// RepoURL is the clone URL bootstrap_install uses.
+	RepoURL = "https://github.com/Xiuyixx/5GPN-X.git"
+	// RepoBranch is the branch ResolveMain resolves when PGW_COMMIT
+	// is unset.
+	RepoBranch = "main"
+)
+
+var commitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// ResolveCommit lowercases and validates a commit: it must be a
+// complete 40-hex SHA, exactly as bootstrap_install requires
+// ("set PGW_COMMIT to a 40-hex commit and retry").
+func ResolveCommit(commit string) (string, error) {
+	commit = strings.ToLower(strings.TrimSpace(commit))
+	if !commitRe.MatchString(commit) {
+		return "", fmt.Errorf("unable to resolve a complete main commit; set PGW_COMMIT to a 40-hex commit and retry")
+	}
+	return commit, nil
+}
+
+// Mode is what bootstrap decides: a fresh install, an upgrade of an
+// existing runtime, or "already current" (nothing to do).
+type Mode string
+
+const (
+	// ModeInstall is a fresh install (or a retry of one that never
+	// completed).
+	ModeInstall Mode = "install"
+	// ModeUpgrade upgrades an existing complete runtime, preserving
+	// configuration and data.
+	ModeUpgrade Mode = "upgrade"
+	// ModeCurrent means the installed commit already equals the
+	// target and no attempt marker is left: nothing to do.
+	ModeCurrent Mode = "current"
+)
+
+// DecideMode mirrors the no-argument branch of bootstrap_install:
+// a complete runtime upgrades (or is already current); anything
+// else installs fresh, even when a previous attempt or a domain
+// file is left behind ("保留已有输入并重试首次安装").
+func DecideMode(target, installed string, runtimeComplete, attemptExists bool) Mode {
+	if runtimeComplete {
+		if installed == target && !attemptExists {
+			return ModeCurrent
+		}
+		return ModeUpgrade
+	}
+	return ModeInstall
+}
+
+// CheckRuntimeComplete mirrors the shell's runtime_complete test:
+// the .installed-commit marker exists, or the domain file is
+// non-empty AND the DNS state exists AND the 5gpn-go binary is
+// executable. The shell tested /etc/mosdns/config.yaml for the DNS
+// leg; the Go installer tests the rendered config or the
+// .remote_dns state file the DNS stage writes, since the native Go
+// DNS still renders config.yaml but may run from state alone.
+// (The retired quic-proxy binary used to be the binary leg; P3
+// replaced it with 5gpn-go, which now owns UDP :443 in-process.)
+func CheckRuntimeComplete(baseDir, confDir, mosdnsDir, goBinary string) bool {
+	if fileNonEmpty(filepath.Join(baseDir, ".installed-commit")) {
+		return true
+	}
+	if !fileNonEmpty(filepath.Join(confDir, ".domain")) {
+		return false
+	}
+	dnsOK := fileExists(filepath.Join(mosdnsDir, "config.yaml")) ||
+		fileNonEmpty(filepath.Join(mosdnsDir, ".remote_dns"))
+	if !dnsOK {
+		return false
+	}
+	return isExecutable(goBinary)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func fileNonEmpty(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func isExecutable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+}
+
+// AttemptMarker is the filename for an in-progress install/upgrade
+// marker under the runtime dir (.install-attempt /
+// .upgrade-attempt). The file holds mode/target/started lines, is
+// written with umask 077 semantics (0600), and is removed only on
+// success — a failed run leaves it behind as the retry signal.
+func AttemptMarker(mode Mode) string {
+	if mode == ModeUpgrade {
+		return ".upgrade-attempt"
+	}
+	return ".install-attempt"
+}
+
+// WriteAttempt records an in-progress install/upgrade, mirroring
+// the bootstrap printf into $ATTEMPT.
+func WriteAttempt(baseDir string, mode Mode, target string) error {
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return err
+	}
+	content := fmt.Sprintf("mode=%s\ntarget=%s\nstarted=%s\n",
+		mode, target, time.Now().UTC().Format(time.RFC3339))
+	return writeFileAtomic(filepath.Join(baseDir, AttemptMarker(mode)),
+		[]byte(content), 0o600)
+}
+
+// ReadAttempt returns the target recorded in an attempt marker
+// ("", false when the marker is absent).
+func ReadAttempt(baseDir string, mode Mode) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(baseDir, AttemptMarker(mode)))
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "target="); ok {
+			return strings.TrimSpace(v), true
+		}
+	}
+	return "", false
+}
+
+// RemoveAttempt deletes an attempt marker. A missing marker is not
+// an error.
+func RemoveAttempt(baseDir string, mode Mode) error {
+	err := os.Remove(filepath.Join(baseDir, AttemptMarker(mode)))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// ReadInstalledCommit returns the commit in .installed-commit
+// ("", false when absent).
+func ReadInstalledCommit(baseDir string) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(baseDir, ".installed-commit"))
+	if err != nil {
+		return "", false
+	}
+	commit := strings.TrimSpace(string(data))
+	if commit == "" {
+		return "", false
+	}
+	return commit, true
+}
+
+// WriteInstalledCommit publishes the installed commit atomically
+// (temp file + rename), exactly as the bootstrap does after a
+// successful install/upgrade. It must only be called on success: a
+// resolved checkout is not a successful deployment.
+func WriteInstalledCommit(baseDir, commit string) error {
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(baseDir, ".installed-commit"),
+		[]byte(commit+"\n"), 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+// ValidateSourceDir ports the bootstrap's source-path guards: the
+// path must be absolute, contain no traversal or "." components, not
+// be a symlink (real path must equal the nominal path), not equal
+// the runtime dir, and not nest inside (or contain) it. Ancestor
+// directories must be owned by the current user and not writable by
+// others (sticky directories such as /tmp are allowed for ancestors
+// above the immediate parent).
+func ValidateSourceDir(sourceDir, runtimeDir string) error {
+	if !filepath.IsAbs(sourceDir) {
+		return fmt.Errorf("source path must be absolute: %q", sourceDir)
+	}
+	clean := filepath.Clean(sourceDir)
+	if clean != sourceDir {
+		return fmt.Errorf("source path must not contain traversal or . components: %q", sourceDir)
+	}
+	real, err := filepath.EvalSymlinks(sourceDir)
+	if err == nil && real != clean {
+		return fmt.Errorf("source path must not contain symlinks: %q resolves to %q", sourceDir, real)
+	}
+	runtimeReal, err := filepath.EvalSymlinks(runtimeDir)
+	if err != nil {
+		runtimeReal = filepath.Clean(runtimeDir)
+	}
+	sourceReal := clean
+	if err == nil {
+		sourceReal = real
+	}
+	if sourceReal == runtimeReal ||
+		strings.HasPrefix(sourceReal, runtimeReal+string(os.PathSeparator)) ||
+		strings.HasPrefix(runtimeReal, sourceReal+string(os.PathSeparator)) {
+		return fmt.Errorf("source and runtime directories must be separate: %q vs %q", sourceDir, runtimeDir)
+	}
+	return checkSourceParents(sourceDir)
+}
+
+func checkSourceParents(sourceDir string) error {
+	euid := os.Geteuid()
+	parent := filepath.Dir(sourceDir)
+	check := parent
+	for check != "/" && check != "." && check != "" {
+		info, err := os.Stat(check)
+		if err != nil {
+			// A missing ancestor is created later by mkdir -p; only
+			// existing directories are guarded, as in the shell.
+			check = filepath.Dir(check)
+			continue
+		}
+		var owner uint32
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			owner = st.Uid
+		}
+		perm := info.Mode().Perm()
+		if int(owner) != euid {
+			return fmt.Errorf("source parent must be root-owned: %s", check)
+		}
+		groupOtherWritable := perm&0o022 != 0
+		sticky := perm&0o1000 != 0
+		if groupOtherWritable && (check == parent || !sticky) {
+			return fmt.Errorf("source parent must not be writable by other users: %s", check)
+		}
+		check = filepath.Dir(check)
+	}
+	return nil
+}
+
+// GitRunner is the git surface bootstrap needs. The production
+// implementation shells out to git; tests inject a fake that writes
+// canned checkouts without touching the network.
+type GitRunner interface {
+	// ResolveMain resolves refs/heads/main on the remote (git
+	// ls-remote) to a 40-hex commit.
+	ResolveMain(ctx context.Context, repoURL string) (string, error)
+	// CloneNoCheckout clones --no-checkout into dest.
+	CloneNoCheckout(ctx context.Context, repoURL, dest string) error
+	// Fetch fetches commit into an existing checkout.
+	Fetch(ctx context.Context, dir, repoURL, commit string) error
+	// Checkout detaches HEAD at commit in dir.
+	Checkout(ctx context.Context, dir, commit string) error
+	// RevParseHEAD returns `git rev-parse HEAD` in dir.
+	RevParseHEAD(ctx context.Context, dir string) (string, error)
+	// StatusPorcelain returns `git status --porcelain
+	// --untracked-files=all --ignored` in dir ("" means clean).
+	StatusPorcelain(ctx context.Context, dir string) (string, error)
+}
+
+// RealGitRunner shells out to the git binary.
+type RealGitRunner struct{}
+
+func (RealGitRunner) run(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "),
+			err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (g RealGitRunner) ResolveMain(ctx context.Context, repoURL string) (string, error) {
+	out, err := g.run(ctx, "", "ls-remote", repoURL, "refs/heads/"+RepoBranch)
+	if err != nil {
+		return "", fmt.Errorf("unable to resolve main from GitHub: %w", err)
+	}
+	fields := strings.Fields(out)
+	if len(fields) == 0 {
+		return "", fmt.Errorf("unable to resolve main from GitHub: empty ls-remote output")
+	}
+	return ResolveCommit(fields[0])
+}
+
+func (g RealGitRunner) CloneNoCheckout(ctx context.Context, repoURL, dest string) error {
+	_, err := g.run(ctx, "", "clone", "--no-checkout", repoURL, dest)
+	return err
+}
+
+func (g RealGitRunner) Fetch(ctx context.Context, dir, repoURL, commit string) error {
+	_, err := g.run(ctx, dir, "fetch", repoURL, commit, "--quiet")
+	return err
+}
+
+func (g RealGitRunner) Checkout(ctx context.Context, dir, commit string) error {
+	_, err := g.run(ctx, dir, "checkout", "--quiet", "--detach", commit)
+	return err
+}
+
+func (g RealGitRunner) RevParseHEAD(ctx context.Context, dir string) (string, error) {
+	return g.run(ctx, dir, "rev-parse", "HEAD")
+}
+
+func (g RealGitRunner) StatusPorcelain(ctx context.Context, dir string) (string, error) {
+	return g.run(ctx, dir, "status", "--porcelain", "--untracked-files=all", "--ignored")
+}
+
+// PrepareSource stages a clean checkout of commit and publishes it
+// at sourceDir, mirroring stage_source / replace_source_atomically:
+//
+//   - an existing clean git checkout is fetched and checked out
+//     in place (no staging, no archive);
+//   - a dirty checkout, a non-git tree, or a missing tree is
+//     replaced: the new tree is cloned + checked out + verified in a
+//     staging directory first, the old tree is archived under
+//     <source>.backup-<timestamp>/source (never deleted), and only
+//     then is the staging tree renamed into place.
+//
+// The existing source is never touched until clone, checkout and
+// commit verification have all succeeded.
+func PrepareSource(ctx context.Context, git GitRunner, sourceDir, commit string) error {
+	commit, err := ResolveCommit(commit)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(sourceDir, ".git")); err == nil {
+		status, err := git.StatusPorcelain(ctx, sourceDir)
+		if err != nil {
+			return fmt.Errorf("check source status: %w", err)
+		}
+		if strings.TrimSpace(status) == "" {
+			if err := git.Fetch(ctx, sourceDir, RepoURL, commit); err != nil {
+				return fmt.Errorf("fetch source: %w", err)
+			}
+			if err := git.Checkout(ctx, sourceDir, commit); err != nil {
+				return fmt.Errorf("checkout source: %w", err)
+			}
+			return verifySourceHEAD(ctx, git, sourceDir, commit)
+		}
+		// Dirty checkout: stage a clean tree and archive the old one.
+		stage, err := stageSource(ctx, git, sourceDir, commit)
+		if err != nil {
+			return err
+		}
+		return replaceSourceAtomically(stage, sourceDir)
+	}
+	if _, err := os.Stat(sourceDir); err == nil {
+		// Plain non-git tree: same treatment as a dirty checkout.
+		stage, err := stageSource(ctx, git, sourceDir, commit)
+		if err != nil {
+			return err
+		}
+		return replaceSourceAtomically(stage, sourceDir)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	stage, err := stageSource(ctx, git, sourceDir, commit)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(sourceDir), 0o755); err != nil {
+		os.RemoveAll(stage)
+		return err
+	}
+	if err := os.Rename(stage, sourceDir); err != nil {
+		os.RemoveAll(stage)
+		return fmt.Errorf("publish source checkout: %w", err)
+	}
+	return verifySourceHEAD(ctx, git, sourceDir, commit)
+}
+
+func stageSource(ctx context.Context, git GitRunner, sourceDir, commit string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(sourceDir), 0o755); err != nil {
+		return "", err
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(sourceDir), filepath.Base(sourceDir)+".staging.*")
+	if err != nil {
+		return "", err
+	}
+	// MkdirTemp created the directory; clone needs a non-existent
+	// target, so remove it first.
+	if err := os.Remove(stage); err != nil {
+		return "", err
+	}
+	if err := git.CloneNoCheckout(ctx, RepoURL, stage); err != nil {
+		os.RemoveAll(stage)
+		return "", fmt.Errorf("unable to prepare a clean source checkout; existing source was preserved: %w", err)
+	}
+	if err := git.Checkout(ctx, stage, commit); err != nil {
+		os.RemoveAll(stage)
+		return "", fmt.Errorf("unable to prepare a clean source checkout; existing source was preserved: %w", err)
+	}
+	head, err := git.RevParseHEAD(ctx, stage)
+	if err != nil || strings.ToLower(strings.TrimSpace(head)) != commit {
+		os.RemoveAll(stage)
+		return "", fmt.Errorf("unable to prepare a clean source checkout; existing source was preserved: commit verification failed")
+	}
+	return stage, nil
+}
+
+func replaceSourceAtomically(stage, sourceDir string) error {
+	backup, err := os.MkdirTemp(filepath.Dir(sourceDir),
+		filepath.Base(sourceDir)+".backup-"+time.Now().UTC().Format("20060102T150405Z")+".*")
+	if err != nil {
+		return fmt.Errorf("unable to reserve source backup; old source unchanged; prepared checkout: %s: %w", stage, err)
+	}
+	// MkdirTemp created the container; move the old tree inside it.
+	if err := os.Rename(sourceDir, filepath.Join(backup, "source")); err != nil {
+		return fmt.Errorf("unable to archive existing source; old source unchanged; prepared checkout: %s: %w", stage, err)
+	}
+	if err := os.Rename(stage, sourceDir); err != nil {
+		return fmt.Errorf("unable to publish clean source; old source preserved at %s/source; prepared checkout: %s: %w", backup, stage, err)
+	}
+	return nil
+}
+
+func verifySourceHEAD(ctx context.Context, git GitRunner, sourceDir, commit string) error {
+	head, err := git.RevParseHEAD(ctx, sourceDir)
+	if err != nil {
+		return fmt.Errorf("commit verification failed: %w", err)
+	}
+	if strings.ToLower(strings.TrimSpace(head)) != commit {
+		return fmt.Errorf("commit verification failed: HEAD is %s, want %s", head, commit)
+	}
+	return nil
+}
