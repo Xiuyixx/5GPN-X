@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -289,13 +290,23 @@ func (ins *Installer) configureDNS(opts dns.UpstreamOptions) (dns.UpstreamResult
 // New builds an Installer for env and paths, wiring the production
 // service / cert / host managers. Callers that need fakes replace
 // the exported manager fields after New returns.
+//
+// TTY is detected from the process stdin (a character device means
+// a terminal): it gates the interactive retry loops (domain,
+// swap). Callers that redirect stdin must set TTY explicitly —
+// New can only see the process stdin, not a later Stdin override.
 func New(env Env, paths Paths) *Installer {
 	paths = paths.WithDefaults()
 	svcCfg := service.Config{BaseDir: paths.BaseDir, SystemdDir: paths.SystemdDir}.WithDefaults()
+	tty := false
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+		tty = true
+	}
 	return &Installer{
 		Env:           env,
 		Paths:         paths,
 		Commit:        env.Commit,
+		TTY:           tty,
 		Services:      service.NewManager(svcCfg, nil),
 		ServiceConfig: svcCfg,
 		Cert: cert.New(cert.Config{
@@ -335,7 +346,12 @@ func (ins *Installer) Install(ctx context.Context) error {
 	if _, err := logx.InitInstallLogAt(ins.Paths.LogPath, now()); err != nil {
 		return err
 	}
-	if err := ins.Env.Validate(); err != nil {
+	// Only the static options are validated up front. DOMAIN is
+	// NOT checked here: collectParams (step 1) prompts for it on a
+	// terminal, and an early DOMAIN check made that prompt
+	// unreachable — a fresh install without DOMAIN died before it
+	// could ask. DOMAIN is enforced after collectParams below.
+	if err := ins.Env.ValidateOptions(); err != nil {
 		return err
 	}
 	target, err := ins.resolveTargetCommit(ctx)
@@ -358,6 +374,14 @@ func (ins *Installer) Install(ctx context.Context) error {
 		return ins.collectParams(ctx)
 	}); err != nil {
 		return ins.stageFailed("收集参数", err)
+	}
+	// DOMAIN is enforced here, after the prompt loop has had its
+	// chance to fill it in. A non-interactive run without DOMAIN
+	// fails with the same clear error Validate used to give — the
+	// prompt fails fast on EOF (see promptDomainLoop) instead of
+	// reaching this, but the check guards the invariant either way.
+	if err := ins.Env.ValidateDomain(); err != nil {
+		return err
 	}
 	if err := r.RunStep("安装系统依赖", func(w io.Writer) error {
 		return ins.StageDependencies(ctx, w)
@@ -740,11 +764,19 @@ func goVersionAtLeast(out, want string) bool {
 // promptDomainLoop ports main_install's domain loop: prompt when
 // DOMAIN is unset, validate DNS, and (only on a terminal) retry with
 // a new domain on failure.
+//
+// On EOF (stdin closed — e.g. the installer was piped in without a
+// domain and there is no terminal to ask on) the prompt fails fast
+// with the clear DOMAIN-required error instead of spinning: the
+// line scanner returns io.EOF and the loop does not retry it.
 func (ins *Installer) promptDomainLoop(ctx context.Context) error {
 	for {
 		if ins.Env.Domain == "" {
 			domain, err := cert.PromptDomain(ctx, ins.stdin(), ins.stdout())
 			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return errors.New("DOMAIN is required: set the DOMAIN environment variable to your fully-qualified domain")
+				}
 				return err
 			}
 			ins.Env.Domain = domain
@@ -853,6 +885,12 @@ func (ins *Installer) installNodesAndConfig(ctx context.Context, w io.Writer) er
 
 // installExitsAndProfile lays out the exit tree and (fresh install
 // only) regenerates the iOS profile from the domain + public IP.
+// A PGW_NODE landing-node URI given at install time is added as
+// the "node1" exit (best effort: a bad link only warns — the
+// install must not die over it, the node can be added later in the
+// Bot). The store is the disk truth, so the file is enough for the
+// gateway and the Bot to see the exit; it is not made the default
+// (the default stays local until the user switches in the Bot).
 func (ins *Installer) installExitsAndProfile(ctx context.Context) error {
 	exits := manage.NewExitStore(manage.ExitPaths{
 		ExitsDir:       ins.Paths.ExitsDir,
@@ -866,6 +904,13 @@ func (ins *Installer) installExitsAndProfile(ctx context.Context) error {
 	}
 	if ins.reuseConfig {
 		return nil
+	}
+	if ins.Env.NodeURI != "" {
+		if _, err := exits.AddExitURI("node1", ins.Env.NodeURI); err != nil {
+			ins.log().Warn(fmt.Sprintf("落地节点添加失败（%v），已跳过；装完后可在 Bot 里添加", err))
+		} else {
+			ins.log().Info("落地节点已添加为出口 node1（默认出口仍为本机直出，可在 Bot 里切换）")
+		}
 	}
 	return ins.installIOSProfile(ctx)
 }
