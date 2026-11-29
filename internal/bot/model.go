@@ -230,7 +230,7 @@ func BackKB(target string) Screen {
 }
 
 // versionString is the running version shown in the update screen
-// ("1.2.2", no leading v).
+// ("1.2.3", no leading v).
 func versionString() string { return version.Version }
 
 func CancelKB(section string) Screen {
