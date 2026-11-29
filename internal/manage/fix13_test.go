@@ -57,6 +57,9 @@ func TestFix13ManagerDoTTakeoverAgreement(t *testing.T) {
 		s.DefaultPath = ""
 		s.LockFile = filepath.Join(dir, "routing.lock")
 		s.CurrentExit = ""
+		// The builtin remote RULE-SET in DefaultRulesText must
+		// resolve offline, or SetRules fails on the fetch.
+		s.Client = fakeRulesetClient()
 		return s
 	}
 	gw.SetRulesStore(newStore())
@@ -162,6 +165,9 @@ func TestFix13CountersMatchLoadedPolicy(t *testing.T) {
 		s.DefaultPath = ""
 		s.LockFile = filepath.Join(dir, "routing.lock")
 		s.CurrentExit = ""
+		// The builtin remote RULE-SET in DefaultRulesText must
+		// resolve offline, or SetRules fails on the fetch.
+		s.Client = fakeRulesetClient()
 		return s
 	}
 	botStore := newStore()
