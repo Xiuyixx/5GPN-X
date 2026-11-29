@@ -9,8 +9,12 @@
 # install information on the terminal — domain, certificate email,
 # landing-node link, Telegram Bot token and admin IDs — reading from
 # /dev/tty so it works even when piped in via `curl | bash` (stdin
-# is the script itself). Anything already set in the environment
-# is used as-is and not asked again.
+# is the script itself). Each question is a block on its own lines
+# (step header, explanation, `>` marker), printed on stderr, so
+# the prompt text and the typed input never share a line; the token
+# is silenced with stty and never shown, every answer is confirmed,
+# and a summary is shown before the install starts. Anything
+# already set in the environment is used as-is and not asked again.
 #
 # Unattended (no prompts), pass the values on the sudo command line:
 #
@@ -81,35 +85,107 @@ download() {
 	fi
 }
 
-# ask <var> <prompt> [default] [silent]
-#   $1 variable name, $2 prompt text, $3 default value ("" = none),
-#   $4 "silent" to read without echo (for secrets).
-# Precedence: environment variable > non-interactive default >
-# interactive read from /dev/tty. Prints the value on stdout.
-# Reading from /dev/tty (not stdin) is what makes this work when
-# the script is piped in via `curl | bash`: stdin is the script
-# itself, the terminal is /dev/tty. (5gpn-next ask().)
-ask() {
-	local __var=$1 __prompt=$2 __default=${3:-} __silent=${4:-} __val
-	__val="${!__var:-}"
-	if [ -n "$__val" ]; then
-		printf '%s' "$__val"
+# --- Interactive prompts (block style) -------------------------------------
+# Every question is a block on the terminal, never an inline prompt
+# printed by the read builtin: a blank line, a step header, the
+# question and a short explanation on their own lines, then a `>`
+# marker on its own line. The prompt text and the typed input never
+# share a line, so on a small phone screen it is always clear where
+# you are and what to type. All prompt output goes to stderr (the
+# terminal even when piped); only the collected value is printed on
+# stdout, so it can be captured with $(...). Secrets are silenced
+# with stty, not with the read builtin's silent flag: echo is
+# disabled before the read and restored after, and the EXIT trap
+# restores it on every exit path.
+
+# restore_echo: re-enable terminal echo (used while reading the Bot
+# token). Installed on EXIT so a Ctrl+C or error during the silent
+# read never leaves the terminal without echo.
+restore_echo() {
+	tty_stty echo
+}
+
+# tty_stty <args>: run stty on /dev/tty, silently doing nothing when
+# there is no terminal. The subshell keeps a failed /dev/tty open
+# from ever printing an error: the redirect is attempted only after
+# stderr is already /dev/null inside the subshell. (A plain
+# `stty ... </dev/tty 2>/dev/null` does NOT suppress it — the open
+# fails before the 2>/dev/null takes effect.)
+tty_stty() {
+	( stty "$@" </dev/tty ) 2>/dev/null || true
+}
+trap restore_echo EXIT
+
+# prompt_block <step> <total> <title> <detail>
+#   Prints one question block on the terminal (stderr).
+prompt_block() {
+	local step="$1" total="$2" title="$3" detail="$4"
+	printf '\n[%s/%s] %s\n' "$step" "$total" "$title" >&2
+	printf '  %s\n' "$detail" >&2
+	printf '>\n' >&2
+}
+
+# read_line [silent]
+#   Reads one line from /dev/tty (plain read, no -p). With "silent",
+#   terminal echo is disabled with stty (not the read builtin's
+#   silent flag) and restored afterwards; echo is also restored by
+#   the EXIT trap. Prints the value on stdout.
+read_line() {
+	local val=""
+	if [ "${1:-}" = "silent" ]; then
+		tty_stty -echo
+		read -r val </dev/tty || true
+		tty_stty echo
+		printf '\n' >&2
+	else
+		read -r val </dev/tty || true
+	fi
+	printf '%s' "$val"
+}
+
+# confirm_line <title> <value> [empty_note] [silent]
+#   Prints the confirmation for one answer (stderr). A secret is
+#   never shown — only "已填写（已隐藏）". An empty optional answer
+#   is confirmed explicitly as "未填" so the user sees what was
+#   skipped.
+confirm_line() {
+	local title="$1" value="$2" empty_note="${3:-}" silent="${4:-}"
+	if [ -n "$value" ]; then
+		if [ "$silent" = "silent" ]; then
+			printf '✓ %s：已填写（已隐藏）\n' "$title" >&2
+		else
+			printf '✓ %s：%s\n' "$title" "$value" >&2
+		fi
+	elif [ -n "$empty_note" ]; then
+		printf '✓ %s：未填（%s）\n' "$title" "$empty_note" >&2
+	else
+		printf '✓ %s：未填\n' "$title" >&2
+	fi
+}
+
+# ask_block <step> <total> <var> <title> <detail> [default] [silent] [empty_note]
+#   Asks one question as a block and prints the value on stdout.
+#   Precedence: environment variable > non-interactive default >
+#   interactive read from /dev/tty. An environment value is used
+#   as-is and only confirmed, never re-asked.
+ask_block() {
+	local step="$1" total="$2" var="$3" title="$4" detail="$5"
+	local default="${6:-}" silent="${7:-}" empty_note="${8:-}" val
+	val="${!var:-}"
+	if [ -n "$val" ]; then
+		confirm_line "$title" "$val" "" "$silent"
+		printf '%s' "$val"
 		return 0
 	fi
 	if [ "$NONINTERACTIVE" = "1" ]; then
-		printf '%s' "$__default"
+		confirm_line "$title" "$default" "$empty_note" "$silent"
+		printf '%s' "$default"
 		return 0
 	fi
-	if [ -n "$__default" ]; then
-		__prompt="$__prompt [$__default]"
-	fi
-	if [ "$__silent" = "silent" ]; then
-		read -r -s -p "  $__prompt: " __val </dev/tty || true
-		printf '\n' >&2
-	else
-		read -r -p "  $__prompt: " __val </dev/tty || true
-	fi
-	printf '%s' "${__val:-$__default}"
+	prompt_block "$step" "$total" "$title" "$detail"
+	val="$(read_line "$silent")"
+	confirm_line "$title" "${val:-$default}" "$empty_note" "$silent"
+	printf '%s' "${val:-$default}"
 }
 
 # --- Preconditions --------------------------------------------------------
@@ -139,10 +215,15 @@ fi
 # Non-interactive when FGPN_NONINTERACTIVE=1, or when there is no
 # terminal to prompt on (/dev/tty cannot be opened). A piped
 # `curl | bash` run still has a terminal, so it stays interactive.
+# NOTE: never probe /dev/tty with an exec redirect (opening it on
+# a numbered fd in this shell and silencing the error): exec with
+# no command applies its redirections to this shell, so that would
+# redirect stderr to /dev/null for the rest of the script and
+# swallow every prompt. The probe below runs in a subshell, so it
+# cannot touch this shell's fds at all.
 if [ "${FGPN_NONINTERACTIVE:-0}" = "1" ]; then
 	NONINTERACTIVE=1
-elif exec 9</dev/tty 2>/dev/null; then
-	exec 9<&-
+elif ( exec </dev/tty ) 2>/dev/null; then
 	NONINTERACTIVE=0
 else
 	NONINTERACTIVE=1
@@ -153,26 +234,31 @@ fi
 # only the environment is used. Collected here (reading /dev/tty),
 # not in the installer: the installer's stdin is this script when
 # piped in, so it could never prompt.
-info "安装信息（可留空的项会注明；Ctrl+C 随时退出）"
+info "5GPN-X 一键安装：下面逐项问你 5 个安装信息（可留空的项会注明；Ctrl+C 随时退出）"
 
 # DOMAIN is required. Re-prompt until a plausible domain is entered
 # (the installer re-validates it against DNS afterwards). A bad
 # environment value is cleared so the next round prompts instead
-# of returning the same bad value forever.
+# of returning the same bad value forever. The confirmation is
+# printed only once a valid domain is accepted, so an invalid
+# entry is never confirmed as if it were good.
 while :; do
-	DOMAIN="$(ask DOMAIN "网关域名（需已 A 记录指向本机）")"
-	if [ -z "$DOMAIN" ]; then
+	if [ -z "${DOMAIN:-}" ]; then
 		if [ "$NONINTERACTIVE" = "1" ]; then
 			die "DOMAIN is not set; run interactively or re-run with DOMAIN set, e.g.: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo DOMAIN=dns.example.com bash"
 		fi
-		info "域名不能为空，请重新输入。"
-		continue
+		prompt_block 1 5 "网关域名" "需已 A 记录指向本机（必填）"
+		DOMAIN="$(read_line)"
+		if [ -z "$DOMAIN" ]; then
+			printf '域名不能为空，请重新输入。\n' >&2
+			continue
+		fi
 	fi
 	if ! printf '%s' "$DOMAIN" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?)+$'; then
 		if [ "$NONINTERACTIVE" = "1" ]; then
 			die "DOMAIN '$DOMAIN' 不是有效的完整域名（如 dns.example.com）"
 		fi
-		info "无效域名，请输入形如 dns.example.com 的完整域名。"
+		printf '无效域名，请输入形如 dns.example.com 的完整域名。\n' >&2
 		DOMAIN=""
 		continue
 	fi
@@ -180,6 +266,7 @@ while :; do
 done
 # Lowercase, like the installer does.
 DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
+confirm_line "域名" "$DOMAIN"
 
 # Domain pre-flight (5gpn-next style): it must resolve, and ideally
 # to this machine. The installer re-validates it; this is only an
@@ -199,11 +286,14 @@ if [ "$LOOKUP_TRIED" = "1" ] && [ -z "$RESOLVED" ]; then
 fi
 if [ -n "$RESOLVED" ]; then
 	if [ -n "$PUBIP" ] && [ "$RESOLVED" != "$PUBIP" ]; then
-		info "警告：域名解析到 $RESOLVED，与本机公网 IP $PUBIP 不一致（Cloudflare 须关闭橙云代理，证书签发需要）"
 		if [ "$NONINTERACTIVE" = "1" ]; then
-			info "非交互模式，继续安装（安装器会再次验证域名解析）"
+			info "警告：域名解析到 $RESOLVED，与本机公网 IP $PUBIP 不一致（Cloudflare 须关闭橙云代理，证书签发需要）；非交互模式，继续安装（安装器会再次验证域名解析）"
 		else
-			printf '  仍要继续？[y/N]: ' >&2
+			printf '\n域名解析警告\n' >&2
+			printf '  域名 %s 解析到 %s，与本机公网 IP %s 不一致\n' "$DOMAIN" "$RESOLVED" "$PUBIP" >&2
+			printf '  （Cloudflare 须关闭橙云代理，证书签发需要）\n' >&2
+			printf '  仍要继续？[y/N]\n' >&2
+			printf '>\n' >&2
 			read -r yn </dev/tty || true
 			case "${yn:-N}" in
 				y|Y) ;;
@@ -217,28 +307,86 @@ else
 	info "本机无 getent/dig，跳过域名解析预检；安装器会再次验证"
 fi
 
-EMAIL="$(ask EMAIL "证书邮箱（可留空，用于接收证书到期提醒）")"
+EMAIL="$(ask_block 2 5 EMAIL "证书邮箱" "用于接收证书到期提醒（可留空）" "" "" "将用 admin@$DOMAIN")"
 
-PGW_NODE="$(ask PGW_NODE "落地节点链接（可留空，装完后也可在 Bot 里添加）")"
+PGW_NODE="$(ask_block 3 5 PGW_NODE "落地节点链接" "装完后将添加为 node1 出口（可留空，装完后也可在 Bot 里添加）" "" "" "")"
 
-# The Bot token is a secret: read it silently (no echo) and never
-# print it — only a masked confirmation.
-TG_BOT_TOKEN="$(ask TG_BOT_TOKEN "Telegram Bot Token（可留空跳过，装完后也可在 Bot 里配置）" "" silent)"
+# The Bot token is a secret: read it silently (stty, never echoed)
+# and never print it — only a masked confirmation.
+TG_BOT_TOKEN="$(ask_block 4 5 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过；输入时不显示）" "" "silent" "将跳过 Bot 配置")"
+
+# The admin ID is the Bot's allow-list: without it the Bot answers
+# nobody. If a token was given but the ID is empty, do not silently
+# drop the token — re-prompt with the explanation, then ask
+# explicitly whether to skip the Bot (default No: a bare Enter goes
+# back to asking for the ID). Only a clear `y` discards the token.
 TG_ADMIN_IDS=""
 if [ -n "$TG_BOT_TOKEN" ]; then
-	info "Bot Token 已填写（已隐藏显示）"
-	TG_ADMIN_IDS="$(ask TG_ADMIN_IDS "你的 Telegram 数字 ID（多个用英文逗号分隔）")"
-	if [ -z "$TG_ADMIN_IDS" ]; then
-		info "未填写管理员 ID，Bot 不会响应任何人，已跳过 Bot 配置"
-		TG_BOT_TOKEN=""
+	if [ "$NONINTERACTIVE" = "1" ]; then
+		TG_ADMIN_IDS="$(ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "你的 Telegram 数字 ID（不是用户名）" "" "" "")"
+		if [ -z "$TG_ADMIN_IDS" ]; then
+			info "未填写管理员 ID，Bot 不会响应任何人，已跳过 Bot 配置"
+			TG_BOT_TOKEN=""
+		fi
+	else
+		ADMIN_DETAIL="你的 Telegram 数字 ID（不是用户名）。获取方法：给 @userinfobot 发 /id，或问 @getmyid_bot"
+		ADMIN_EXPLAINED=0
+		while :; do
+			TG_ADMIN_IDS="$(ask_block 5 5 TG_ADMIN_IDS "Telegram 管理员 ID" "$ADMIN_DETAIL")"
+			[ -n "$TG_ADMIN_IDS" ] && break
+			if [ "$ADMIN_EXPLAINED" = "0" ]; then
+				ADMIN_DETAIL="没有管理员 ID，Bot 不会响应任何人。请填写你的 Telegram 数字 ID（给 @userinfobot 发 /id 获取）"
+				ADMIN_EXPLAINED=1
+				continue
+			fi
+			printf '\n确认跳过 Bot 配置\n' >&2
+			printf '  已填写 Bot Token，但没有管理员 ID，Bot 将无法使用。\n' >&2
+			printf '  确认丢弃 Token 并跳过 Bot 配置？[y/N]\n' >&2
+			printf '>\n' >&2
+			read -r yn </dev/tty || true
+			case "${yn:-N}" in
+				y|Y)
+					info "已跳过 Bot 配置（Bot Token 已丢弃）"
+					TG_BOT_TOKEN=""
+					TG_ADMIN_IDS=""
+					break
+					;;
+			esac
+		done
 	fi
+fi
+
+# --- Summary: show everything collected, then one Enter to start. -----
+if [ "$NONINTERACTIVE" = "0" ]; then
+	printf '\n================ 安装信息确认 ================\n' >&2
+	printf '  域名：%s\n' "$DOMAIN" >&2
+	if [ -n "$EMAIL" ]; then
+		printf '  证书邮箱：%s\n' "$EMAIL" >&2
+	else
+		printf '  证书邮箱：未填（将用 admin@%s）\n' "$DOMAIN" >&2
+	fi
+	if [ -n "$PGW_NODE" ]; then
+		printf '  落地节点：%s\n' "$PGW_NODE" >&2
+	else
+		printf '  落地节点：未填\n' >&2
+	fi
+	if [ -n "$TG_BOT_TOKEN" ]; then
+		printf '  Bot Token：已填写（已隐藏）\n' >&2
+		printf '  管理员 ID：%s\n' "$TG_ADMIN_IDS" >&2
+	else
+		printf '  Bot：未配置\n' >&2
+	fi
+	printf '==============================================\n' >&2
+	printf '按回车开始安装，Ctrl+C 取消\n' >&2
+	printf '>\n' >&2
+	read -r _confirm </dev/tty || true
 fi
 
 WORK="$(mktemp -d /tmp/5gpn-install-XXXXXX)"
 cleanup() {
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap 'cleanup; restore_echo' EXIT
 
 # --- Source tree ----------------------------------------------------------
 # The installer builds 5gpn-go (and re-builds 5gpn-ctl) from the
