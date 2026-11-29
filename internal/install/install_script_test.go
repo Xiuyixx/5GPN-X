@@ -169,10 +169,20 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 		}
 		prev = i
 	}
-	// The domain is read with a plain read and confirmed only once
-	// a valid domain is accepted.
-	if !strings.Contains(script, `DOMAIN="$(read_line)"`) {
-		t.Fatal("install.sh must read the domain with a plain read from /dev/tty")
+	// The domain is read with a plain read in the main shell and the
+	// value taken from READ_LINE_VALUE — never `$(read_line)`: a
+	// read from /dev/tty inside a command substitution subshell
+	// never returns under sudo's use_pty on the CI runner (CI
+	// #696/#698/#700/#702 — a direct read works, a $(read_line)
+	// blocks forever). The same holds for ask_block.
+	if strings.Contains(script, "$(read_line)") {
+		t.Fatal("install.sh must not read from /dev/tty inside $(...); call read_line as a statement and use READ_LINE_VALUE")
+	}
+	if strings.Contains(script, "$(ask_block") {
+		t.Fatal("install.sh must not call ask_block inside $(...); call it as a statement and use ASK_BLOCK_VALUE")
+	}
+	if !strings.Contains(script, `DOMAIN="$READ_LINE_VALUE"`) {
+		t.Fatal("install.sh must take the domain from READ_LINE_VALUE after a plain read_line call")
 	}
 	if !strings.Contains(script, `confirm_line "域名" "$DOMAIN"`) {
 		t.Fatal("install.sh must confirm the domain once it is accepted")
@@ -327,34 +337,4 @@ func TestPtyReadFromTtyMinimal(t *testing.T) {
 		t.Fatalf("pty minimal test failed: %v\n%s", err, out)
 	}
 	t.Logf("pty minimal test passed:\n%s", out)
-}
-
-// TestPtyReadFromTtyMinimal2 isolates the next suspect after the first
-// minimal test passed on CI (#700): the exact domain-loop shape —
-// read_line as a function called in command substitution, prompt_block
-// before it, confirm_line after it, and the trap + stty helpers.
-// If this fails on CI while the first minimal test passes, the stall
-// is in the function / $(...) / trap / confirm_line shape.
-func TestPtyReadFromTtyMinimal2(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("pty minimal2 test needs Linux /dev/ptmx")
-	}
-	py, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("pty minimal2 test needs python3")
-	}
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	minTest := filepath.Join(root, "internal", "install", "testdata", "pty_minimal2_test.py")
-	cmd := exec.Command(py, minTest)
-	out, err := cmd.CombinedOutput()
-	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 42 {
-		t.Skipf("pty minimal2 test skipped: %s", strings.TrimSpace(string(out)))
-	}
-	if err != nil {
-		t.Fatalf("pty minimal2 test failed: %v\n%s", err, out)
-	}
-	t.Logf("pty minimal2 test passed:\n%s", out)
 }
