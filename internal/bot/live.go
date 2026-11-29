@@ -1083,9 +1083,10 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 		// MonitorSettings / SetMonitorAlerts). The monitor
 		// lives in the gateway process; in the Bot process
 		// there is none wired, so edits are persisted into
-		// the shared config file (P7) and the gateway
-		// applies them on its next SIGHUP reload. Settings
-		// shown here are the persisted values, not defaults.
+		// the shared config file (P7) and the Bot signals
+		// the gateway to reload right after writing, so the
+		// change takes effect immediately. Settings shown
+		// here are the persisted values, not defaults.
 		MonitorSettings: func(ctx context.Context) string {
 			if m == nil {
 				return "❌ <b>健康监控设置失败</b>\n出口管理器未配置。"
@@ -1115,8 +1116,19 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			if err := m.SetMonitorAlerts(after, cooldownMin, disabled); err != nil {
 				return "❌ <b>健康监控设置失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
 			}
+			// The gateway is a separate process sharing only the
+			// config file; without a reload the new alert policy
+			// sits in the file and the live monitor keeps alerting
+			// with the old settings — the "I turned alerts off but
+			// they keep coming" bug. Same discipline as fix11's
+			// exit switch and fix12's app set: signal the gateway
+			// after writing, so the change takes effect now.
+			result := "✅ <b>健康监控设置已更新</b>（已写入配置并通知网关重载）\n\n"
+			if err := reloadGateway(ctx); err != nil {
+				result += "⚠️ 设置已保存，但网关重载失败（" + html.EscapeString(Reason(err.Error(), 4)) + "），告警设置尚未生效，请稍后重试。\n\n"
+			}
 			a, c, d := m.MonitorSettings()
-			return "✅ <b>健康监控设置已更新</b>（已写入配置，网关下次热重载后生效）\n\n" + MonitorStateText(a, c, d, true)
+			return result + MonitorStateText(a, c, d, true)
 		},
 
 		IOSURL: func(ctx context.Context) (string, bool) {
