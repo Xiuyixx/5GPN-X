@@ -9,13 +9,18 @@
 - 使用 Ubuntu 20.04+、Debian 11+、RHEL 8+ 或 Fedora 39+。
 - 架构为 `amd64` 或 `arm64`，内存至少 512 MB（推荐 1 GB 以上）。
 - 以 root 运行，并准备公网 IPv4。
-- 将一个域名的 A 记录指向服务器公网 IP；安装脚本会再次验证。
-- 检查端口：公网 TCP 853（DoT）、TCP 80（证书验证），需要时开放 TCP 8111（iOS 描述文件）；指定私网需要 TCP 80/443 和 UDP 443。默认 `FIREWALL_MODE=preserve`，脚本不会接管主机防火墙。
+- 将一个域名的 A 记录指向服务器公网 IP；安装器会再次验证。
+- 检查端口：公网 TCP 853（DoT）、TCP 80（证书验证），需要时开放 TCP 8111（iOS 描述文件）；指定私网需要 TCP 80/443 和 UDP 443。默认 `FIREWALL_MODE=preserve`，安装器不会接管主机防火墙。
 
 ## 2. 首次安装
 
+把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
+git clone https://github.com/Xiuyixx/5GPN-X.git /opt/5gpn-source
+cd /opt/5gpn-source
+go build -o 5gpn-ctl ./cmd/5gpn-ctl
+sudo ./5gpn-ctl
 ```
 
 按提示输入域名；证书邮箱可通过 `EMAIL` 设置。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
@@ -23,21 +28,20 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 无交互环境请预先提供至少 `DOMAIN`（可选 `EMAIL`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | \
-  sudo env DOMAIN=dns.example.com EMAIL=admin@example.com bash
+sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 ```
 
 安装日志写入 `/var/log/5gpn-install.log`。源码默认放在 `/opt/5gpn-source`，运行数据放在 `/opt/5gpn`，两者分开以避免升级覆盖配置。
 
-环境变量必须传给管道右侧的安装进程，不能只写在 `curl` 前面。交互安装从 `/dev/tty` 读取；自动化执行应确保没有交互终端，或预先提供所需设置。
+环境变量必须写在 `sudo env ... ./5gpn-ctl` 中。交互安装从 `/dev/tty` 读取；自动化执行应确保没有交互终端，或预先提供所需设置。
 
 ### 固定到已审核提交（可选）
 
-管道入口默认解析 GitHub `main` 的完整提交；如需固定版本，可设置 `PGW_COMMIT` 为 40 位完整 SHA。自定义源码目录使用 `PGW_SRC_DIR`，必须是独立、非符号链接且父目录不可被普通用户写入的路径。
+安装器默认解析 GitHub `main` 的完整提交；如需固定版本，可设置 `PGW_COMMIT` 为 40 位完整 SHA。自定义源码目录使用 `PGW_SRC_DIR`，必须是独立、非符号链接且父目录不可被普通用户写入的路径。
 
 ## 3. 升级
 
-重复执行同一条安装命令即可。脚本会自动识别首次安装、旧安装和当前提交：
+重复执行同一条安装命令即可。安装器会自动识别首次安装、旧安装和当前提交：
 
 - 保留域名、DNS、出口、规则、证书和 Bot 状态；不会重新运行首次安装向导。
 - 先在 `/var/backups/5gpn/upgrade.*` 保存 root-only 备份和日志。
@@ -45,9 +49,9 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | \
 - 升级失败会保留 `.install-attempt`、备份和日志；修复问题后重跑即可。
 - 有未提交修改的 Git 源码会先备份；非 Git 源码目录不会被自动覆盖。
 
-完整 Git checkout 中的 `install.sh` 直接使用本地源码，不会自动拉取新提交。手动维护源码时，先自行检出已审核提交，再运行 `sudo ./install.sh --upgrade`；这一方式不经过管道入口的提交标记发布流程。一般用户仍建议重跑上面的管道命令。
+完整 Git checkout 中构建出的 `5gpn-ctl` 直接使用本地源码目录（`PGW_SRC_DIR`，默认 `/opt/5gpn-source`），不会自动拉取新提交。手动维护源码时，先自行检出已审核提交，再运行 `sudo ./5gpn-ctl --upgrade`；这一方式不经过提交标记发布流程。一般用户仍建议重跑上面的安装命令。
 
-`--status`、`--update-rules` 等管理参数会转发给已有的 `/opt/5gpn/bin/5gpn-ctl`，不会误触发安装或升级。
+`--status`、`--update-rules` 等管理参数由 `5gpn-ctl` 本身处理，不会误触发安装或升级。
 
 ### 升级保护与限制
 
@@ -89,15 +93,15 @@ sudo find /var/backups/5gpn -maxdepth 2 -type f -name '*.log' -print
 
 ```bash
 sudo systemctl --failed
-sudo systemctl status mosdns sniproxy wa-shim quic-proxy 5gpn-tgbot
-sudo journalctl -u mosdns -u sniproxy -u wa-shim -u quic-proxy -u 5gpn-tgbot -n 100 --no-pager
+sudo systemctl status 5gpn-go 5gpn-tgbot --no-pager -l
+sudo journalctl -u 5gpn-go -u 5gpn-tgbot -n 100 --no-pager
 ```
 
-服务名称可能因出口配置带有 `5gpn-mihomo@*` 实例；用 `systemctl list-units '5gpn-*'` 查看完整列表。
+服务名称可能因出口配置带有 `5gpn-singbox@*` 实例；用 `systemctl list-units '5gpn-*'` 查看完整列表。
 
 ### 证书签发失败
 
-确认 A 记录已指向本机，且公网可以访问 TCP 80。脚本会在签发或续期时临时调整 sniproxy 和 80 端口规则，完成后恢复。
+确认 A 记录已指向本机，且公网可以访问 TCP 80。网关在 `:80` 直接应答 ACME http-01 挑战，续期不需要停服。
 
 ### DoT 测试
 
@@ -107,15 +111,15 @@ sudo journalctl -u mosdns -u sniproxy -u wa-shim -u quic-proxy -u 5gpn-tgbot -n 
 dig +tls @dns.example.com -p 853 youtube.com
 ```
 
-如果只有部分域名异常，先运行 `--update-rules`；如果所有查询失败，先检查 `mosdns` 状态、853 端口和域名证书。
+如果只有部分域名异常，先运行 `--update-rules`；如果所有查询失败，先检查 `5gpn-go` 状态、853 端口和域名证书。
 
 ## 6. 安全边界
 
 安装会修改系统服务、路由和网络规则，建议在维护窗口操作并保留云厂商控制台。默认不清空主机防火墙；`FIREWALL_MODE=auto` 增量放行所需端口，`FIREWALL_MODE=managed` 才会接管 INPUT 防火墙，使用前请确认 SSH 端口。
 
-mihomo 和 mosdns 默认使用锁定版本及 SHA256 校验。通过 `MIHOMO_VERSION` 或 `MOSDNS_VERSION` 覆盖版本会跳过对应锁定摘要校验，并在安装时警告。
+sing-box 使用锁定版本 `1.14.5` 及 SHA256 校验；mihomo（`1.19.28`）与 mosdns（`5.3.4`）的旧锁定值仅作兼容解析，不再下载或安装。
 
-管道安装意味着信任本仓库 GitHub `main`；固定 SHA 可以复现源码，但不是发布签名认证。首次安装涉及的系统包、网络规则和服务更改不支持跨阶段全量回滚；升级中的局部事务保护也不等于整台主机能原子恢复。
+安装意味着信任本仓库 GitHub `main`；固定 SHA 可以复现源码，但不是发布签名认证。首次安装涉及的系统包、网络规则和服务更改不支持跨阶段全量回滚；升级中的局部事务保护也不等于整台主机能原子恢复。
 
 ### iOS 通知延迟 / 打开应用才收到
 
