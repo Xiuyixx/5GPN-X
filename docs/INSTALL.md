@@ -14,7 +14,23 @@
 
 ## 2. 首次安装
 
-把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
+一键安装（推荐）：单条命令完成安装，不需要事先装 Go。脚本（仓库根目录的 `install.sh`）从 GitHub Release 下载预构建的 `5gpn-ctl` 做启动器并校验 SHA256，再把同版本的源码拉到 `/opt/5gpn-source`，随后由安装器自己装 Go 工具链、从源码构建 `5gpn-go` 并完成安装：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo bash
+```
+
+按提示输入域名；证书邮箱可通过 `EMAIL` 设置。已有证书会复用，没有证书时才申请 Let's Encrypt 证书。
+
+无交互环境请在 `sudo` 后预先提供至少 `DOMAIN`（可选 `EMAIL`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
+```
+
+脚本固定安装 Release `v1.2.1`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
+
+手动安装（备选）：把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
 
 ```bash
 git clone https://github.com/Xiuyixx/5GPN-X.git /opt/5gpn-source
@@ -37,7 +53,7 @@ sudo env DOMAIN=dns.example.com EMAIL=admin@example.com ./5gpn-ctl
 
 ### 固定到已审核提交（可选）
 
-安装器默认解析 GitHub `main` 的完整提交；如需固定版本，可设置 `PGW_COMMIT` 为 40 位完整 SHA。自定义源码目录使用 `PGW_SRC_DIR`，必须是独立、非符号链接且父目录不可被普通用户写入的路径。
+安装器需要 `PGW_COMMIT` 为 40 位完整 SHA 才能确定安装目标（生产 CLI 不接 Git，无法自行解析 `main`）；一键安装脚本会把它设为所装 Release 对应的提交。如需固定到另一版本，可把 `PGW_COMMIT` 设为该提交的完整 SHA。自定义源码目录使用 `PGW_SRC_DIR`，必须是独立、非符号链接且父目录不可被普通用户写入的路径。
 
 ## 3. 升级
 
