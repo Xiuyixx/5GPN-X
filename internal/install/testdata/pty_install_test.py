@@ -6,8 +6,10 @@ fed on stdin through a pipe (like `curl | bash`), stdout/stderr on
 a pty, /dev/tty = the pty via TIOCSCTTY — and asserts on the
 TERMINAL output:
 
-  (a) every step header [1/5]..[5/5] appears,
-  (b) the Bot token string NEVER appears anywhere on the terminal,
+  (a) every step header [1/4]..[4/4] appears,
+  (b) the Bot token IS echoed as typed (input is visible, so a typo
+      can be spotted) but NEVER appears in a confirmation or
+      summary line — those show only "已填写（已隐藏）",
   (c) each confirmation line appears,
   (d) the summary block appears,
   (e) the collected values are the ones fed in, and no prompt line
@@ -18,7 +20,7 @@ at a temp dir holding a dummy go.mod (no .git checkout), so the
 script dies at the source-tree check before any download or
 install. Two scenarios run:
 
-  A: domain, email, empty node, token, admin ID, Enter at summary.
+  A: domain, email, token, admin ID, Enter at summary.
   B: same, but empty admin ID twice, then 'y' at the explicit
      skip-Bot confirm, then Enter at summary.
 
@@ -162,29 +164,26 @@ def finish(proc, term, master):
 
 
 def drive_common(term):
-    """Feed domain/email/empty-node/token; the DNS pre-flight may
+    """Feed domain/email/token; the DNS pre-flight may
     ask 'still continue?' — answer y when it does. Returns an error
-    string, or None. Leaves the terminal at the [5/5] admin-ID
+    string, or None. Leaves the terminal at the [4/4] admin-ID
     prompt."""
-    if term.read_until(["[1/5]"]) is None:
-        return "timeout waiting for [1/5] domain prompt"
+    if term.read_until(["[1/4]"]) is None:
+        return "timeout waiting for [1/4] domain prompt"
     term.send(DOMAIN + "\n")
-    got = term.read_until(["[2/5]", "仍要继续"])
+    got = term.read_until(["[2/4]", "仍要继续"])
     if got is None:
-        return "timeout waiting for [2/5] email prompt (or DNS confirm)"
+        return "timeout waiting for [2/4] email prompt (or DNS confirm)"
     if got == 1:
         term.send("y\n")
-        if term.read_until(["[2/5]"]) is None:
-            return "timeout waiting for [2/5] after DNS confirm"
+        if term.read_until(["[2/4]"]) is None:
+            return "timeout waiting for [2/4] after DNS confirm"
     term.send(EMAIL + "\n")
-    if term.read_until(["[3/5]"]) is None:
-        return "timeout waiting for [3/5] node prompt"
-    term.send("\n")  # empty node
-    if term.read_until(["[4/5]"]) is None:
-        return "timeout waiting for [4/5] token prompt"
+    if term.read_until(["[3/4]"]) is None:
+        return "timeout waiting for [3/4] token prompt"
     term.send(TOKEN + "\n")
-    if term.read_until(["[5/5]"]) is None:
-        return "timeout waiting for [5/5] admin-ID prompt"
+    if term.read_until(["[4/4]"]) is None:
+        return "timeout waiting for [4/4] admin-ID prompt"
     return None
 
 
@@ -206,8 +205,8 @@ def scenario_b(term):
     if err:
         return err
     term.send("\n")  # empty admin ID
-    if term.read_until(["[5/5]"]) is None:
-        return "timeout waiting for [5/5] admin-ID re-prompt"
+    if term.read_until(["[4/4]"]) is None:
+        return "timeout waiting for [4/4] admin-ID re-prompt"
     term.send("\n")  # empty again
     if term.read_until(["确认跳过 Bot 配置"]) is None:
         return "timeout waiting for skip-Bot confirm"
@@ -229,18 +228,24 @@ def check_no_shared_line(text, detail, value, what):
 
 def check_scenario_a(text, rc):
     errs = []
-    for h in ("[1/5]", "[2/5]", "[3/5]", "[4/5]", "[5/5]"):
+    for h in ("[1/4]", "[2/4]", "[3/4]", "[4/4]"):
         if h not in text:
             errs.append(f"step header {h} missing from terminal")
-    if TOKEN in text:
-        errs.append("TOKEN LEAKED on the terminal")
+    # The token is typed visibly now, so it IS echoed once as input;
+    # but it must never appear in a confirmation or summary line —
+    # those are checked below as "已填写（已隐藏）".
+    if TOKEN not in text:
+        errs.append("token was not echoed on the terminal (input should be visible)")
+    for line in text.splitlines():
+        if TOKEN in line and ("✓" in line or "Bot Token" in line):
+            errs.append(f"TOKEN in a confirmation/summary line: {line!r}")
     for want in (
         "✓ 域名：example.com",
         "✓ 证书邮箱：cert@example.com",
-        "✓ 落地节点链接：未填",
         "✓ Telegram Bot Token：已填写（已隐藏）",
         "✓ Telegram 管理员 ID：123456789",
         "安装信息确认",
+        "Bot Token：已填写（已隐藏）",
         "管理员 ID：123456789",
     ):
         if want not in text:
@@ -264,10 +269,13 @@ def check_scenario_a(text, rc):
 
 def check_scenario_b(text, rc):
     errs = []
-    if text.count("[5/5]") < 2:
+    if text.count("[4/4]") < 2:
         errs.append("admin-ID prompt did not re-appear (no re-prompt)")
-    if TOKEN in text:
-        errs.append("TOKEN LEAKED on the terminal")
+    if TOKEN not in text:
+        errs.append("token was not echoed on the terminal (input should be visible)")
+    for line in text.splitlines():
+        if TOKEN in line and ("✓" in line or "Bot Token" in line):
+            errs.append(f"TOKEN in a confirmation/summary line: {line!r}")
     for want in (
         "没有管理员 ID，Bot 不会响应任何人",
         "确认跳过 Bot 配置",
