@@ -321,6 +321,12 @@ func TestInstallUsesGatewayChallengeWhenGatewayActive(t *testing.T) {
 func TestInstallCertbotFailureReportsAndRestores(t *testing.T) {
 	ctx := context.Background()
 	m, exec, svc, log, _ := testManager(t)
+	// The temporary ACME responder listens on :80 in production;
+	// a non-root runner cannot bind it, so Install would fail
+	// before certbot ever runs (and no cleanup/diagnostics would
+	// be exercised). Loopback ephemeral, like the other cert
+	// tests that start the responder.
+	m.tempChallengeAddr = "127.0.0.1:0"
 	svc.active["wa-shim"] = true
 	svc.active["sniproxy"] = true
 	exec.runFunc = standardRunFunc("AttributeError: something broke\nline2", errors.New("exit status 1"))
