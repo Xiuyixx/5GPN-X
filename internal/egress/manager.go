@@ -3,6 +3,7 @@
 package egress
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -17,6 +18,15 @@ type Manager struct {
 	mu   sync.RWMutex
 	cfg  config.Config
 	path string
+	// Gate, when set, runs the 5gpn-next switch safety gates
+	// (D36) before a proxy exit becomes the default: domestic
+	// direct rules ready + bridge end-to-end verification. It is
+	// wired by the owner that can run those checks
+	// (manage.Manager.SwitchEgress); a Manager with no Gate is a
+	// config-only primitive and must never be used to switch a
+	// live default exit. "local"/DIRECT skips the gate (it routes
+	// no foreign traffic through a proxy exit).
+	Gate func(ctx context.Context, name string) error
 }
 
 func NewManager(cfg config.Config, path string) *Manager {
@@ -26,6 +36,7 @@ func NewManager(cfg config.Config, path string) *Manager {
 	if cfg.Final == "" {
 		cfg.Final = Direct
 	}
+	cfg, _ = config.MigrateDefaultExit(cfg)
 	return &Manager{cfg: cfg, path: path}
 }
 
@@ -35,12 +46,34 @@ func (m *Manager) Snapshot() config.Config {
 	return cloneConfig(m.cfg)
 }
 
+// SetDefault sets the default exit: "local"/"direct"/"DIRECT" means
+// direct egress, anything else must be a configured exit. Final is
+// kept in sync (DIRECT for local, the exit name otherwise).
+//
+// D36: a switch to a named (proxy) exit runs the Gate first when
+// one is wired — the same two gates manage.Manager.SwitchEgress
+// enforces (domestic rules ready + bridge verification). Without
+// a Gate this only validates existence, so production switching
+// must go through SwitchEgress, never through an unwired
+// egress.Manager.
 func (m *Manager) SetDefault(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	name = apps.NormalizeTarget(name)
 	if err := validateEgress(m.cfg, name); err != nil {
 		return err
+	}
+	if name != Direct {
+		if m.Gate != nil {
+			if err := m.Gate(context.Background(), name); err != nil {
+				return err
+			}
+		}
+	}
+	if name == Direct {
+		m.cfg.DefaultExit = "local"
+	} else {
+		m.cfg.DefaultExit = name
 	}
 	m.cfg.Final = name
 	return m.saveLocked()
