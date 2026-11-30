@@ -1247,7 +1247,12 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 			foundTag = tag
 			text := "🆕 <b>发现新版本 " + html.EscapeString(tag) + "</b>\n当前版本：" + html.EscapeString(versionString())
 			if strings.TrimSpace(notes) != "" {
-				text += "\n\n" + html.EscapeString(notes)
+				// The release body is GitHub Markdown; render it
+				// as Telegram HTML (headings, bullets, code,
+				// bold) instead of pasting it as escaped plain
+				// text, which showed "##", backticks and "- "
+				// literally (1.2.12 notice).
+				text += "\n\n" + RenderReleaseNotes(notes)
 			}
 			return text
 		}, func() Screen {

@@ -555,16 +555,20 @@ func (m *Manager) Reload() error {
 	defer m.mu.Unlock()
 	err := m.reloadLocked()
 	// Publish the live exit whatever happened: on success it is
-	// the newly reloaded default, on failure reloadLocked
+	// the newly reloaded default; on a rule-recompile failure
+	// (or a failed switch to a new default) reloadLocked
 	// restored the previous default, so m.defaultExit is the
-	// exit the data plane is actually on either way. The Bot
-	// reads this file after a switch to verify the reload
-	// really landed (1.2.11): without it, a reload that failed
-	// inside the gateway (1.2.10: missing bridge config) is
-	// invisible to the switcher, which only sees SIGHUP
-	// delivered. Best-effort -- a publish failure must not fail
-	// the reload itself; log it to stderr like watchReloadSignals
-	// logs the reload outcome.
+	// exit the data plane is actually on either way. When the
+	// default did not change, a bridge failure does not restore
+	// (reloadLocked keeps the new policy), so the published
+	// live exit is the unchanged default. The Bot reads this
+	// file after a switch to verify the reload really landed
+	// (1.2.11): without it, a reload that failed inside the
+	// gateway (1.2.10: missing bridge config) is invisible to
+	// the switcher, which only sees SIGHUP delivered.
+	// Best-effort -- a publish failure must not fail the reload
+	// itself; log it to stderr like watchReloadSignals logs the
+	// reload outcome.
 	if name := m.defaultExit; name != "" {
 		if perr := m.PublishLiveExit(name); perr != nil {
 			fmt.Fprintln(os.Stderr, "reload: publish live exit:", perr)
@@ -621,10 +625,24 @@ func (m *Manager) reloadLocked() error {
 	// M17: snapshot the pre-reload state up front. reloadConfigLocked
 	// replaces m.cfg and invalidates the engine, and the
 	// current-exit sync mutates cfg.Final/DefaultExit, before
-	// refreshRulesLocked runs — so on any error below the caller
-	// would otherwise be left with the new config (and no engine)
-	// but the old table. Restore the snapshot on every error
-	// return, mirroring saveAndReloadLocked's rollback for saves.
+	// refreshRulesLocked runs — so on a rule-recompile error below
+	// the caller would otherwise be left with the new config (and
+	// no engine) but the old table. Restore the snapshot when the
+	// policy itself fails to compile, or when the default exit
+	// changed and its bridge cannot come up (the switch did not
+	// land — 1.2.10/1.2.11).
+	//
+	// When the default did NOT change, a bridge bring-up failure
+	// does NOT restore: the policy (engine/table/config) already
+	// rebuilt above and stays live. A dead bridge (missing
+	// config, crashing sing-box) is a transient health problem
+	// the crash supervisor retries, not a reason to discard
+	// app-rule or custom-rule changes — the rules are
+	// independent of the bridge. Rolling the engine back on a
+	// bridge failure (the old behaviour) left the gateway
+	// routing AI apps to FINAL/WTT even though the config said
+	// DIRECT, because every SIGHUP after the bridge went down
+	// silently reverted the policy.
 	prevCfg := clone(m.cfg)
 	prevDefault := m.defaultExit
 	prevEngine := m.engine.Load()
@@ -671,16 +689,36 @@ func (m *Manager) reloadLocked() error {
 	}
 	m.refreshBuiltinSetsLocked()
 	if err := m.bringUpDefaultExitLocked(); err != nil {
-		restore()
-		return err
+		if prevDefault != m.defaultExit {
+			// The default exit changed and the new bridge
+			// cannot come up: the switch did not land. Roll
+			// back (the 1.2.10/1.2.11 behaviour) so the live
+			// exit stays at the old exit and the Bot can
+			// tell the switch failed.
+			restore()
+			return err
+		}
+		// The default did not change: the bridge for the SAME
+		// exit that was already default cannot come up
+		// (flapping / missing config). The policy (app rules,
+		// custom rules) already rebuilt above and stays live
+		// — a dead bridge must not roll back rule changes
+		// (the AI-apps-to-FINAL/WTT bug: every SIGHUP after
+		// the bridge went down silently reverted the policy
+		// even though the config said DIRECT). Log the bridge
+		// failure and report the reload as applied; the
+		// bridge is a separate, retryable health problem.
+		fmt.Fprintf(os.Stderr, "reload: policy updated but default exit bridge failed: %v\n", err)
+		return nil
 	}
 	// The single engine always applies, so a reload always
 	// pre-starts the bridges for exits the rules reference,
 	// closing the f3cd52b gap where a named exit was fail-closed
 	// at startup because its bridge was never started.
 	if err := m.preStartRuleExitsLocked(context.Background()); err != nil {
-		restore()
-		return err
+		// Same as above: policy stays, bridge failure logged.
+		fmt.Fprintf(os.Stderr, "reload: policy updated but rule-exit bridge failed: %v\n", err)
+		return nil
 	}
 	// A switch away from a named default stops its bridge when
 	// no rule/app still references it (fix11): without this, a

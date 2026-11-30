@@ -170,10 +170,27 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 			// the config from the exit definition.
 		} else {
 			if err := e.mgr.Start(ctx, exit.Name); err != nil {
-				return fmt.Errorf("start sing-box bridge %q: %w", exit.Name, err)
+				// The config may have vanished between the stat
+				// above and Start (a crash-time cleanup, a
+				// concurrent Add rollback): a missing config is
+				// recoverable by regenerating it, so drop the
+				// stale registration and fall through to Add
+				// instead of failing the reload. Any other Start
+				// error is still fatal.
+				if _, serr := os.Stat(inst.ConfigPath()); os.IsNotExist(serr) {
+					if rerr := e.mgr.Remove(ctx, exit.Name); rerr != nil {
+						return fmt.Errorf("drop stale sing-box bridge %q: %w", exit.Name, rerr)
+					}
+					// Fall through to Add below, which
+					// regenerates the config from the exit
+					// definition.
+				} else {
+					return fmt.Errorf("start sing-box bridge %q: %w", exit.Name, err)
+				}
+			} else {
+				e.registerDialer(exit, inst)
+				return nil
 			}
-			e.registerDialer(exit, inst)
-			return nil
 		}
 	}
 	inst, err := e.mgr.Add(ctx, exit.Name, mapped)

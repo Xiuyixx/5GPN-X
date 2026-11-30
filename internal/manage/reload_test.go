@@ -425,3 +425,62 @@ func TestWaitLiveExitRequiresFreshFile(t *testing.T) {
 		t.Fatalf("WaitLiveExit(node1, requireFresh=false) with a stale file = %v, want nil", err)
 	}
 }
+
+func TestReloadKeepsAppRulesWhenBridgeFails(t *testing.T) {
+	// 1.2.13: the AI-apps-to-WTT bug. The user set the five AI
+	// apps to DIRECT; the config said DIRECT, but every SIGHUP
+	// reload failed because the WTT bridge could not come up
+	// (missing config / crashing sing-box), and reloadLocked
+	// rolled the engine back — so the gateway kept routing the
+	// AI domains to FINAL/WTT even though the file said DIRECT.
+	// A bridge failure must not roll back rule changes when the
+	// default exit did not change: the policy stays live and
+	// the reload reports applied. (When the default DID change,
+	// the switch did not land and the old rollback still
+	// applies — TestReloadPublishesOldExitOnFailure.)
+	ctx := context.Background()
+	gw, bot, dir := newFix12Managers(t)
+	// The default exit is the named WTT exit (current-exit file),
+	// so bringUpDefaultExitLocked actually tries its bridge.
+	if _, err := gw.AddExitURI("WTT", testSSURI); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "conf", "current-exit"), []byte("WTT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Establish WTT as the running default first (no bridge
+	// wired yet, so bring-up is a no-op): the reload under test
+	// must be a policy refresh with an UNCHANGED default, not a
+	// switch to a new one.
+	if err := gw.Reload(); err != nil {
+		t.Fatalf("establish default WTT: %v", err)
+	}
+	// Now the bridge fails (the 1.2.10 missing-config failure).
+	eng := &mockEngine{upErr: fmt.Errorf("start sing-box bridge %q: config /opt/5gpn/etc/sing-box/WTT.json: no such file or directory", "WTT")}
+	gw.SetExitEngine(eng)
+
+	// The Bot sets the five AI apps to DIRECT (writes the config).
+	for _, app := range []string{"chatgpt", "claude", "gemini", "grok", "meta"} {
+		if err := bot.SetApp(ctx, app, "DIRECT"); err != nil {
+			t.Fatalf("bot SetApp(%s): %v", app, err)
+		}
+	}
+	// The SIGHUP reload must pick the app targets up even though
+	// the WTT bridge cannot come up (the default did not change:
+	// it was WTT and stays WTT).
+	if err := gw.Reload(); err != nil {
+		t.Fatalf("gateway Reload with failing bridge: %v (want nil: policy applied)", err)
+	}
+	for _, domain := range []string{"chatgpt.com", "openai.com", "claude.ai", "anthropic.com", "gemini.google.com", "grok.com"} {
+		if d := gw.Decision("", domain); !d.IsProxy() || d.Egress != "DIRECT" {
+			t.Errorf("post-reload %s: action %q egress %q rule %q, want proxy:DIRECT", domain, d.Action, d.Egress, d.Rule)
+		}
+		if d := gw.DecisionContext(ctx, "", domain); !d.IsProxy() || d.Egress != "DIRECT" {
+			t.Errorf("post-reload-context %s: action %q egress %q rule %q, want proxy:DIRECT", domain, d.Action, d.Egress, d.Rule)
+		}
+	}
+	// Non-app traffic still follows FINAL (WTT).
+	if d := gw.Decision("", "discord.com"); !d.IsProxy() || d.Egress != "WTT" {
+		t.Errorf("post-reload discord.com: action %q egress %q, want proxy:WTT (FINAL)", d.Action, d.Egress)
+	}
+}
