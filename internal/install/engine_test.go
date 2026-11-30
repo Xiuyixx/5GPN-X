@@ -181,6 +181,62 @@ func TestSingBoxEngineUpRegistersDialerAndProber(t *testing.T) {
 	}
 }
 
+// Regression: a bridge whose config file vanished while the
+// instance stayed registered must be recoverable by Up. The
+// config is a derived artifact (Add regenerates it from the exit
+// definition); Start only reads it, so a missing config made
+// every switch back to that exit fail its SIGHUP reload and
+// silently roll back to the previous exit (the 02:56 "switch to
+// WTT has no effect" root cause: the config was gone, the reload
+// failed, the gateway kept FINAL=DIRECT while the files already
+// said WTT). Up now drops the stale registration and re-Adds,
+// regenerating the config.
+func TestSingBoxEngineUpRegeneratesMissingConfig(t *testing.T) {
+	ctx := context.Background()
+	mgr := testBridgeManager(t)
+	registry := egress.NewRegistry()
+	engine := NewSingBoxEngine(mgr, registry)
+	store := testExitStore(t)
+	exit, err := store.LoadExit("tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Bring the bridge up (writes the config), then stop it
+	// (Down keeps the config, like the switch-to-local path).
+	if err := engine.Up(ctx, exit); err != nil {
+		t.Fatalf("Up = %v", err)
+	}
+	configPath := filepath.Join(mgr.ConfigDir(), "tokyo.json")
+	if _, err := os.Stat(configPath); err != nil {
+		t.Fatalf("bridge config missing after Up: %v", err)
+	}
+	if err := engine.Down(ctx, exit); err != nil {
+		t.Fatalf("Down = %v", err)
+	}
+	// Simulate the vanished config: delete the file while the
+	// instance stays registered (the 02:56 state).
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mgr.Get("tokyo"); !ok {
+		t.Fatal("instance should still be registered after Down")
+	}
+	// Up must regenerate the config and restart the bridge,
+	// not fail with "config ... no such file".
+	if err := engine.Up(ctx, exit); err != nil {
+		t.Fatalf("Up with missing config = %v (want success via re-Add)", err)
+	}
+	if _, err := os.Stat(configPath); err != nil {
+		t.Errorf("Up should have regenerated the bridge config: %v", err)
+	}
+	if inst, ok := mgr.Get("tokyo"); !ok || !inst.Running() {
+		t.Error("Up with missing config should restart the bridge")
+	}
+	if _, ok := registry.Get("tokyo"); !ok {
+		t.Error("Up with missing config should re-register the dialer")
+	}
+}
+
 // M27: an adopted bridge that moves to a new port must have its
 // gateway dialer re-registered — otherwise the gateway keeps
 // dialing the old port.

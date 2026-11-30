@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -145,11 +146,35 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 			e.registerDialer(exit, inst)
 			return nil
 		}
-		if err := e.mgr.Start(ctx, exit.Name); err != nil {
-			return fmt.Errorf("start sing-box bridge %q: %w", exit.Name, err)
+		// The bridge config is a derived artifact: Add writes it
+		// from the exit definition, and Start only ever reads
+		// it. When the file vanished while the instance stayed
+		// registered (a crash-time cleanup, a torn-down Down,
+		// disk loss), Start can never succeed — it stats the
+		// config and fails — so a switch back to this exit
+		// fails its SIGHUP reload and silently rolls back to
+		// the previous exit (the 02:56 "switch to WTT has no
+		// effect" root cause: the config was gone, the reload
+		// failed, the gateway kept FINAL=DIRECT while the
+		// files already said WTT). Drop the stale
+		// registration and re-Add, which regenerates the
+		// config from the exit definition. Remove is safe
+		// here: the process is not running, the config is
+		// already gone (ignored), and the port is released
+		// for Add to reallocate.
+		if _, err := os.Stat(inst.ConfigPath()); os.IsNotExist(err) {
+			if err := e.mgr.Remove(ctx, exit.Name); err != nil {
+				return fmt.Errorf("drop stale sing-box bridge %q: %w", exit.Name, err)
+			}
+			// Fall through to Add below, which regenerates
+			// the config from the exit definition.
+		} else {
+			if err := e.mgr.Start(ctx, exit.Name); err != nil {
+				return fmt.Errorf("start sing-box bridge %q: %w", exit.Name, err)
+			}
+			e.registerDialer(exit, inst)
+			return nil
 		}
-		e.registerDialer(exit, inst)
-		return nil
 	}
 	inst, err := e.mgr.Add(ctx, exit.Name, mapped)
 	if err != nil {
