@@ -120,7 +120,21 @@ func TestLiveOpsSetExitRefusesWithoutDomesticRules(t *testing.T) {
 		{Name: ruleset.BuiltinCNDomainName, URL: "http://127.0.0.1:1/cn.txt", Behavior: "domain", IntervalHours: 24},
 		{Name: ruleset.BuiltinGeoIPCNName, URL: "http://127.0.0.1:1/cn-ip.txt", Behavior: "ipcidr", IntervalHours: 24},
 	})
-	ops := NewLiveOps(LiveOpsOptions{Manager: m, ExitIP: func(context.Context) string { return "1.2.3.4" }})
+	ops := NewLiveOps(LiveOpsOptions{
+		Manager: m,
+		ExitIP:  func(context.Context) string { return "1.2.3.4" },
+		// 1.2.11: SetExit verifies the gateway's published
+		// live exit. The production reload is a no-op here
+		// (no gateway service in tests), so simulate a
+		// healthy reload that publishes the just-switched
+		// exit as live.
+		ReloadGateway: func(context.Context) error {
+			if cur, err := m.ExitStore().CurrentExit(); err == nil {
+				_ = m.PublishLiveExit(cur)
+			}
+			return nil
+		},
+	})
 	out := ops.SetExit(context.Background(), "node1")
 	if !strings.Contains(out, "❌") || !strings.Contains(out, "domestic direct rules not ready") {
 		t.Fatalf("refused switch must name the safety valve: %q", out)
@@ -151,7 +165,21 @@ func TestLiveOpsSetExitSucceedsWithReadyRules(t *testing.T) {
 	if !m.Engine().DomesticRulesReady() {
 		t.Fatal("test setup: domestic rules must be ready")
 	}
-	ops := NewLiveOps(LiveOpsOptions{Manager: m, ExitIP: func(context.Context) string { return "1.2.3.4" }})
+	ops := NewLiveOps(LiveOpsOptions{
+		Manager: m,
+		ExitIP:  func(context.Context) string { return "1.2.3.4" },
+		// 1.2.11: SetExit verifies the gateway's published
+		// live exit. The production reload is a no-op here
+		// (no gateway service in tests), so simulate a
+		// healthy reload that publishes the just-switched
+		// exit as live.
+		ReloadGateway: func(context.Context) error {
+			if cur, err := m.ExitStore().CurrentExit(); err == nil {
+				_ = m.PublishLiveExit(cur)
+			}
+			return nil
+		},
+	})
 	out := ops.SetExit(context.Background(), "node1")
 	if !strings.Contains(out, "✅ 已切换到") {
 		t.Fatalf("ready-rules switch must succeed: %q", out)

@@ -553,7 +553,24 @@ func (m *Manager) SetRuleTable(table *rules.Table) {
 func (m *Manager) Reload() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.reloadLocked()
+	err := m.reloadLocked()
+	// Publish the live exit whatever happened: on success it is
+	// the newly reloaded default, on failure reloadLocked
+	// restored the previous default, so m.defaultExit is the
+	// exit the data plane is actually on either way. The Bot
+	// reads this file after a switch to verify the reload
+	// really landed (1.2.11): without it, a reload that failed
+	// inside the gateway (1.2.10: missing bridge config) is
+	// invisible to the switcher, which only sees SIGHUP
+	// delivered. Best-effort -- a publish failure must not fail
+	// the reload itself; log it to stderr like watchReloadSignals
+	// logs the reload outcome.
+	if name := m.defaultExit; name != "" {
+		if perr := m.PublishLiveExit(name); perr != nil {
+			fmt.Fprintln(os.Stderr, "reload: publish live exit:", perr)
+		}
+	}
+	return err
 }
 
 // reloadConfigLocked re-reads the whole shared config file

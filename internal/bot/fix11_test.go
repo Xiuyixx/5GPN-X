@@ -71,7 +71,13 @@ func fix11Manager(t *testing.T) *manage.Manager {
 
 // fix11LiveOps builds Ops over fix11Manager with a recording
 // ReloadGateway (the systemctl reload the Bot sends the gateway)
-// and an ExitIP stub returning "" (undetermined).
+// and an ExitIP stub returning "" (undetermined). The fake
+// reload simulates a healthy gateway: it re-reads the
+// just-switched current-exit and publishes it as the live
+// exit, the way Manager.Reload does after a SIGHUP reload
+// (1.2.11) -- so SetExit's live-exit verification sees the
+// switch land. Tests for a failed reload use their own fake
+// that does not publish.
 func fix11LiveOps(t *testing.T) (*Ops, *manage.Manager, *[]string) {
 	t.Helper()
 	mgr := fix11Manager(t)
@@ -81,6 +87,9 @@ func fix11LiveOps(t *testing.T) (*Ops, *manage.Manager, *[]string) {
 		Systemctl: &fakeCtl{statuses: map[string]string{}},
 		ReloadGateway: func(context.Context) error {
 			reloads = append(reloads, "5gpn-go.service")
+			if cur, err := mgr.ExitStore().CurrentExit(); err == nil {
+				_ = mgr.PublishLiveExit(cur)
+			}
 			return nil
 		},
 		ExitIP: func(context.Context) string { return "" },

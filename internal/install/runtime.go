@@ -642,6 +642,20 @@ func (r *Runtime) Logf() func(format string, args ...any) { return r.logf }
 // bridge and are no-ops; an unknown default still pre-starts the
 // bridges the rules reference (P1). With no manager there is no
 // default exit to apply.
+// publishLiveExit records the effective live exit for other
+// processes (the Bot) to verify a switch against. Best-effort:
+// a publish failure is logged, never a startup failure -- the
+// gateway must not refuse to start because a verification file
+// could not be written.
+func (r *Runtime) publishLiveExit(name string) {
+	if r.manager == nil {
+		return
+	}
+	if err := r.manager.PublishLiveExit(name); err != nil {
+		r.logf("runtime: publish live exit %q: %v", name, err)
+	}
+}
+
 func (r *Runtime) ApplyCurrentExit(ctx context.Context) error {
 	if r.manager == nil || r.engine == nil {
 		return nil
@@ -652,6 +666,10 @@ func (r *Runtime) ApplyCurrentExit(ctx context.Context) error {
 	}
 	switch name {
 	case egress.Local, egress.Direct, "direct":
+		// No bridge to bring up, but the live exit is still
+		// local: publish it so a Bot switch to local can be
+		// verified the same way as a named exit.
+		r.publishLiveExit(egress.Local)
 		return nil
 	case "":
 		// Unknown default: the full chain still applies, so the
@@ -659,6 +677,8 @@ func (r *Runtime) ApplyCurrentExit(ctx context.Context) error {
 		if err := r.manager.PreStartRuleExits(ctx); err != nil {
 			return fmt.Errorf("pre-start rule exits: %w", err)
 		}
+		// No default known: the effective live exit is local.
+		r.publishLiveExit(egress.Local)
 		return nil
 	}
 	if err := r.engine.Apply(ctx, name); err != nil {
@@ -666,6 +686,7 @@ func (r *Runtime) ApplyCurrentExit(ctx context.Context) error {
 	}
 	addr, _ := r.engine.SocksAddr(name)
 	r.logf("runtime: current exit %q bridge up (%s)", name, addr)
+	r.publishLiveExit(name)
 	return nil
 }
 

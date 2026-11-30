@@ -132,6 +132,20 @@ func (p ExitPaths) CurrentExitFile() string {
 	return filepath.Join(p.resolved().ConfDir, "current-exit")
 }
 
+// LiveExitFile is <ConfDir>/live-exit: the exit the gateway
+// process is actually running on, published by the gateway
+// itself (Manager.Reload and Runtime.ApplyCurrentExit). The
+// current-exit file is the *requested* default; the live-exit
+// file is the *effective* one. They disagree when a SIGHUP
+// reload failed inside the gateway and rolled back (1.2.10:
+// the bridge config was gone, the reload failed, the gateway
+// kept FINAL=DIRECT while current-exit already said WTT) --
+// the Bot reads this file after a switch to verify the reload
+// really landed, instead of trusting that SIGHUP was delivered.
+func (p ExitPaths) LiveExitFile() string {
+	return filepath.Join(p.resolved().ConfDir, "live-exit")
+}
+
 // TypeFile is <ExitsDir>/<name>.type.
 func (p ExitPaths) TypeFile(name string) string {
 	return filepath.Join(p.resolved().ExitsDir, name+".type")
@@ -449,6 +463,34 @@ func (s *ExitStore) currentExitLocked() (string, error) {
 		return egress.Local, nil
 	}
 	return name, nil
+}
+
+// LiveExit reads the gateway-published live-exit file: the exit
+// the gateway process is actually running on. Unlike
+// CurrentExit, a missing file is NOT "local" -- it means the
+// gateway has never published (a pre-1.2.11 gateway, or a
+// gateway that never started), so the caller gets ("", err)
+// and must treat the live exit as unknown rather than assume
+// local. A blank file also reads as "" (unknown).
+func (s *ExitStore) LiveExit() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := os.ReadFile(s.paths.LiveExitFile())
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// PublishLiveExit records name as the exit this process is
+// actually running on, for other processes (the Bot) to verify
+// a switch against. Only the gateway process calls it
+// (Manager.Reload, Runtime.ApplyCurrentExit): the Bot and ctl
+// own no data plane, so their Manager must never publish.
+func (s *ExitStore) PublishLiveExit(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeFileAtomic(s.paths.LiveExitFile(), []byte(name+"\n"), 0o644)
 }
 
 // Exists mirrors exits.sh exit_exists: a .type file or a WireGuard

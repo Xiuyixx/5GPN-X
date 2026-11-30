@@ -635,6 +635,12 @@ func TestRuntimeServeAppliesCurrentExit(t *testing.T) {
 	if err := rt.ApplyCurrentExit(ctx); err != nil {
 		t.Fatalf("ApplyCurrentExit = %v", err)
 	}
+	// 1.2.11: startup publishes the live exit, so the Bot can
+	// verify a switch against the gateway's actual exit even
+	// before the first SIGHUP reload.
+	if live, err := mgr.ExitStore().LiveExit(); err != nil || live != "tokyo" {
+		t.Fatalf("live exit after Runtime.ApplyCurrentExit = %q, %v, want tokyo", live, err)
+	}
 	addr, ok := rt.Engine().SocksAddr("tokyo")
 	if !ok || addr == "" {
 		t.Fatalf("SocksAddr(tokyo) = %q, %v after ApplyCurrentExit", addr, ok)

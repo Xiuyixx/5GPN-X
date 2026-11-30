@@ -35,6 +35,14 @@ import (
 // or to install the Engine / Prober / rebuilder hooks.
 func (m *Manager) ExitStore() *ExitStore { return m.exits }
 
+// PublishLiveExit records name as the exit this process is
+// actually running on (see ExitStore.PublishLiveExit). Only the
+// gateway process calls it: Manager.Reload after every SIGHUP
+// reload, and Runtime.ApplyCurrentExit at startup.
+func (m *Manager) PublishLiveExit(name string) error {
+	return m.exits.PublishLiveExit(name)
+}
+
 // LoadExit returns the metadata record for one exit, for callers
 // (the sing-box engine) that build data-plane state from it.
 func (m *Manager) LoadExit(name string) (*egress.Exit, error) {

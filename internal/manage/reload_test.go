@@ -7,6 +7,7 @@ package manage
 // must keep the previous table when a recompile fails.
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -230,5 +231,128 @@ func TestManagerReloadWithoutRulesFile(t *testing.T) {
 	}
 	if d := m.Decision("", "unmatched.example"); d.Action != "node1" || d.Rule != "FINAL" {
 		t.Fatalf("after Reload: Decision(unmatched) = %+v, want FINAL node1", d)
+	}
+}
+
+func TestReloadPublishesLiveExit(t *testing.T) {
+	// 1.2.11: every Reload publishes the live exit, so the Bot
+	// can verify a switch landed instead of trusting SIGHUP
+	// delivery (1.2.10: the reload failed, the gateway kept
+	// FINAL=DIRECT, and the Bot still announced success).
+	tree := newD21Tree(t, "local")
+	m := tree.mgr
+	if _, err := m.AddExitURI("node1", testSSURI); err != nil {
+		t.Fatal(err)
+	}
+	eng := &mockEngine{}
+	m.SetExitEngine(eng)
+	readLive := func() string {
+		t.Helper()
+		live, err := m.ExitStore().LiveExit()
+		if err != nil {
+			t.Fatalf("LiveExit: %v", err)
+		}
+		return live
+	}
+	// Reload to the named exit publishes it.
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("node1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload to node1: %v", err)
+	}
+	if got := readLive(); got != "node1" {
+		t.Fatalf("live exit after Reload to node1 = %q, want node1", got)
+	}
+	// Reload back to local publishes local.
+	if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload to local: %v", err)
+	}
+	if got := readLive(); got != "local" {
+		t.Fatalf("live exit after Reload to local = %q, want local", got)
+	}
+}
+
+func TestReloadPublishesOldExitOnFailure(t *testing.T) {
+	// 1.2.11: a reload that fails rolls the in-memory default
+	// back (reloadLocked restore), so the published live exit
+	// must be the OLD exit, not the requested one -- that is
+	// exactly what lets the Bot tell a failed reload apart
+	// from a landed one. Mirrors the 1.2.10 sequence: on the
+	// named exit, switch to local (lands), switch back (the
+	// bridge bring-up fails, as if its config were gone).
+	tree := newD21Tree(t, "local")
+	m := tree.mgr
+	if _, err := m.AddExitURI("node1", testSSURI); err != nil {
+		t.Fatal(err)
+	}
+	eng := &mockEngine{}
+	m.SetExitEngine(eng)
+	writeCurrent := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(tree.dir, "conf", "current-exit"), []byte(name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readLive := func() string {
+		t.Helper()
+		live, err := m.ExitStore().LiveExit()
+		if err != nil {
+			t.Fatalf("LiveExit: %v", err)
+		}
+		return live
+	}
+	// On node1: reload lands, live exit is node1.
+	writeCurrent("node1")
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload to node1: %v", err)
+	}
+	if got := readLive(); got != "node1" {
+		t.Fatalf("live exit after Reload to node1 = %q, want node1", got)
+	}
+	// Switch to local: lands, live exit is local.
+	writeCurrent("local")
+	if err := m.Reload(); err != nil {
+		t.Fatalf("Reload to local: %v", err)
+	}
+	if got := readLive(); got != "local" {
+		t.Fatalf("live exit after Reload to local = %q, want local", got)
+	}
+	// Switch back to node1, but the bridge bring-up fails
+	// (the 1.2.10 missing-config failure): the reload fails
+	// and the live exit must stay local.
+	eng.upErr = fmt.Errorf("start sing-box bridge %q: config /opt/5gpn/etc/sing-box/node1.json: no such file or directory", "node1")
+	writeCurrent("node1")
+	if err := m.Reload(); err == nil {
+		t.Fatal("Reload with a failing bridge bring-up should fail")
+	}
+	if got := readLive(); got != "local" {
+		t.Fatalf("live exit after failed Reload = %q, want local (the old exit)", got)
+	}
+}
+
+func TestPublishLiveExitRoundTrip(t *testing.T) {
+	m, _ := newTestManager(t)
+	// A store that never published has no live exit: missing
+	// is unknown, not local (CurrentExit defaults missing to
+	// local; LiveExit must not, or the Bot would read a
+	// pre-1.2.11 gateway as "local").
+	if _, err := m.ExitStore().LiveExit(); err == nil {
+		t.Fatal("LiveExit with no published file should error")
+	}
+	if err := m.PublishLiveExit("node1"); err != nil {
+		t.Fatalf("PublishLiveExit: %v", err)
+	}
+	if live, err := m.ExitStore().LiveExit(); err != nil || live != "node1" {
+		t.Fatalf("LiveExit = %q, %v, want node1", live, err)
+	}
+	if err := m.PublishLiveExit("local"); err != nil {
+		t.Fatalf("PublishLiveExit(local): %v", err)
+	}
+	if live, err := m.ExitStore().LiveExit(); err != nil || live != "local" {
+		t.Fatalf("LiveExit = %q, %v, want local", live, err)
 	}
 }

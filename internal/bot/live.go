@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -100,6 +101,23 @@ func (c *exitIPCache) get(ctx context.Context, name string, probe func(context.C
 	c.mu.Unlock()
 	return ip
 }
+
+// liveExitPollInterval / liveExitPollTimeout bound how long the
+// Bot waits for the gateway to publish its live exit after a
+// switch (verifyLiveExit, 1.2.11). A reload normally lands in
+// well under a second (bring up one bridge); 10s leaves ample
+// room for a slow sing-box start without making a stuck switch
+// hang the panel. Package vars so tests can shrink them.
+//
+// liveExitFreshnessTolerance is the slack in the freshness
+// check: the gateway writes the file just after the reload is
+// triggered, but a coarse file-mtime granularity can stamp it
+// up to a second before the trigger instant, so a file written
+// within this window of the trigger still counts as fresh. A
+// file from an earlier switch (minutes ago) is still rejected.
+var liveExitPollInterval = 200 * time.Millisecond
+var liveExitPollTimeout = 10 * time.Second
+var liveExitFreshnessTolerance = 2 * time.Second
 
 // NewLiveOps builds the production Ops from the Go management APIs.
 // No operation shells out to 5gpn-ctl or interpolates user input into
@@ -226,6 +244,96 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			}
 		}
 		return nil
+	}
+
+	// verifyLiveExit polls the gateway-published live exit until
+	// it equals name (1.2.11). The gateway writes the file in
+	// Manager.Reload (after every SIGHUP reload, success or
+	// failure) and at startup, so the file is the data plane's
+	// actual exit -- unlike current-exit, which is only the
+	// requested one. reloadGateway only proves SIGHUP was
+	// delivered; a reload that failed inside the gateway (the
+	// 1.2.10 root cause: missing bridge config, reload rolled
+	// back to DIRECT while current-exit already said WTT) was
+	// invisible, so the Bot announced "✅ 已切换" while the
+	// data plane stayed on the old exit.
+	//
+	// since bounds the write: when requireFresh is set, the
+	// file must have been written at or after since (a reload
+	// just happened, so a stale file naming the same exit from
+	// an earlier switch does not count). When requireFresh is
+	// clear, the content alone is checked (no reload happened,
+	// so the file may legitimately be old -- the gateway was
+	// already on this exit). Returns nil on match, otherwise
+	// an error naming the actual live exit when known.
+	verifyLiveExit := func(ctx context.Context, name string, since time.Time, requireFresh bool) error {
+		if m == nil {
+			return fmt.Errorf("出口管理器未配置")
+		}
+		liveFile := m.ExitStore().Paths().LiveExitFile()
+		deadline := time.Now().Add(liveExitPollTimeout)
+		var last string
+		var lastErr error
+		for {
+			live, err := m.ExitStore().LiveExit()
+			if err == nil {
+				last = live
+				lastErr = nil
+				if live == name {
+					if !requireFresh {
+						return nil
+					}
+					if fi, serr := os.Stat(liveFile); serr == nil && !fi.ModTime().Before(since.Add(-liveExitFreshnessTolerance)) {
+						return nil
+					}
+					// Content matches but the file is stale:
+					// the gateway has not re-published since
+					// the reload yet -- keep waiting.
+				}
+			} else {
+				lastErr = err
+				last = ""
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(liveExitPollInterval):
+			}
+		}
+		switch {
+		case last != "" && last != name:
+			return fmt.Errorf("网关仍在用 %s，重载未生效", last)
+		case last == name:
+			return fmt.Errorf("网关未重新上报当前出口，无法确认切换是否生效")
+		case lastErr != nil:
+			return fmt.Errorf("网关未上报当前出口（live-exit 缺失），无法确认切换是否生效")
+		default:
+			return fmt.Errorf("网关未确认当前出口，无法确认切换是否生效")
+		}
+	}
+
+	// switchSuccess renders the "switched" message for a
+	// confirmed switch (the live exit was verified). Factored
+	// out of SetExit so the early-return recovery path (a stale
+	// gateway fixed by a forced reload) reports the same way
+	// as the normal switch path.
+	switchSuccess := func(ctx context.Context, name string) string {
+		if name == "local" {
+			return "✅ 已切回 <b>local</b>（本机直出）"
+		}
+		t := exitType(name)
+		if t == "" {
+			t = "未知协议"
+		}
+		ip := exitIP(ctx)
+		tail := "\n⚠️ 出口 IP 未确定（探测失败，不一定代表不通）。如访问异常，用「🩺 检查出口连通性」确认节点。"
+		if ip != "" {
+			tail = "\n🌍 出口 IP：<code>" + html.EscapeString(ip) + "</code>"
+		}
+		return fmt.Sprintf("✅ 已切换到 <b>%s</b>（%s）%s", html.EscapeString(name), html.EscapeString(t), tail)
 	}
 
 	// fix12: the store's DNSUpdater hook (applies a just-written
@@ -544,16 +652,35 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			if !ValidExitName(name) {
 				return "出口名无效。"
 			}
-			cur := currentExit()
-			if name == cur {
-				label := html.EscapeString(name)
-				if name == "local" {
-					label = "本机直出"
-				}
-				return "✅ 已是默认出口：<b>" + label + "</b>，无需重复切换。"
-			}
 			if m == nil {
 				return "❌ <b>切换失败</b>\n出口管理器未配置。"
+			}
+			cur := currentExit()
+			if name == cur {
+				// Already the default on disk -- but the
+				// gateway may be stale: a reload that failed
+				// after an earlier switch left the data plane
+				// on the old exit while current-exit already
+				// named this one (1.2.10). Verify the live
+				// exit before claiming nothing needs doing.
+				if err := verifyLiveExit(ctx, name, time.Time{}, false); err == nil {
+					label := html.EscapeString(name)
+					if name == "local" {
+						label = "本机直出"
+					}
+					return "✅ 已是默认出口：<b>" + label + "</b>，无需重复切换。"
+				}
+				// Stale gateway: the switch itself was a
+				// no-op, so no reload fired. Force one and
+				// check once more.
+				since := time.Now()
+				if rerr := reloadGateway(ctx); rerr != nil {
+					return "❌ <b>切换已保存，但网关未重载</b>\n" + html.EscapeString(Reason(rerr.Error(), 4)) + "\n数据面仍在用旧出口；请稍后重试或检查网关服务。"
+				}
+				if verr := verifyLiveExit(ctx, name, since, true); verr != nil {
+					return "❌ <b>切换未生效</b>\n" + html.EscapeString(Reason(verr.Error(), 4)) + "\n请稍后重试或检查网关服务。"
+				}
+				return switchSuccess(ctx, name)
 			}
 			// P8: the switch entry goes through SwitchEgress,
 			// not the raw SetExit — a proxy exit is refused
@@ -574,24 +701,36 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			if err != nil {
 				return "❌ <b>切换失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
 			}
+			var since time.Time
 			if changed {
+				since = time.Now()
 				if err := reloadGateway(ctx); err != nil {
 					return "❌ <b>切换已保存，但网关未重载</b>\n" + html.EscapeString(Reason(err.Error(), 4)) + "\n数据面仍在用旧出口；请稍后重试或检查网关服务。"
 				}
 			}
-			if name == "local" {
-				return "✅ 已切回 <b>local</b>（本机直出）"
+			// 1.2.11: SIGHUP delivered does not mean the reload
+			// landed -- verify the gateway's published live
+			// exit before announcing the switch, or the Bot
+			// reports "✅ 已切换" while the data plane stays
+			// on the old exit (1.2.10).
+			if err := verifyLiveExit(ctx, name, since, changed); err != nil {
+				if !changed {
+					// The switch was a no-op (current-exit
+					// already named this exit) but the
+					// gateway is stale: force one reload
+					// and check once more.
+					since = time.Now()
+					if rerr := reloadGateway(ctx); rerr != nil {
+						return "❌ <b>切换已保存，但网关未重载</b>\n" + html.EscapeString(Reason(rerr.Error(), 4)) + "\n数据面仍在用旧出口；请稍后重试或检查网关服务。"
+					}
+					if verr := verifyLiveExit(ctx, name, since, true); verr != nil {
+						return "❌ <b>切换未生效</b>\n" + html.EscapeString(Reason(verr.Error(), 4)) + "\n请稍后重试或检查网关服务。"
+					}
+				} else {
+					return "❌ <b>切换未生效</b>\n" + html.EscapeString(Reason(err.Error(), 4)) + "\n请稍后重试或检查网关服务。"
+				}
 			}
-			t := exitType(name)
-			if t == "" {
-				t = "未知协议"
-			}
-			ip := exitIP(ctx)
-			tail := "\n⚠️ 出口 IP 未确定（探测失败，不一定代表不通）。如访问异常，用「🩺 检查出口连通性」确认节点。"
-			if ip != "" {
-				tail = "\n🌍 出口 IP：<code>" + html.EscapeString(ip) + "</code>"
-			}
-			return fmt.Sprintf("✅ 已切换到 <b>%s</b>（%s）%s", html.EscapeString(name), html.EscapeString(t), tail)
+			return switchSuccess(ctx, name)
 		},
 
 		AddExits: func(ctx context.Context, items []AddExitItem) string {
