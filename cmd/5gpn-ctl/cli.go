@@ -66,6 +66,10 @@ type CLI struct {
 	// AllowNonRoot skips the root check (test seam; production sets it
 	// from PGW_CTL_ALLOW_NON_ROOT=1).
 	AllowNonRoot bool
+	// LiveExitPoll overrides the live-exit verification poll after
+	// --set-exit (test seam; zero means
+	// manage.DefaultLiveExitPoll).
+	LiveExitPoll manage.LiveExitPoll
 
 	// OpenManager opens the manage.Manager for this invocation.
 	OpenManager func() (*manage.Manager, error)

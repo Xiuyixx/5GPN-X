@@ -2,10 +2,10 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -43,6 +43,11 @@ type LiveOpsOptions struct {
 	// the production systemctl reload (falling back to a
 	// restart), mirroring the CLI's reloadGatewayForExit.
 	ReloadGateway func(ctx context.Context) error
+	// LiveExitPoll overrides the live-exit verification poll
+	// (1.2.12: the poll moved to manage.WaitLiveExit, shared
+	// with ctl); zero means manage.DefaultLiveExitPoll. Tests
+	// pass a short poll so a failure path does not wait 10s.
+	LiveExitPoll manage.LiveExitPoll
 }
 
 func (o LiveOpsOptions) mosdnsDir() string {
@@ -101,23 +106,6 @@ func (c *exitIPCache) get(ctx context.Context, name string, probe func(context.C
 	c.mu.Unlock()
 	return ip
 }
-
-// liveExitPollInterval / liveExitPollTimeout bound how long the
-// Bot waits for the gateway to publish its live exit after a
-// switch (verifyLiveExit, 1.2.11). A reload normally lands in
-// well under a second (bring up one bridge); 10s leaves ample
-// room for a slow sing-box start without making a stuck switch
-// hang the panel. Package vars so tests can shrink them.
-//
-// liveExitFreshnessTolerance is the slack in the freshness
-// check: the gateway writes the file just after the reload is
-// triggered, but a coarse file-mtime granularity can stamp it
-// up to a second before the trigger instant, so a file written
-// within this window of the trigger still counts as fresh. A
-// file from an earlier switch (minutes ago) is still rejected.
-var liveExitPollInterval = 200 * time.Millisecond
-var liveExitPollTimeout = 10 * time.Second
-var liveExitFreshnessTolerance = 2 * time.Second
 
 // NewLiveOps builds the production Ops from the Go management APIs.
 // No operation shells out to 5gpn-ctl or interpolates user input into
@@ -247,7 +235,10 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 	}
 
 	// verifyLiveExit polls the gateway-published live exit until
-	// it equals name (1.2.11). The gateway writes the file in
+	// it equals name (1.2.11). The poll itself lives in
+	// manage.WaitLiveExit (shared with ctl since 1.2.12); this
+	// closure only translates its *LiveExitMismatch into the
+	// Bot's zh-CN wording. The gateway writes the file in
 	// Manager.Reload (after every SIGHUP reload, success or
 	// failure) and at startup, so the file is the data plane's
 	// actual exit -- unlike current-exit, which is only the
@@ -270,49 +261,21 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 		if m == nil {
 			return fmt.Errorf("出口管理器未配置")
 		}
-		liveFile := m.ExitStore().Paths().LiveExitFile()
-		deadline := time.Now().Add(liveExitPollTimeout)
-		var last string
-		var lastErr error
-		for {
-			live, err := m.ExitStore().LiveExit()
-			if err == nil {
-				last = live
-				lastErr = nil
-				if live == name {
-					if !requireFresh {
-						return nil
-					}
-					if fi, serr := os.Stat(liveFile); serr == nil && !fi.ModTime().Before(since.Add(-liveExitFreshnessTolerance)) {
-						return nil
-					}
-					// Content matches but the file is stale:
-					// the gateway has not re-published since
-					// the reload yet -- keep waiting.
+		if err := m.WaitLiveExit(ctx, name, since, requireFresh, opts.LiveExitPoll); err != nil {
+			var mm *manage.LiveExitMismatch
+			if errors.As(err, &mm) {
+				switch {
+				case mm.Live != "" && !mm.Stale:
+					return fmt.Errorf("网关仍在用 %s，重载未生效", mm.Live)
+				case mm.Stale:
+					return fmt.Errorf("网关未重新上报当前出口，无法确认切换是否生效")
+				default:
+					return fmt.Errorf("网关未上报当前出口（live-exit 缺失），无法确认切换是否生效")
 				}
-			} else {
-				lastErr = err
-				last = ""
 			}
-			if time.Now().After(deadline) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(liveExitPollInterval):
-			}
+			return err
 		}
-		switch {
-		case last != "" && last != name:
-			return fmt.Errorf("网关仍在用 %s，重载未生效", last)
-		case last == name:
-			return fmt.Errorf("网关未重新上报当前出口，无法确认切换是否生效")
-		case lastErr != nil:
-			return fmt.Errorf("网关未上报当前出口（live-exit 缺失），无法确认切换是否生效")
-		default:
-			return fmt.Errorf("网关未确认当前出口，无法确认切换是否生效")
-		}
+		return nil
 	}
 
 	// switchSuccess renders the "switched" message for a

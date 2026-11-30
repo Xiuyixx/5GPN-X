@@ -185,7 +185,12 @@ func run(cmd string, args []string, configPath string) error {
 		if err := m.SetDefault(args[0]); err != nil {
 			return err
 		}
-		fmt.Printf("default exit: %s\n", m.Snapshot().DefaultExit)
+		// 1.2.12: this one-shot process only saves the switch;
+		// the running gateway does not pick it up until its
+		// next reload, so do not claim it is live. (Use
+		// 5gpn-ctl --set-exit for a live switch, which signals
+		// the gateway and verifies the data plane.)
+		fmt.Printf("default exit saved: %s (running gateway picks it up on its next reload)\n", m.Snapshot().DefaultExit)
 		return nil
 	case "set-app":
 		if len(args) != 2 {

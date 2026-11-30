@@ -7,10 +7,13 @@ package manage
 // must keep the previous table when a recompile fails.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestManagerReloadPicksUpRuleChangeFromAnotherProcess(t *testing.T) {
@@ -354,5 +357,71 @@ func TestPublishLiveExitRoundTrip(t *testing.T) {
 	}
 	if live, err := m.ExitStore().LiveExit(); err != nil || live != "local" {
 		t.Fatalf("LiveExit = %q, %v, want local", live, err)
+	}
+}
+
+// 1.2.12: WaitLiveExit is the shared live-exit verification
+// (Bot since 1.2.11, ctl since 1.2.12). The poll is shrunk so
+// a mismatch does not wait the production 10s.
+func TestWaitLiveExitMatchesPublishedExit(t *testing.T) {
+	m, _ := newTestManager(t)
+	if err := m.PublishLiveExit("node1"); err != nil {
+		t.Fatal(err)
+	}
+	poll := LiveExitPoll{Interval: 10 * time.Millisecond, Timeout: 100 * time.Millisecond, Freshness: 2 * time.Second}
+	if err := m.WaitLiveExit(context.Background(), "node1", time.Now(), true, poll); err != nil {
+		t.Fatalf("WaitLiveExit(node1) after publishing node1 = %v, want nil", err)
+	}
+}
+
+func TestWaitLiveExitReportsWrongExit(t *testing.T) {
+	m, _ := newTestManager(t)
+	if err := m.PublishLiveExit("local"); err != nil {
+		t.Fatal(err)
+	}
+	poll := LiveExitPoll{Interval: 10 * time.Millisecond, Timeout: 100 * time.Millisecond, Freshness: 2 * time.Second}
+	err := m.WaitLiveExit(context.Background(), "node1", time.Now(), true, poll)
+	if err == nil {
+		t.Fatal("WaitLiveExit(node1) with live=local = nil, want a mismatch")
+	}
+	var mm *LiveExitMismatch
+	if !errors.As(err, &mm) || mm.Live != "local" || mm.Stale {
+		t.Fatalf("WaitLiveExit(node1) with live=local = %v (%T), want *LiveExitMismatch{Live: local}", err, err)
+	}
+}
+
+func TestWaitLiveExitReportsMissingFile(t *testing.T) {
+	m, _ := newTestManager(t)
+	poll := LiveExitPoll{Interval: 10 * time.Millisecond, Timeout: 100 * time.Millisecond, Freshness: 2 * time.Second}
+	err := m.WaitLiveExit(context.Background(), "node1", time.Now(), true, poll)
+	if err == nil {
+		t.Fatal("WaitLiveExit(node1) with no live-exit file = nil, want a mismatch")
+	}
+	var mm *LiveExitMismatch
+	if !errors.As(err, &mm) || mm.Live != "" || mm.Stale {
+		t.Fatalf("WaitLiveExit(node1) with no file = %v (%T), want *LiveExitMismatch{Live: \"\"}", err, err)
+	}
+}
+
+func TestWaitLiveExitRequiresFreshFile(t *testing.T) {
+	m, _ := newTestManager(t)
+	if err := m.PublishLiveExit("node1"); err != nil {
+		t.Fatal(err)
+	}
+	poll := LiveExitPoll{Interval: 10 * time.Millisecond, Timeout: 100 * time.Millisecond, Freshness: 2 * time.Second}
+	// Content matches, but the file predates the switch (since
+	// is an hour in the future): with requireFresh it must
+	// report stale, not match.
+	err := m.WaitLiveExit(context.Background(), "node1", time.Now().Add(time.Hour), true, poll)
+	if err == nil {
+		t.Fatal("WaitLiveExit(node1) with a stale file = nil, want a stale mismatch")
+	}
+	var mm *LiveExitMismatch
+	if !errors.As(err, &mm) || mm.Live != "node1" || !mm.Stale {
+		t.Fatalf("WaitLiveExit(node1) with a stale file = %v (%T), want *LiveExitMismatch{Live: node1, Stale: true}", err, err)
+	}
+	// The same file matches when freshness is not required.
+	if err := m.WaitLiveExit(context.Background(), "node1", time.Time{}, false, poll); err != nil {
+		t.Fatalf("WaitLiveExit(node1, requireFresh=false) with a stale file = %v, want nil", err)
 	}
 }

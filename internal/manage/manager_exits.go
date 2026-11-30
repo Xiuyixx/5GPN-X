@@ -3,6 +3,7 @@ package manage
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -41,6 +42,127 @@ func (m *Manager) ExitStore() *ExitStore { return m.exits }
 // reload, and Runtime.ApplyCurrentExit at startup.
 func (m *Manager) PublishLiveExit(name string) error {
 	return m.exits.PublishLiveExit(name)
+}
+
+// LiveExitPoll configures how long WaitLiveExit waits for the
+// gateway to publish the requested exit. A zero value means the
+// production defaults (DefaultLiveExitPoll).
+type LiveExitPoll struct {
+	// Interval is how often the live-exit file is re-read.
+	Interval time.Duration
+	// Timeout bounds the whole wait.
+	Timeout time.Duration
+	// Freshness is the tolerance for the file-mtime check: a
+	// freshly written file may read a few seconds older than
+	// the switch instant (coarse filesystem mtime granularity),
+	// so a file written at or after since-Freshness still
+	// counts as fresh.
+	Freshness time.Duration
+}
+
+// DefaultLiveExitPoll is the production poll: re-read every
+// 200ms, give up after 10s, accept a file written up to 2s
+// before the switch instant as fresh. A reload normally lands
+// in well under a second (bring up one bridge); 10s leaves
+// ample room for a slow sing-box start without making a stuck
+// switch hang the caller.
+var DefaultLiveExitPoll = LiveExitPoll{
+	Interval:  200 * time.Millisecond,
+	Timeout:   10 * time.Second,
+	Freshness: 2 * time.Second,
+}
+
+// LiveExitMismatch is returned by WaitLiveExit when the
+// gateway's published live exit does not confirm the requested
+// exit within the poll window. Live is the exit the gateway
+// last published ("" when it never published one); Stale is
+// set when Live equals the requested exit but the file
+// predates the switch (the gateway has not re-published
+// since). Callers format it in their own language (the Bot
+// in zh-CN, ctl in English).
+type LiveExitMismatch struct {
+	Live  string
+	Stale bool
+}
+
+func (e *LiveExitMismatch) Error() string {
+	switch {
+	case e.Live != "" && !e.Stale:
+		return fmt.Sprintf("gateway is still running on %s; reload did not take effect", e.Live)
+	case e.Stale:
+		return "gateway has not re-published the live exit; cannot confirm the switch took effect"
+	default:
+		return "gateway has not published a live exit; cannot confirm the switch took effect"
+	}
+}
+
+// WaitLiveExit polls the gateway-published live exit until it
+// equals name (1.2.11, shared by the Bot and ctl in 1.2.12).
+// The gateway writes the file in Manager.Reload (after every
+// SIGHUP reload, success or failure) and at startup, so the
+// file is the data plane's actual exit -- unlike current-exit,
+// which is only the requested one. A reload that failed inside
+// the gateway (the 1.2.10 root cause: missing bridge config,
+// reload rolled back to DIRECT while current-exit already said
+// WTT) was invisible to the switcher, which only saw SIGHUP
+// delivered; polling this file is what makes the failure
+// visible instead of announced as success.
+//
+// since bounds the write: when requireFresh is set, the file
+// must have been written at or after since (a reload just
+// happened, so a stale file naming the same exit from an
+// earlier switch does not count). When requireFresh is clear,
+// the content alone is checked (no reload happened, so the
+// file may legitimately be old -- the gateway was already on
+// this exit). Returns nil on match, otherwise a
+// *LiveExitMismatch naming the actual live exit when known.
+func (m *Manager) WaitLiveExit(ctx context.Context, name string, since time.Time, requireFresh bool, poll LiveExitPoll) error {
+	if poll.Timeout <= 0 {
+		poll = DefaultLiveExitPoll
+	}
+	liveFile := m.ExitStore().Paths().LiveExitFile()
+	deadline := time.Now().Add(poll.Timeout)
+	var last string
+	var lastErr error
+	for {
+		live, err := m.ExitStore().LiveExit()
+		if err == nil {
+			last = live
+			lastErr = nil
+			if live == name {
+				if !requireFresh {
+					return nil
+				}
+				if fi, serr := os.Stat(liveFile); serr == nil && !fi.ModTime().Before(since.Add(-poll.Freshness)) {
+					return nil
+				}
+				// Content matches but the file is stale:
+				// the gateway has not re-published since
+				// the reload yet -- keep waiting.
+			}
+		} else {
+			lastErr = err
+			last = ""
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll.Interval):
+		}
+	}
+	switch {
+	case last != "" && last != name:
+		return &LiveExitMismatch{Live: last}
+	case last == name:
+		return &LiveExitMismatch{Live: last, Stale: true}
+	case lastErr != nil:
+		return &LiveExitMismatch{}
+	default:
+		return &LiveExitMismatch{}
+	}
 }
 
 // LoadExit returns the metadata record for one exit, for callers

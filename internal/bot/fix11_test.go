@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
@@ -93,6 +94,15 @@ func fix11LiveOps(t *testing.T) (*Ops, *manage.Manager, *[]string) {
 			return nil
 		},
 		ExitIP: func(context.Context) string { return "" },
+		// 1.2.12: the verification poll moved to
+		// manage.WaitLiveExit; shrink it here so a
+		// failure-path SetExit does not wait the
+		// production 10s.
+		LiveExitPoll: manage.LiveExitPoll{
+			Interval:  10 * time.Millisecond,
+			Timeout:   100 * time.Millisecond,
+			Freshness: 2 * time.Second,
+		},
 	})
 	return ops, mgr, &reloads
 }

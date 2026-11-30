@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
@@ -41,6 +42,13 @@ type fakeSystemctl struct {
 	// fallback must verify the gateway is up before reporting
 	// success.
 	downAfterRestart bool
+	// onReload simulates the gateway publishing its live exit
+	// after a reload/restart (1.2.12: the gateway writes the
+	// live-exit file in Manager.Reload and at startup, and
+	// --set-exit verifies it). newTestEnv wires it to publish
+	// the just-switched current exit; a test clears it to
+	// simulate a gateway whose reload never lands.
+	onReload func()
 }
 
 func newFakeSystemctl() *fakeSystemctl {
@@ -94,10 +102,16 @@ func (f *fakeSystemctl) Restart(ctx context.Context, unit string) error {
 		f.states[unit] = "inactive"
 		f.mu.Unlock()
 	}
+	if f.restartErr == nil && !f.downAfterRestart && f.onReload != nil {
+		f.onReload()
+	}
 	return f.restartErr
 }
 func (f *fakeSystemctl) Reload(ctx context.Context, unit string) error {
 	f.record("reload " + unit)
+	if f.reloadErr == nil && f.onReload != nil {
+		f.onReload()
+	}
 	return f.reloadErr
 }
 func (f *fakeSystemctl) Status(ctx context.Context, unit string) string {
@@ -278,6 +292,16 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("manage.Open: %v", err)
 	}
 	e.mgr = mgr
+	// 1.2.12: a successful reload/restart publishes the live
+	// exit, the way the real gateway does (Manager.Reload /
+	// startup). --set-exit verifies it, so the fake must act
+	// like a healthy gateway; a test clears the hook to
+	// simulate a reload that never lands.
+	e.ctl.onReload = func() {
+		if cur, err := mgr.ExitStore().CurrentExit(); err == nil {
+			_ = mgr.PublishLiveExit(cur)
+		}
+	}
 	// Hermetic rule sets: seed the minimal domestic cache into
 	// the store's cache dir and point the manager's
 	// domestic-rules gate at it (PGW_RULESET_CACHE), so exit
@@ -333,10 +357,18 @@ func newTestEnv(t *testing.T) *testEnv {
 		Stdin:        strings.NewReader(""),
 		LookupEnv:    func(string) string { return "" },
 		AllowNonRoot: true,
-		OpenManager:  func() (*manage.Manager, error) { return mgr, nil },
-		RulesStore:   func() *rules.Store { return store },
-		Services:     e.svc,
-		PublicIP:     func(ctx context.Context) (string, error) { return "1.2.3.4", nil },
+		// 1.2.12: shrink the live-exit verification poll so a
+		// failure-path --set-exit does not wait the production
+		// 10s.
+		LiveExitPoll: manage.LiveExitPoll{
+			Interval:  10 * time.Millisecond,
+			Timeout:   100 * time.Millisecond,
+			Freshness: 2 * time.Second,
+		},
+		OpenManager: func() (*manage.Manager, error) { return mgr, nil },
+		RulesStore:  func() *rules.Store { return store },
+		Services:    e.svc,
+		PublicIP:    func(ctx context.Context) (string, error) { return "1.2.3.4", nil },
 		UpdateRules: func(ctx context.Context, offline, renderOnly bool) error {
 			e.updateRulesCalls++
 			e.updateRulesModes = append(e.updateRulesModes, [2]bool{offline, renderOnly})

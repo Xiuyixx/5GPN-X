@@ -57,6 +57,12 @@ func TestN6SetExitNoReloadWhenNoChangeOrGatewayInactive(t *testing.T) {
 	// Gateway active, but the switch is a no-op (node1 already
 	// active): the gateway already runs this exit, no signal.
 	setGatewayActiveD30(e, "active")
+	// 1.2.12: the no-op switch verifies the live exit, so the
+	// gateway must have published it (it publishes at startup).
+	// Without this the verify fails and a forced reload fires.
+	if err := e.mgr.PublishLiveExit("node1"); err != nil {
+		t.Fatal(err)
+	}
 	if code := e.run("--set-exit", "node1"); code != exitOK {
 		t.Fatalf("--set-exit node1 again: exit %d: %s", code, e.errOut.String())
 	}
@@ -156,5 +162,127 @@ func TestN6SetExitRestartFallbackVerifiesGatewayIsUp(t *testing.T) {
 	cur, err := e.mgr.ExitStore().CurrentExit()
 	if err != nil || cur != "node1" {
 		t.Fatalf("current exit = %q, err %v, want node1 (the switch stays saved)", cur, err)
+	}
+}
+
+// 1.2.12 regressions: --set-exit must verify the gateway's
+// published live exit after a switch, the way the Bot does
+// since 1.2.11. Before this, the CLI only proved SIGHUP was
+// delivered: a reload that failed inside the gateway (1.2.10:
+// missing bridge config, reload rolled back to DIRECT while
+// current-exit already said WTT) was invisible, so the CLI
+// announced "Default exit active" while the data plane stayed
+// on the old exit.
+
+// TestSetExitReportsFailedReload pins the 1.2.10 scenario via
+// the CLI: the gateway is on local, the user switches to
+// node1, SIGHUP is delivered, but the reload fails inside the
+// gateway (the live exit never moves). --set-exit must NOT
+// report success -- it must name the exit the gateway is
+// still on, and the switch stays saved.
+func TestSetExitReportsFailedReload(t *testing.T) {
+	e := newTestEnv(t)
+	if code := e.run("--add-exit", "node1", ssURI); code != exitOK {
+		t.Fatalf("--add-exit: exit %d: %s", code, e.errOut.String())
+	}
+	setGatewayActiveD30(e, "active")
+	// The gateway starts on local: publish it, then break the
+	// publish hook so the reload never lands (SIGHUP delivered,
+	// live exit stays local).
+	if err := e.mgr.PublishLiveExit("local"); err != nil {
+		t.Fatal(err)
+	}
+	e.ctl.onReload = nil
+	if code := e.run("--set-exit", "node1"); code != exitErr {
+		t.Fatalf("--set-exit with a failed reload: exit %d, want %d (out %q)", code, exitErr, e.out.String())
+	}
+	if !strings.Contains(e.errOut.String(), "did not confirm the new exit") {
+		t.Fatalf("--set-exit stderr %q, want it to say the gateway did not confirm the new exit", e.errOut.String())
+	}
+	if !strings.Contains(e.errOut.String(), "still running on local") {
+		t.Fatalf("--set-exit stderr %q, want it to name the exit the gateway is still on", e.errOut.String())
+	}
+	if strings.Contains(e.out.String(), "Default exit active: node1") {
+		t.Fatalf("--set-exit output %q, must not claim the switch is active", e.out.String())
+	}
+	cur, err := e.mgr.ExitStore().CurrentExit()
+	if err != nil || cur != "node1" {
+		t.Fatalf("current exit = %q, err %v, want node1 (the switch stays saved)", cur, err)
+	}
+}
+
+// TestSetExitReportsUnpublishedLiveExit pins the missing-file
+// case: a gateway that never published (pre-1.2.11, or one
+// that never started) leaves no live-exit file, so --set-exit
+// must say it cannot confirm the switch, not claim success.
+func TestSetExitReportsUnpublishedLiveExit(t *testing.T) {
+	e := newTestEnv(t)
+	if code := e.run("--add-exit", "node1", ssURI); code != exitOK {
+		t.Fatalf("--add-exit: exit %d: %s", code, e.errOut.String())
+	}
+	setGatewayActiveD30(e, "active")
+	// No live-exit file at all, and the reload does not publish
+	// one (a gateway that never published).
+	e.ctl.onReload = nil
+	if code := e.run("--set-exit", "node1"); code != exitErr {
+		t.Fatalf("--set-exit with no live-exit file: exit %d, want %d (out %q)", code, exitErr, e.out.String())
+	}
+	if !strings.Contains(e.errOut.String(), "has not published a live exit") {
+		t.Fatalf("--set-exit stderr %q, want it to say the gateway has not published a live exit", e.errOut.String())
+	}
+}
+
+// TestSetExitRecoversStaleGateway pins the no-op recovery:
+// current-exit already names node1, but the gateway is stale
+// on local (an earlier failed reload). Switching to node1
+// again must not say "active" with no reload -- it forces
+// one reload and, once the gateway lands, reports the switch.
+func TestSetExitRecoversStaleGateway(t *testing.T) {
+	e := newTestEnv(t)
+	if code := e.run("--add-exit", "node1", ssURI); code != exitOK {
+		t.Fatalf("--add-exit: exit %d: %s", code, e.errOut.String())
+	}
+	setGatewayActiveD30(e, "active")
+	if code := e.run("--set-exit", "node1"); code != exitOK {
+		t.Fatalf("--set-exit node1: exit %d: %s", code, e.errOut.String())
+	}
+	// Simulate the stale gateway: the live exit falls back
+	// to local while current-exit still says node1.
+	if err := e.mgr.PublishLiveExit("local"); err != nil {
+		t.Fatal(err)
+	}
+	before := countReloadCallsD30(e)
+	if code := e.run("--set-exit", "node1"); code != exitOK {
+		t.Fatalf("--set-exit node1 on a stale gateway: exit %d, want %d (err %q)", code, exitOK, e.errOut.String())
+	}
+	if !strings.Contains(e.out.String(), "Default exit active: node1") {
+		t.Fatalf("--set-exit output %q, want the switch reported after recovery", e.out.String())
+	}
+	if n := countReloadCallsD30(e); n <= before {
+		t.Fatalf("reload calls = %d, want a forced reload to recover the stale gateway", n)
+	}
+	if live, err := e.mgr.ExitStore().LiveExit(); err != nil || live != "node1" {
+		t.Fatalf("live exit after recovery = %q, %v, want node1", live, err)
+	}
+}
+
+// TestSetExitInactiveGatewayReportsSaved pins the inactive
+// case: with no running gateway there is nothing to verify
+// against, so --set-exit reports the switch as saved (it
+// takes effect at the next start) instead of claiming it is
+// active now.
+func TestSetExitInactiveGatewayReportsSaved(t *testing.T) {
+	e := newTestEnv(t)
+	if code := e.run("--add-exit", "node1", ssURI); code != exitOK {
+		t.Fatalf("--add-exit: exit %d: %s", code, e.errOut.String())
+	}
+	if code := e.run("--set-exit", "node1"); code != exitOK {
+		t.Fatalf("--set-exit node1 with an inactive gateway: exit %d, want %d (err %q)", code, exitOK, e.errOut.String())
+	}
+	if !strings.Contains(e.out.String(), "Default exit saved: node1 (gateway not running; takes effect at next start)") {
+		t.Fatalf("--set-exit output %q, want the saved-not-active line", e.out.String())
+	}
+	if n := countReloadCallsD30(e); n != 0 {
+		t.Fatalf("reload calls = %d, want 0 with an inactive gateway", n)
 	}
 }

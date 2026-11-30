@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
@@ -13,6 +14,7 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
 	"github.com/Xiuyixx/5GPN-X/internal/node"
+	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
 
 const exitsBorder = "=========================================="
@@ -245,6 +247,51 @@ func (c *CLI) cmdSetExit(ctx context.Context, name string) error {
 	for _, w := range warnings {
 		c.warnf("%s", w)
 	}
+	// 1.2.12: a switch is only "active" once the gateway's data
+	// plane is actually on the new exit. reloadGatewayForExit
+	// only proves SIGHUP was delivered (or the restart was
+	// issued); a reload that failed inside the gateway (the
+	// 1.2.10 root cause: missing bridge config, reload rolled
+	// back to DIRECT while current-exit already said WTT) was
+	// invisible, so --set-exit announced "Default exit active"
+	// while the data plane stayed on the old exit -- the same
+	// misreport the Bot fixed in 1.2.11. Verify the gateway's
+	// published live exit before confirming.
+	if !c.gatewayActive(ctx) {
+		// No gateway to verify against: the switch is saved
+		// and the gateway reads it at its next start. Say
+		// so instead of claiming it is active now.
+		c.okf("Default exit saved: %s (gateway not running; takes effect at next start)", name)
+		return nil
+	}
+	if changed {
+		// N6: signal the switch into the running gateway (SIGHUP
+		// reload, no restart); a failed reload falls back to a
+		// restart, and if both fail the switch stays saved but
+		// the command reports the apply failure.
+		since := time.Now()
+		if err := c.reloadGatewayForExit(ctx); err != nil {
+			return err
+		}
+		if err := m.WaitLiveExit(ctx, name, since, true, c.liveExitPoll()); err != nil {
+			return fmt.Errorf("exit switched but the gateway did not confirm the new exit: %w", err)
+		}
+	} else {
+		// No-op switch: the gateway should already be on this
+		// exit. Verify it is; a stale gateway (current-exit
+		// says name but the data plane is on an older exit,
+		// 1.2.10) gets one forced reload and a re-check, the
+		// way the Bot recovers it.
+		if err := m.WaitLiveExit(ctx, name, time.Time{}, false, c.liveExitPoll()); err != nil {
+			since := time.Now()
+			if rerr := c.reloadGatewayForExit(ctx); rerr != nil {
+				return rerr
+			}
+			if verr := m.WaitLiveExit(ctx, name, since, true, c.liveExitPoll()); verr != nil {
+				return fmt.Errorf("exit already set but the gateway did not confirm it: %w", verr)
+			}
+		}
+	}
 	// Always confirm success, even when the exit is already active:
 	// ApplyCurrentExit reports changed=false for a no-op switch, and
 	// the old "print only when changed" behaviour left `--set-exit
@@ -252,17 +299,28 @@ func (c *CLI) cmdSetExit(ctx context.Context, name string) error {
 	// with no output at all, looking like a silent failure (N7).
 	// The message is the same as for a real switch.
 	c.okf("Default exit active: %s", name)
-	if changed {
-		// N6: signal the switch into the running gateway (SIGHUP
-		// reload, no restart); a failed reload falls back to a
-		// restart, and if both fail the switch stays saved but
-		// the command reports the apply failure. A no-op switch
-		// needs no signal: the gateway already runs this exit.
-		if err := c.reloadGatewayForExit(ctx); err != nil {
-			return err
-		}
-	}
 	return nil
+}
+
+// gatewayActive reports whether the gateway service is running.
+// No service manager wired means "not active" (an unwired/test
+// CLI has no gateway to verify a switch against).
+func (c *CLI) gatewayActive(ctx context.Context) bool {
+	svc, err := c.services()
+	if err != nil {
+		return false
+	}
+	return service.IsActive(ctx, svc.Systemctl(), service.UnitGoRuntime)
+}
+
+// liveExitPoll is the live-exit verification poll (1.2.12):
+// the LiveExitPoll field overrides it in tests; zero means
+// manage.DefaultLiveExitPoll.
+func (c *CLI) liveExitPoll() manage.LiveExitPoll {
+	if c.LiveExitPoll.Timeout > 0 {
+		return c.LiveExitPoll
+	}
+	return manage.DefaultLiveExitPoll
 }
 
 func (c *CLI) cmdDelExit(ctx context.Context, name string) error {

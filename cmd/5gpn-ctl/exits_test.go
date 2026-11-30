@@ -291,6 +291,11 @@ func TestSetExitSwitchesCurrentExit(t *testing.T) {
 	if code := e.run("--add-exit", "node1", ssURI); code != exitOK {
 		t.Fatalf("add-exit: %s", e.errOut.String())
 	}
+	// 1.2.12: --set-exit verifies the gateway's live exit, so
+	// the gateway must be active for the success path (an
+	// inactive gateway reports "saved, takes effect at next
+	// start" instead of "active").
+	setGatewayActiveD30(e, "active")
 	if code := e.run("--set-exit", "node1"); code != exitOK {
 		t.Fatalf("set-exit node1: exit %d: %s", code, e.errOut.String())
 	}
