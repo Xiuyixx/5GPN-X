@@ -462,6 +462,13 @@ func TestBridgeConfig(t *testing.T) {
 	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
 		t.Fatalf("decode bridge config: %v", err)
 	}
+	// The bridge log stays at warn: info logs every
+	// inbound/outbound connection, which grew the bridge log
+	// to gigabytes under scanner traffic.
+	logCfg, ok := cfg["log"].(map[string]any)
+	if !ok || logCfg["level"] != "warn" {
+		t.Errorf("log = %v, want {\"level\": \"warn\"}", cfg["log"])
+	}
 	// No TUN inbound, no sniff rule, no route rules, no rule-set:
 	// the config is exactly one SOCKS inbound + one outbound +
 	// route.final (the default destination, not a rule).

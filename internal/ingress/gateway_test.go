@@ -1045,6 +1045,61 @@ func TestGatewayDialFailureIsCountedAndLogged(t *testing.T) {
 	}
 }
 
+// A dial failure for a recently-dead target is counted but NOT
+// logged: the failure that marked the target dead was already
+// logged, and retries to it (mostly external scanners hitting the
+// gateway's own IP) otherwise flood the journal — ~90% of
+// dial-failure lines were recently-dead. The DialErrors counter
+// still moves so the failure rate stays visible in stats.
+func TestGatewayRecentlyDeadDialFailureIsCountedNotLogged(t *testing.T) {
+	var mu sync.Mutex
+	var logs []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	reg := egress.NewRegistry()
+	if err := reg.Register("node1", &recentlyDeadDialer{}); err != nil {
+		t.Fatal(err)
+	}
+	g := startGateway(t, GatewayConfig{
+		TLSListen: "127.0.0.1:0",
+		Direct:    &fakeDialer{backend: "127.0.0.1:1"},
+		Registry:  reg,
+		Policy:    fakePolicy{decision: policy.Decision{Action: "node1", Rule: "DOMAIN-SUFFIX,api.example.test"}},
+		Logf:      logf,
+	})
+	conn, err := net.Dial("tcp", g.TLSAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write(buildClientHello(t, "api.example.test"))
+	buf := make([]byte, 64)
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatal("expected close for a dead exit dial")
+	}
+	if snap := g.Snapshot(); snap.DialErrors != 1 {
+		t.Fatalf("snapshot=%+v, want DialErrors=1", snap)
+	}
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if strings.Contains(joined, `dial "api.example.test:443"`) {
+		t.Fatalf("logs=%q, want no dial-failure line for a recently-dead target", joined)
+	}
+}
+
+// recentlyDeadDialer fails every dial as a recently-dead target,
+// the way the bad-target cache reports a target it just marked.
+type recentlyDeadDialer struct{}
+
+func (d *recentlyDeadDialer) DialContext(_ context.Context, target string) (net.Conn, error) {
+	return nil, fmt.Errorf("%w: %s", egress.ErrRecentlyDead, target)
+}
+
 // P1: a bare proxy decision whose egress is DIRECT is dialled
 // straight out by the gateway (pickDialer), not dropped as an
 // unknown exit — DoT synthesised the domain to the gateway, the

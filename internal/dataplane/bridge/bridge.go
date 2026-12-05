@@ -4,7 +4,7 @@
 // One exit = one sing-box process = one configuration:
 //
 //	{
-//	  "log": {"level": "info"},
+//	  "log": {"level": "warn"},
 //	  "inbounds": [
 //	    {"type": "socks", "tag": "socks-in",
 //	     "listen": "127.0.0.1", "listen_port": <socksPort>}
@@ -67,7 +67,11 @@ func Config(tag string, m outbounds.Mapped, socksPort int) ([]byte, error) {
 		return nil, fmt.Errorf("bridge config for %q: both outbound and endpoint mapped", tag)
 	}
 	cfg := map[string]any{
-		"log": map[string]any{"level": "info"},
+		// warn, not info: info logs every inbound/outbound
+		// connection, which grew the bridge log to gigabytes
+		// under scanner traffic; warn keeps errors visible
+		// while the per-connection lines stay out.
+		"log": map[string]any{"level": "warn"},
 		"inbounds": []any{
 			map[string]any{
 				"type":        "socks",

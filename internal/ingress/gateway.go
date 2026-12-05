@@ -717,12 +717,22 @@ func (g *Gateway) handle(client net.Conn, port int, ctx context.Context) {
 		// exactly like a healthy one in the logs while every
 		// connection was dropped. Log the target, the decided
 		// egress and the error, so the operator can see it.
+		// Exception: a recently-dead target is NOT logged —
+		// the failure that marked it dead was already logged,
+		// and retries to it (mostly external scanners hitting
+		// the gateway's own IP) otherwise flood the journal:
+		// ~90% of dial-failure lines were recently-dead.
+		// The counter still moves, so the failure rate stays
+		// visible in stats.
 		g.stats.DialErrors.Add(1)
 		attempts := 1
 		if dd, ok := dialer.(*egress.DirectDialer); ok {
 			attempts = dd.LastAttempts()
 		}
-		g.logf("gateway: dial %q via %s (%s) failed: %v (client=%s dial_ms=%d class=%s attempts=%d)", target, dec.Action, dec.Rule, err, ip, dialMs, egress.ClassifyDialError(err), attempts)
+		class := egress.ClassifyDialError(err)
+		if class != "recently-dead" {
+			g.logf("gateway: dial %q via %s (%s) failed: %v (client=%s dial_ms=%d class=%s attempts=%d)", target, dec.Action, dec.Rule, err, ip, dialMs, class, attempts)
+		}
 		return
 	}
 	g.stats.DialOK.Add(1)
