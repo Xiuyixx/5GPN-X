@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -445,5 +446,87 @@ func TestCompareVersions(t *testing.T) {
 	}
 	if _, err := compareVersions("banana", "1.0.0"); err == nil {
 		t.Error("unparsable version must be an error")
+	}
+}
+
+// TestUpdaterDownloadRetriesTransientFailures pins the 1.2.15
+// fix: the 1.2.14 Bot update failed with "context deadline
+// exceeded (Client.Timeout ...)" because a slow download
+// tripped the shared 60s client timeout and nothing retried
+// it. A download that drops the connection and then answers
+// 500 must be retried and succeed; on the old code (no retry)
+// the first failure is fatal.
+func TestUpdaterDownloadRetriesTransientFailures(t *testing.T) {
+	tarball, _, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch attempts.Add(1) {
+		case 1:
+			// Drop the connection without a response.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		case 2:
+			http.Error(w, "upstream overloaded", http.StatusBadGateway)
+		default:
+			w.Write(tarball)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	u := NewUpdater(UpdaterConfig{CurrentVersion: "1.3.0"})
+	dir := t.TempDir()
+	path, err := u.download(context.Background(), srv.URL+"/dl/"+name, dir, name)
+	if err != nil {
+		t.Fatalf("download with transient failures: %v", err)
+	}
+	if got := readFile(t, path); got != string(tarball) {
+		t.Fatalf("downloaded %d bytes, want %d", len(got), len(tarball))
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("attempts = %d, want 3 (drop, 500, success)", got)
+	}
+}
+
+// TestUpdaterDownloadTimeoutIsGenerous pins the 1.2.15
+// timeout: asset downloads get a 10-minute client timeout,
+// while the GitHub API fetch keeps the shared 60s timeout.
+func TestUpdaterDownloadTimeoutIsGenerous(t *testing.T) {
+	u := NewUpdater(UpdaterConfig{})
+	if downloadTimeout != 10*time.Minute {
+		t.Fatalf("downloadTimeout = %v, want 10m", downloadTimeout)
+	}
+	if got := u.downloadClient().Timeout; got != downloadTimeout {
+		t.Fatalf("download client timeout = %v, want %v", got, downloadTimeout)
+	}
+	if got := u.httpClient().Timeout; got != 60*time.Second {
+		t.Fatalf("API client timeout = %v, want 60s", got)
+	}
+}
+
+// TestUpdaterDownloadDoesNotRetryNotFound pins the fail-fast
+// half of the retry rule: a 404 is not transient, so the
+// download must fail after exactly one attempt instead of
+// burning retries on a release that does not exist.
+func TestUpdaterDownloadDoesNotRetryNotFound(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	u := NewUpdater(UpdaterConfig{CurrentVersion: "1.3.0"})
+	if _, err := u.download(context.Background(), srv.URL+"/dl/missing.tar.gz", t.TempDir(), "missing.tar.gz"); err == nil {
+		t.Fatal("download of a missing asset must fail")
+	} else if !strings.Contains(err.Error(), "404") {
+		t.Fatalf("download error = %v, want a 404", err)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("attempts = %d, want 1 (no retry on 404)", got)
 	}
 }

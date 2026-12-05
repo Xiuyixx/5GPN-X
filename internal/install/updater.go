@@ -72,7 +72,10 @@ type UpdaterConfig struct {
 	// /var/backups/5gpn.
 	BackupDir string
 	// HTTPClient talks to api.github.com and the download host.
-	// Default http.DefaultClient with a 60s timeout.
+	// Default http.DefaultClient with a 60s timeout. The 60s
+	// timeout bounds the GitHub API fetch; asset downloads use
+	// a copy with the generous downloadTimeout instead
+	// (downloadClient).
 	HTTPClient *http.Client
 	// Systemctl restarts the gateway and answers is-active. Nil
 	// means the real systemctl.
@@ -214,6 +217,27 @@ const maxDownloadBytes = 64 << 20
 // ~8 MB each; 64 MiB per file and twice that in total leave ample
 // headroom while bounding a malicious tarball.
 const maxBinaryBytes = 64 << 20
+
+// downloadTimeout bounds one asset download (tarball or
+// checksums). The shared client caps the whole request at 60s,
+// which a slow link to the release host trips on the ~8 MB
+// tarball — 1.2.14 failed in the Bot with "context deadline
+// exceeded (Client.Timeout or context cancellation while
+// reading body)". 10 minutes is ample for an 8 MB asset and
+// still bounds a stalled download; the 64 MiB size cap is the
+// other guard. The GitHub API fetch keeps the short shared
+// timeout (fetchRelease).
+const downloadTimeout = 10 * time.Minute
+
+// downloadAttempts is how many times download() tries a
+// transient failure (network error, timeout, 5xx/429) before
+// giving up. A 4xx response, an oversize body, or a cancelled
+// context fails on the first attempt; a checksum mismatch is
+// not a download error and is never retried.
+const downloadAttempts = 3
+
+// downloadBackoff is the pause between download attempts.
+const downloadBackoff = 2 * time.Second
 
 func (u *Updater) systemctl() service.Systemctl {
 	if u.cfg.Systemctl != nil {
@@ -363,25 +387,73 @@ func assetNames(tag string) (tarball, checksums string) {
 		fmt.Sprintf("5gpn-x-%s-checksums.txt", ver)
 }
 
+// downloadClient is the HTTP client for asset downloads: the
+// shared client with the generous download timeout. The GitHub
+// API fetch keeps the short shared timeout.
+func (u *Updater) downloadClient() *http.Client {
+	c := *u.httpClient()
+	c.Timeout = downloadTimeout
+	return &c
+}
+
 // download fetches a URL into dir and returns the file path.
+// Transient failures (network error, client timeout, 5xx/429)
+// are retried up to downloadAttempts times with a short
+// backoff; a 4xx response, an oversize body, or a cancelled
+// context fails immediately.
 func (u *Updater) download(ctx context.Context, url, dir, name string) (string, error) {
+	var lastErr error
+	for attempt := 1; attempt <= downloadAttempts; attempt++ {
+		path, err, retryable := u.downloadOnce(ctx, url, dir, name)
+		if err == nil {
+			return path, nil
+		}
+		if !retryable {
+			return "", err
+		}
+		lastErr = err
+		if attempt == downloadAttempts {
+			break
+		}
+		log.Printf("update: download %s failed (attempt %d/%d): %v; retrying in %s", url, attempt, downloadAttempts, err, downloadBackoff)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(downloadBackoff):
+		}
+	}
+	return "", fmt.Errorf("download %s failed after %d attempts: %w", url, downloadAttempts, lastErr)
+}
+
+// downloadOnce performs a single download attempt. The bool
+// reports whether the failure is transient (network error,
+// client timeout, 5xx/429) and worth retrying. A 4xx response,
+// an oversize body, a local file error, or a cancelled context
+// is not retryable.
+func (u *Updater) downloadOnce(ctx context.Context, url, dir, name string) (string, error, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", err
+		return "", err, false
 	}
 	req.Header.Set("User-Agent", "5gpn-x-updater")
-	resp, err := u.httpClient().Do(req)
+	resp, err := u.downloadClient().Do(req)
 	if err != nil {
-		return "", err
+		// A dead caller context means the update itself was
+		// cancelled: retrying would fail the same way. Any
+		// other transport error (including the download
+		// client's own timeout) is transient.
+		return "", err, ctx.Err() == nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download %s: %s", url, resp.Status)
+		retryable := resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode >= 500 && resp.StatusCode < 600)
+		return "", fmt.Errorf("download %s: %s", url, resp.Status), retryable
 	}
 	path := filepath.Join(dir, name)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return "", err
+		return "", err, false
 	}
 	// Cap the download: a response larger than maxDownloadBytes
 	// aborts instead of filling the disk (the release tarball is
@@ -390,14 +462,14 @@ func (u *Updater) download(ctx context.Context, url, dir, name string) (string, 
 	if err != nil {
 		f.Close()
 		_ = os.Remove(path)
-		return "", err
+		return "", err, ctx.Err() == nil
 	}
 	if n > maxDownloadBytes {
 		f.Close()
 		_ = os.Remove(path)
-		return "", fmt.Errorf("download %s exceeds %d bytes", url, maxDownloadBytes)
+		return "", fmt.Errorf("download %s exceeds %d bytes", url, maxDownloadBytes), false
 	}
-	return path, f.Close()
+	return path, f.Close(), false
 }
 
 // verifyChecksum checks file against the sha256sum-format
