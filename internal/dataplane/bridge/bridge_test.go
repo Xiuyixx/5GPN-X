@@ -17,7 +17,7 @@ import (
 
 // Golden tests: URI -> sing-box outbound JSON, compared field by
 // field against the values DATAPLANE_SPIKE.md §2 says pass
-// `sing-box check` on sing-box 1.14.5. The expected JSON below was
+// `sing-box check` on sing-box 1.14.7. The expected JSON below was
 // derived by hand from the spike's mapping table (§2, §2.1, §2.2),
 // not copied from a generated config; TestSingBoxCheck then runs
 // the real `sing-box check` over bridge configs built from the same
@@ -567,7 +567,7 @@ func TestBridgeConfigErrors(t *testing.T) {
 // sing-box check over the generated bridge configs
 // ---------------------------------------------------------------------------
 
-// findSingBox locates a sing-box 1.14.5 binary: $SINGBOX_BIN first,
+// findSingBox locates a sing-box 1.14.7 binary: $SINGBOX_BIN first,
 // then the spike's /tmp download location, then PATH. It returns ""
 // when none is found and the test is skipped (the sandbox cannot
 // always download it; the server re-run is then required).
@@ -575,7 +575,7 @@ func findSingBox(t *testing.T) string {
 	t.Helper()
 	for _, cand := range []string{
 		os.Getenv("SINGBOX_BIN"),
-		"/tmp/singbox-1.14.5/sing-box-1.14.5-linux-amd64/sing-box",
+		"/tmp/singbox-1.14.7/sing-box-1.14.7-linux-amd64/sing-box",
 	} {
 		if cand != "" {
 			if _, err := os.Stat(cand); err == nil {
@@ -596,14 +596,14 @@ func TestSingBoxCheck(t *testing.T) {
 
 	bin := findSingBox(t)
 	if bin == "" {
-		t.Skip("no sing-box binary available (set SINGBOX_BIN to a 1.14.5 binary to run this test); re-run on the server")
+		t.Skip("no sing-box binary available (set SINGBOX_BIN to a 1.14.7 binary to run this test); re-run on the server")
 	}
 	versionOut, err := exec.Command(bin, "version").Output()
 	if err != nil {
 		t.Fatalf("sing-box version failed: %v", err)
 	}
-	if !strings.Contains(string(versionOut), "1.14.5") {
-		t.Skipf("sing-box binary is not 1.14.5, skipping: %s", strings.TrimSpace(string(versionOut)))
+	if !strings.Contains(string(versionOut), "1.14.7") {
+		t.Skipf("sing-box binary is not 1.14.7, skipping: %s", strings.TrimSpace(string(versionOut)))
 	}
 
 	// One bridge config per exit, each with its own SOCKS port.

@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
 ```
 
-脚本固定安装 Release `v1.2.13`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
+脚本固定安装 Release `v1.2.14`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
 
 手动安装（备选）：把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
 
@@ -125,7 +125,7 @@ dig +tls @dns.example.com -p 853 youtube.com
 
 安装会修改系统服务、路由和网络规则，建议在维护窗口操作并保留云厂商控制台。默认不清空主机防火墙；`FIREWALL_MODE=auto` 增量放行所需端口，`FIREWALL_MODE=managed` 才会接管 INPUT 防火墙，使用前请确认 SSH 端口。
 
-sing-box 使用锁定版本 `1.14.5` 及 SHA256 校验；mihomo 与 mosdns 已退役，不再下载或安装，旧版本号只出现在历史说明里。
+sing-box 使用锁定版本 `1.14.7` 及 SHA256 校验；mihomo 与 mosdns 已退役，不再下载或安装，旧版本号只出现在历史说明里。
 
 安装意味着信任本仓库 GitHub `main`；固定 SHA 可以复现源码，但不是发布签名认证。首次安装涉及的系统包、网络规则和服务更改不支持跨阶段全量回滚；升级中的局部事务保护也不等于整台主机能原子恢复。
 

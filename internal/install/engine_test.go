@@ -21,7 +21,7 @@ const fakeSingBoxScript = `#!/bin/sh
 cfg=""
 case "$1" in
   version)
-    echo "sing-box version ${FAKE_VERSION:-1.14.5}"
+    echo "sing-box version ${FAKE_VERSION:-1.14.7}"
     echo "Environment: go1.27.4 linux/amd64"
     echo "Tags: with_gvisor,with_quic,with_clash_api"
     exit 0

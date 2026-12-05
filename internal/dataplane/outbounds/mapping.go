@@ -1,5 +1,5 @@
 // Package outbounds maps a parsed proxy node (internal/node.Parsed) or a
-// WireGuard exit (internal/migrate.WireGuardExit) to the sing-box 1.14.5
+// WireGuard exit (internal/migrate.WireGuardExit) to the sing-box 1.14.7
 // outbound / endpoint JSON objects described in DATAPLANE_SPIKE.md §2.
 // Per-exit bridge configurations are rendered from these objects by
 // internal/dataplane/bridge; this package only does the mapping.
@@ -14,11 +14,11 @@
 // emits is the same as under the old TUN plan).
 //
 // The mapping table in the spike was verified against the sing-box
-// 1.14.5 source (option/*OutboundOptions) and with `sing-box check`;
+// 1.14.7 source (option/*OutboundOptions) and with `sing-box check`;
 // the golden tests in internal/dataplane/bridge/bridge_test.go
 // reproduce those check-passed values field by field, and that
 // package's TestSingBoxCheck runs `sing-box check` over the
-// generated bridge configurations when a 1.14.5 binary is available
+// generated bridge configurations when a 1.14.7 binary is available
 // (see the test for where it looks).
 //
 // Decisions recorded here (spike §8 leftovers):
@@ -62,7 +62,7 @@ import (
 type Outbound map[string]any
 
 // Endpoint is one sing-box endpoint JSON object. WireGuard is the only
-// endpoint type we produce: sing-box 1.14.5 has no "wireguard"
+// endpoint type we produce: sing-box 1.14.7 has no "wireguard"
 // outbound (spike §2), so a WireGuard exit lands here, not in
 // Mapped.Outbound. A bridge config for a WireGuard exit therefore
 // names the endpoint tag as route.final (see
@@ -472,7 +472,7 @@ func mapVLess(tag string, p *node.Parsed, base func(string) Outbound, warnings *
 }
 
 // vlessTLS builds the TLS object for VLESS, including Reality.
-// Reality REQUIRES uTLS in sing-box 1.14.5
+// Reality REQUIRES uTLS in sing-box 1.14.7
 // (common/tls/reality_client.go: "uTLS is required by reality
 // client"): a reality config without tls.utls fails at init, so the
 // fingerprint is always emitted alongside reality (defaulting to
@@ -518,7 +518,7 @@ func vlessTLS(tag string, p *node.Parsed) (map[string]any, error) {
 	return tls, nil
 }
 
-// utlsFingerprints is the fingerprint vocabulary sing-box 1.14.5
+// utlsFingerprints is the fingerprint vocabulary sing-box 1.14.7
 // accepts for tls.utls.fingerprint.
 var utlsFingerprints = map[string]bool{
 	"chrome": true, "firefox": true, "safari": true,

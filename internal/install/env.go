@@ -21,7 +21,7 @@ const (
 	// service.GoToolchainVersion.
 	DefaultGoToolchainVersion = "1.23.12"
 	// SingBoxVersion is the locked sing-box version (spike §5).
-	SingBoxVersion = "1.14.5"
+	SingBoxVersion = "1.14.7"
 )
 
 // Default upstream lists, identical to install.sh

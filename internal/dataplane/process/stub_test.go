@@ -27,7 +27,7 @@ import (
 // sing-box binary. It understands the three subcommands this
 // package invokes:
 //
-//	version          prints "sing-box version ${FAKE_VERSION:-1.14.5}"
+//	version          prints "sing-box version ${FAKE_VERSION:-1.14.7}"
 //	check -c <file>  exits 1 when the file is missing or contains
 //	                 BAD_CONFIG (stderr carries a sing-box-like
 //	                 error), else 0
@@ -43,7 +43,7 @@ const fakeSingBoxScript = `#!/bin/sh
 cfg=""
 case "$1" in
   version)
-    echo "sing-box version ${FAKE_VERSION:-1.14.5}"
+    echo "sing-box version ${FAKE_VERSION:-1.14.7}"
     echo "Environment: go1.27.4 linux/amd64"
     echo "Tags: with_gvisor,with_quic,with_clash_api"
     exit 0

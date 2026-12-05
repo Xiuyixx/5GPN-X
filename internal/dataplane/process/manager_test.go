@@ -270,7 +270,7 @@ func TestFakeSingBoxProcess(t *testing.T) {
 	}
 	switch cmd {
 	case "version":
-		fmt.Fprintln(os.Stdout, "sing-box version 1.14.5")
+		fmt.Fprintln(os.Stdout, "sing-box version 1.14.7")
 		return
 	case "check":
 		data, err := os.ReadFile(cfgPath)

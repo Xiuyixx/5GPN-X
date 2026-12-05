@@ -128,7 +128,7 @@ sudo /opt/5gpn/bin/5gpn-ctl --setup-tgbot
 | `5gpn-ios-profile.socket` + `5gpn-ios-profile@.service` | iOS 描述文件 HTTP（`:8111`，socket 激活） |
 | `update-mosdns-rules.timer` + `update-mosdns-rules.service` | 每周日 03:00 更新内置规则集 |
 | `certbot.timer` | 证书续期 |
-| `5gpn-singbox@.service` | 每出口一个 sing-box SOCKS5 桥实例（`1.14.5`） |
+| `5gpn-singbox@.service` | 每出口一个 sing-box SOCKS5 桥实例（`1.14.7`） |
 
 已退役，不再安装或运行：`mosdns`、`sniproxy`、`wa-shim`、`quic-proxy.service`（UDP `:443` 改由 `5gpn-go.service` 进程内提供，没有独立的 QUIC 二进制）、`5gpn-mihomo@.service`、`5gpn-exit.service`。
 

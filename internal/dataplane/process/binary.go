@@ -23,16 +23,16 @@ import (
 // directly; tests inject a fake that writes canned bytes.
 type Downloader = service.Downloader
 
-// SHA256 pins the official sing-box 1.14.5 tarballs
+// SHA256 pins the official sing-box 1.14.7 tarballs
 // (DATAPLANE_SPIKE.md §5, verified by two independent downloads).
 // Upstream ships NO checksum file for this release (no
 // sha256sums.txt / .sha256 / .sig among the 100+ release assets;
-// .../download/v1.14.5/sha256sums.txt is a 404), so the digests are
+// .../download/v1.14.7/sha256sums.txt is a 404), so the digests are
 // pinned here in code, exactly like the mihomo/mosdns locking the
 // shell installers already did — never downloaded and trusted.
 var SHA256 = map[string]string{
-	"amd64": "ca57e405be6b7dc79a0efa91823a0cc4d81138cbe4a9aacbfd749c65e6fca3b2",
-	"arm64": "1bd0560b1afd4695fb29a28f86131f8426f6cd3ac5f6e844cafae0ab6f493023",
+	"amd64": "f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a",
+	"arm64": "281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a",
 }
 
 // TarballSize is the expected byte size of each official tarball
@@ -40,12 +40,12 @@ var SHA256 = map[string]string{
 // even hashing, so a truncated download fails fast with a clear
 // message instead of a bare checksum mismatch.
 var TarballSize = map[string]int64{
-	"amd64": 31466443,
-	"arm64": 28867170,
+	"amd64": 32006206,
+	"arm64": 29416390,
 }
 
-// ReleaseBase is the GitHub release download base for v1.14.5.
-const ReleaseBase = "https://github.com/SagerNet/sing-box/releases/download/v1.14.5"
+// ReleaseBase is the GitHub release download base for v1.14.7.
+const ReleaseBase = "https://github.com/SagerNet/sing-box/releases/download/v1.14.7"
 
 // Spec is one locked sing-box tarball: version, arch, URL, pinned
 // SHA256 and expected size.
@@ -58,7 +58,7 @@ type Spec struct {
 }
 
 // FileName is the release asset name, e.g.
-// sing-box-1.14.5-linux-amd64.tar.gz.
+// sing-box-1.14.7-linux-amd64.tar.gz.
 func (s Spec) FileName() string { return filepath.Base(s.URL) }
 
 // SpecFor returns the locked spec for arch ("" means the runtime's

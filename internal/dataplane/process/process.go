@@ -12,7 +12,7 @@
 // instance (NEXT_ALIGNMENT.md §2.4).
 //
 // What lives here:
-//   - binary.go: sing-box 1.14.5 download (SHA256 pinned in code —
+//   - binary.go: sing-box 1.14.7 download (SHA256 pinned in code —
 //     upstream ships no checksum file, DATAPLANE_SPIKE.md §5),
 //     extraction, install and `sing-box version` verification.
 //   - process.go: one Instance's lifecycle (start / graceful stop /
@@ -46,7 +46,7 @@ import (
 )
 
 // Version is the locked sing-box version (DATAPLANE_SPIKE.md §5).
-const Version = "1.14.5"
+const Version = "1.14.7"
 
 // Default paths, mirroring the project's production layout
 // (/opt/5gpn/bin, /opt/5gpn/etc; see internal/service and

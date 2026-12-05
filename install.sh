@@ -58,7 +58,7 @@ set -euo pipefail
 # installed-commit marker the installer writes always matches what
 # was built. Do NOT follow "latest": the self-update backend keys
 # off tags, and latest can move under the user.
-VERSION="1.2.13"
+VERSION="1.2.14"
 COMMIT="d15fd3418b2c289100033638a8499bdae84c4b68"
 REPO="Xiuyixx/5GPN-X"
 

@@ -13,27 +13,27 @@ func TestSpecForPinsVersionAndHashes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if amd64.Version != "1.14.5" {
-		t.Fatalf("version = %q, want 1.14.5", amd64.Version)
+	if amd64.Version != "1.14.7" {
+		t.Fatalf("version = %q, want 1.14.7", amd64.Version)
 	}
-	if amd64.SHA256 != "ca57e405be6b7dc79a0efa91823a0cc4d81138cbe4a9aacbfd749c65e6fca3b2" {
+	if amd64.SHA256 != "f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a" {
 		t.Fatalf("amd64 SHA256 mismatch: %s", amd64.SHA256)
 	}
-	if amd64.Size != 31466443 {
-		t.Fatalf("amd64 size = %d, want 31466443", amd64.Size)
+	if amd64.Size != 32006206 {
+		t.Fatalf("amd64 size = %d, want 32006206", amd64.Size)
 	}
-	if amd64.URL != "https://github.com/SagerNet/sing-box/releases/download/v1.14.5/sing-box-1.14.5-linux-amd64.tar.gz" {
+	if amd64.URL != "https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64.tar.gz" {
 		t.Fatalf("amd64 URL = %s", amd64.URL)
 	}
 	arm64, err := SpecFor("arm64")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if arm64.SHA256 != "1bd0560b1afd4695fb29a28f86131f8426f6cd3ac5f6e844cafae0ab6f493023" {
+	if arm64.SHA256 != "281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a" {
 		t.Fatalf("arm64 SHA256 mismatch: %s", arm64.SHA256)
 	}
-	if arm64.Size != 28867170 {
-		t.Fatalf("arm64 size = %d, want 28867170", arm64.Size)
+	if arm64.Size != 29416390 {
+		t.Fatalf("arm64 size = %d, want 29416390", arm64.Size)
 	}
 	if _, err := SpecFor("riscv64"); err == nil {
 		t.Fatalf("unpinned arch should fail closed")
@@ -46,7 +46,7 @@ func TestSpecForPinsVersionAndHashes(t *testing.T) {
 func TestVerifyVersion(t *testing.T) {
 	dir := t.TempDir()
 	stub := writeStub(t, dir)
-	if v, err := VerifyVersion(context.Background(), stub); err != nil || v != "1.14.5" {
+	if v, err := VerifyVersion(context.Background(), stub); err != nil || v != "1.14.7" {
 		t.Fatalf("VerifyVersion = %q, %v", v, err)
 	}
 	t.Setenv("FAKE_VERSION", "1.14.4")
@@ -109,7 +109,7 @@ func TestInstallSuccess(t *testing.T) {
 	if err := Install(context.Background(), arch, dest, fakeDownloader(archive, nil)); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	if v, err := VerifyVersion(context.Background(), dest); err != nil || v != "1.14.5" {
+	if v, err := VerifyVersion(context.Background(), dest); err != nil || v != "1.14.7" {
 		t.Fatalf("installed binary version = %q, %v", v, err)
 	}
 	// U6: libcronet.so ships in the tarball but is NOT installed —

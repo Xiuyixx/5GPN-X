@@ -3,7 +3,7 @@
 服务器端透明代理网关：客户端无需安装代理软件，通过加密 DNS 和服务端分流访问网络。
 
 - 默认透明代理客户端网段：`172.22.0.0/16`
-- 当前版本：**1.2.13**（见 [CHANGELOG](CHANGELOG.md)）
+- 当前版本：**1.2.14**（见 [CHANGELOG](CHANGELOG.md)）
 - 支持：Ubuntu 20.04+、Debian 11+、RHEL 系 8+、Fedora 39+；`amd64` / `arm64`
 
 > 当前架构：全量 Go 实现，单模块、多二进制部署（`5gpn-go` 与 `5gpn-ctl`）。Go 网关直接接管入站流量（TCP/QUIC），sing-box 只做每出口一个 SOCKS5 协议桥，不用 TUN、不用 mihomo。旧 Shell/Python 实现已退役；`install.sh` 只是下载预构建安装器的一键引导脚本。Web 面板和广告拦截不在本项目范围内。
@@ -68,7 +68,7 @@ Android 私人 DNS ─┘             └► 其他目标：返回网关地址�
 
 - **加密 DNS**：设备通过 DoT（TCP `853`）连接服务器的原生 Go DNS 分流管线：国内域名返回真实地址直连，其他域名返回网关地址走代理；AAAA 与 HTTPS/SVCB 一律不返回；APNs（`push.apple.com`）返回真实地址，Gmail/Googlemail 的 IMAP、SMTP、POP 走网关代理（DoT 返回网关地址，网关从服务器直拨）。
 - **透明代理**：指定客户端网段的 TCP/QUIC 流量由 Go 网关直接接管：TCP 监听 `:80`/`:443`，peek SNI/Host 还原目标后按域名重新拨号；QUIC 由进程内服务处理 `:443` UDP。不用 TUN，不做 SNI 嗅探选路（sing-box 只做协议桥）。
-- **多出口**：本机直出、WireGuard，以及 SOCKS5、SS、VMess、Trojan、VLESS、Hysteria2、TUIC、AnyTLS、HTTP 等节点 URI。URI 出口由锁定版 sing-box `1.14.5`（SHA256 校验）以每出口一个 SOCKS5 桥实例提供。
+- **多出口**：本机直出、WireGuard，以及 SOCKS5、SS、VMess、Trojan、VLESS、Hysteria2、TUIC、AnyTLS、HTTP 等节点 URI。URI 出口由锁定版 sing-box `1.14.7`（SHA256 校验）以每出口一个 SOCKS5 桥实例提供。
 - **智能分流**：单一策略引擎 + 默认出口。判定顺序：内置前置（私网段、`172.22.0.0/16` 自连保护、APNs、Gmail、DoH 拦截）→ 自定义规则 → 应用分流 → 内置修正（国内直连）→ 默认出口。规则动作只有 `direct` / `block` / `proxy` / `proxy:<出口>`；应用设为 DIRECT 时走网关从服务器本机直拨，站点看到的是服务器 IP。GEOSITE 已废弃，规则集按名加载；GEOIP 只留 CN。
 - **Telegram Bot**：状态、出口、分流、域名/DNS、证书、重启、检查更新、iOS 二维码，全部在 Bot 里操作（见下）。
 - **低内存适配**：自动减少缓存、构建并发和服务资源占用。
@@ -126,7 +126,7 @@ sudo tail -n 120 /var/log/5gpn-install.log    # 安装或升级失败时
 
 ## 安全边界
 
-- sing-box 使用锁定版本 `1.14.5` 和 SHA256 校验；校验不匹配会中止安装。
+- sing-box 使用锁定版本 `1.14.7` 和 SHA256 校验；校验不匹配会中止安装。
 - 默认不清空主机防火墙；`FIREWALL_MODE=auto` 仅增量放行，`managed` 才接管 INPUT 防火墙，并会先处理检测到的 SSH 端口。
 - Telegram Bot 需要 root 执行服务管理、路由、防火墙和 `/etc` 配置写入；敏感配置文件按 root-only 权限保存。
 - 首次安装不是全量原子事务；升级有局部事务与备份保护。请在维护窗口操作并保留带外入口。
