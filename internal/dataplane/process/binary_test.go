@@ -197,3 +197,107 @@ var errTestNetworkDown = errString("network down")
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+// InstalledVersion reports whatever version the binary has — no
+// lock check. The Bot's sing-box auto-upgrade reads it to decide
+// whether the latest release is newer.
+func TestInstalledVersion(t *testing.T) {
+	dir := t.TempDir()
+	stub := writeStub(t, dir)
+	if v, err := InstalledVersion(context.Background(), stub); err != nil || v != "1.14.7" {
+		t.Fatalf("InstalledVersion = %q, %v", v, err)
+	}
+	t.Setenv("FAKE_VERSION", "1.14.8")
+	if v, err := InstalledVersion(context.Background(), stub); err != nil || v != "1.14.8" {
+		t.Fatalf("InstalledVersion with FAKE_VERSION=1.14.8 = %q, %v", v, err)
+	}
+	if _, err := InstalledVersion(context.Background(), filepath.Join(dir, "missing")); err == nil {
+		t.Fatalf("missing binary should fail")
+	}
+}
+
+func TestVerifyVersionFor(t *testing.T) {
+	dir := t.TempDir()
+	stub := writeStub(t, dir)
+	if v, err := VerifyVersionFor(context.Background(), stub, "1.14.7"); err != nil || v != "1.14.7" {
+		t.Fatalf("VerifyVersionFor 1.14.7 = %q, %v", v, err)
+	}
+	if _, err := VerifyVersionFor(context.Background(), stub, "1.14.8"); err == nil || !strings.Contains(err.Error(), "version mismatch") {
+		t.Fatalf("wrong wanted version should fail with mismatch, got %v", err)
+	}
+}
+
+// InstallVersion installs an arbitrary (unpinned) sing-box version:
+// the Bot's auto-upgrade path. The tarball comes from the official
+// GitHub release URL and the staged binary must report the
+// requested version.
+func TestInstallVersionSuccess(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FAKE_VERSION", "1.14.8")
+	archive := makeTarball(t, map[string]struct {
+		content []byte
+		mode    int64
+	}{"sing-box": {content: []byte(fakeSingBoxScript), mode: 0o755}})
+	var gotURL string
+	dl := func(ctx context.Context, url, dest string) error {
+		gotURL = url
+		return os.WriteFile(dest, archive, 0o600)
+	}
+	dest := filepath.Join(dir, "bin", "sing-box")
+	wantURL := "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64.tar.gz"
+	if err := InstallVersion(context.Background(), "1.14.8", "amd64", dest, dl, wantURL); err != nil {
+		t.Fatalf("InstallVersion: %v", err)
+	}
+	if gotURL != wantURL {
+		t.Fatalf("download URL = %q, want %q", gotURL, wantURL)
+	}
+	if v, err := InstalledVersion(context.Background(), dest); err != nil || v != "1.14.8" {
+		t.Fatalf("installed binary version = %q, %v", v, err)
+	}
+}
+
+func TestInstallVersionMismatchKeepsOldBinary(t *testing.T) {
+	dir := t.TempDir()
+	// The tarball's stub reports 1.14.7, but 1.14.8 was requested.
+	archive := makeTarball(t, map[string]struct {
+		content []byte
+		mode    int64
+	}{"sing-box": {content: []byte(fakeSingBoxScript), mode: 0o755}})
+	dest := filepath.Join(dir, "bin", "sing-box")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte("previous good binary")
+	if err := os.WriteFile(dest, old, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := InstallVersion(context.Background(), "1.14.8", "amd64", dest, fakeDownloader(archive, nil), "https://example.com/sing-box-1.14.8.tar.gz")
+	if err == nil || !strings.Contains(err.Error(), "version verification") {
+		t.Fatalf("expected version verification failure, got %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(old) {
+		t.Fatalf("version failure clobbered the installed binary")
+	}
+}
+
+func TestInstallVersionBadVersion(t *testing.T) {
+	dir := t.TempDir()
+	for _, bad := range []string{"v1.14.8", "1.14", "latest", "1.14.8/../../etc", ""} {
+		called := false
+		dl := func(ctx context.Context, url, dest string) error {
+			called = true
+			return nil
+		}
+		err := InstallVersion(context.Background(), bad, "amd64", filepath.Join(dir, "sing-box"), dl, "https://example.com/sing-box.tar.gz")
+		if err == nil || !strings.Contains(err.Error(), "invalid sing-box version") {
+			t.Fatalf("InstallVersion(%q) = %v, want invalid-version error", bad, err)
+		}
+		if called {
+			t.Fatalf("InstallVersion(%q) downloaded before validating the version", bad)
+		}
+	}
+}

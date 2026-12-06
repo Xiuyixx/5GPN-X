@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 	"github.com/Xiuyixx/5GPN-X/internal/version"
@@ -239,6 +240,22 @@ const downloadAttempts = 3
 // downloadBackoff is the pause between download attempts.
 const downloadBackoff = 2 * time.Second
 
+// singBoxRepo is the upstream sing-box repository whose latest
+// release the Bot's self-update auto-upgrades to on every update
+// click (1.2.17; user decision 2026-12-05). Fresh installs keep
+// the pinned version (process.Version) — only updates auto-upgrade.
+const singBoxRepo = "SagerNet/sing-box"
+
+// singBoxDownloadTimeout bounds one sing-box tarball download.
+// The tarball is ~30 MB; on the server's slow uplink (~34 KB/s)
+// that takes ~15 minutes, so the 10-minute asset timeout would
+// cut it off. 30 minutes covers the worst case with headroom.
+// The download is a single attempt (no retries): each attempt
+// restarts from zero, so retrying a timed-out 30 MB download
+// would only burn more time. A failure is fail-soft — the
+// 5GPN-X update still succeeds and the next update retries.
+const singBoxDownloadTimeout = 30 * time.Minute
+
 func (u *Updater) systemctl() service.Systemctl {
 	if u.cfg.Systemctl != nil {
 		return u.cfg.Systemctl
@@ -325,6 +342,124 @@ func (u *Updater) fetchRelease(ctx context.Context, tag string) (*githubRelease,
 		return nil, fmt.Errorf("GitHub release has no tag")
 	}
 	return &rel, nil
+}
+
+// fetchSingBoxLatest asks GitHub for the latest sing-box release
+// and returns its version (without the leading "v") and the
+// browser download URL of the tarball for this host's arch. The
+// URL comes from the release's own asset list, so a test server
+// can serve the tarball from anywhere.
+func (u *Updater) fetchSingBoxLatest(ctx context.Context) (string, string, error) {
+	url := u.cfg.APIBase + "/repos/" + singBoxRepo + "/releases/latest"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "5gpn-x-updater")
+	resp, err := u.httpClient().Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("GitHub sing-box releases API: %s", resp.Status)
+	}
+	var rel githubRelease
+	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+		return "", "", err
+	}
+	ver := strings.TrimPrefix(rel.TagName, "v")
+	if _, err := parseVersion(ver); err != nil {
+		return "", "", fmt.Errorf("sing-box latest tag %q is not a version: %w", rel.TagName, err)
+	}
+	want := "sing-box-" + ver + "-linux-" + runtime.GOARCH + ".tar.gz"
+	for _, a := range rel.Assets {
+		if a.Name == want {
+			return ver, a.BrowserDownloadURL, nil
+		}
+	}
+	return "", "", fmt.Errorf("sing-box release %s has no %s asset", rel.TagName, want)
+}
+
+// singBoxResult is the outcome of one sing-box auto-upgrade
+// attempt. Upgraded is false when the installed version is
+// already the latest, or when the upgrade failed (fail-soft).
+// Backup is the pre-upgrade binary's backup path, "" when
+// nothing was swapped — Apply restores it if the post-update
+// health check fails. Note is the one-line summary for the
+// update message; the full error goes to the log, not the note.
+type singBoxResult struct {
+	upgraded bool
+	version  string // installed version after the attempt ("" if none)
+	note     string
+	backup   string
+}
+
+func singBoxDisplayVersion(v string) string {
+	if v == "" {
+		return "未安装"
+	}
+	return v
+}
+
+// singBoxDownloader downloads a sing-box tarball in a single
+// attempt with the long sing-box timeout. It adapts downloadTo
+// to the process.Downloader shape (ctx, url, dest).
+func (u *Updater) singBoxDownloader() process.Downloader {
+	client := *u.httpClient()
+	client.Timeout = singBoxDownloadTimeout
+	return func(ctx context.Context, url, dest string) error {
+		err, _ := downloadTo(ctx, url, dest, &client)
+		return err
+	}
+}
+
+// upgradeSingBox upgrades the sing-box binary to the latest
+// upstream release, if one is newer than the installed binary.
+// It never fails the update: any failure is logged and reported
+// in the result, and the caller proceeds with the installed
+// sing-box. The swap happens before the gateway restart, so the
+// restarted gateway's bridges run the new binary.
+func (u *Updater) upgradeSingBox(ctx context.Context) singBoxResult {
+	dest := filepath.Join(u.cfg.BinDir, "sing-box")
+	current, err := process.InstalledVersion(ctx, dest)
+	if err != nil {
+		// No readable binary (missing or broken): install the
+		// latest from scratch instead of skipping.
+		log.Printf("update: sing-box version check failed (%v); installing latest", err)
+		current = ""
+	}
+	latest, tarballURL, err := u.fetchSingBoxLatest(ctx)
+	if err != nil {
+		log.Printf("update: sing-box latest check failed: %v", err)
+		return singBoxResult{version: current, note: "sing-box 仍为 " + singBoxDisplayVersion(current) + "（最新版查询失败）"}
+	}
+	if current != "" {
+		cmp, err := compareVersions(latest, current)
+		if err != nil {
+			log.Printf("update: sing-box version compare failed (%s vs %s): %v", latest, current, err)
+			return singBoxResult{version: current, note: "sing-box 仍为 " + current + "（版本比较失败）"}
+		}
+		if cmp <= 0 {
+			return singBoxResult{version: current, note: "sing-box 已是最新 " + current}
+		}
+	}
+	// Back up the running binary first: if the post-update health
+	// check fails, Apply restores it along with the 5GPN-X pair.
+	var backup string
+	if current != "" {
+		backup = u.backupPath("sing-box", current)
+		if err := u.backupBinary(dest, backup); err != nil {
+			log.Printf("update: sing-box backup failed: %v", err)
+			return singBoxResult{version: current, note: "sing-box 仍为 " + current + "（备份失败）", backup: backup}
+		}
+	}
+	if err := process.InstallVersion(ctx, latest, runtime.GOARCH, dest, u.singBoxDownloader(), tarballURL); err != nil {
+		log.Printf("update: sing-box auto-upgrade to %s failed: %v", latest, err)
+		return singBoxResult{version: current, note: "sing-box 仍为 " + singBoxDisplayVersion(current) + "（自动升级失败）", backup: backup}
+	}
+	return singBoxResult{upgraded: true, version: latest, note: "sing-box 已升到 " + latest, backup: backup}
 }
 
 // compareVersions compares two "v1.2.3" / "1.2.3" versions
@@ -431,45 +566,60 @@ func (u *Updater) download(ctx context.Context, url, dir, name string) (string, 
 // an oversize body, a local file error, or a cancelled context
 // is not retryable.
 func (u *Updater) downloadOnce(ctx context.Context, url, dir, name string) (string, error, bool) {
+	path := filepath.Join(dir, name)
+	if err, retryable := downloadTo(ctx, url, path, u.downloadClient()); err != nil {
+		return "", err, retryable
+	}
+	return path, nil, false
+}
+
+// downloadTo performs one GET to dest with client, capped at
+// maxDownloadBytes. The bool reports whether the failure is
+// transient (network error, client timeout, 5xx/429) and worth
+// retrying. A 4xx response, an oversize body, a local file error,
+// or a cancelled context is not retryable. Shared by downloadOnce
+// (the 5GPN-X asset path, 10-minute client, retried) and the
+// sing-box auto-upgrade (single attempt, 30-minute client).
+func downloadTo(ctx context.Context, url, dest string, client *http.Client) (error, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", err, false
+		return err, false
 	}
 	req.Header.Set("User-Agent", "5gpn-x-updater")
-	resp, err := u.downloadClient().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		// A dead caller context means the update itself was
 		// cancelled: retrying would fail the same way. Any
 		// other transport error (including the download
 		// client's own timeout) is transient.
-		return "", err, ctx.Err() == nil
+		return err, ctx.Err() == nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		retryable := resp.StatusCode == http.StatusTooManyRequests ||
 			(resp.StatusCode >= 500 && resp.StatusCode < 600)
-		return "", fmt.Errorf("download %s: %s", url, resp.Status), retryable
+		return fmt.Errorf("download %s: %s", url, resp.Status), retryable
 	}
-	path := filepath.Join(dir, name)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return "", err, false
+		return err, false
 	}
 	// Cap the download: a response larger than maxDownloadBytes
 	// aborts instead of filling the disk (the release tarball is
-	// ~8 MB; the checksums file is a few hundred bytes).
+	// ~8 MB, the sing-box tarball ~30 MB; the checksums file is a
+	// few hundred bytes).
 	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if err != nil {
 		f.Close()
-		_ = os.Remove(path)
-		return "", err, ctx.Err() == nil
+		_ = os.Remove(dest)
+		return err, ctx.Err() == nil
 	}
 	if n > maxDownloadBytes {
 		f.Close()
-		_ = os.Remove(path)
-		return "", fmt.Errorf("download %s exceeds %d bytes", url, maxDownloadBytes), false
+		_ = os.Remove(dest)
+		return fmt.Errorf("download %s exceeds %d bytes", url, maxDownloadBytes), false
 	}
-	return path, f.Close(), false
+	return f.Close(), false
 }
 
 // verifyChecksum checks file against the sha256sum-format
@@ -963,6 +1113,16 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	if err := u.swapBinaries(newFiles, fromVer, rel.TagName); err != nil {
 		return "", fmt.Errorf("install %s: %w", rel.TagName, err)
 	}
+	// Auto-upgrade sing-box to the latest release before the
+	// gateway restarts, so the restarted bridges run the new
+	// binary. Fail-soft: a failed upgrade never fails the
+	// 5GPN-X update; the outcome is reported in the message.
+	sb := u.upgradeSingBox(ctx)
+	if sb.upgraded {
+		log.Printf("update: sing-box auto-upgraded to %s", sb.version)
+	} else {
+		log.Printf("update: sing-box not upgraded: %s", sb.note)
+	}
 	notifyOnce := func(msg string) {
 		if u.cfg.Notify != nil {
 			u.cfg.Notify(msg)
@@ -978,8 +1138,15 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	if updateErr != nil {
 		// The new binaries did not come up healthy, or did not
 		// report the target version: roll back to the backed-up
-		// binaries and restart again.
+		// binaries and restart again. A swapped sing-box is
+		// restored too, so a bad sing-box cannot strand the
+		// rolled-back gateway on a binary it never ran.
 		rbErr := u.restoreBinaries(fromVer)
+		if sb.upgraded && sb.backup != "" {
+			if rErr := u.restoreOne(sb.backup, filepath.Join(u.cfg.BinDir, "sing-box")); rErr != nil {
+				rbErr = errors.Join(rbErr, fmt.Errorf("restore sing-box: %w", rErr))
+			}
+		}
 		var reErr error
 		if rbErr == nil {
 			reErr = u.restartAndCheck(ctx)
@@ -1014,10 +1181,12 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	// serves the old binary), and the marker tells the next
 	// Bot start to report the update.
 	u.restartBot(ctx)
+	msg := fmt.Sprintf("已更新到 %s", rel.TagName)
 	if recovered {
-		return fmt.Sprintf("已更新到 %s（已恢复上次未完成的更新）", rel.TagName), nil
+		msg += "（已恢复上次未完成的更新）"
 	}
-	return fmt.Sprintf("已更新到 %s", rel.TagName), nil
+	msg += "，" + sb.note
+	return msg, nil
 }
 
 // pruneBackups removes backup pairs for all but the newest keep

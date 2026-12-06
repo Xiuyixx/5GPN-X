@@ -87,13 +87,16 @@ func SpecFor(arch string) (Spec, error) {
 
 var versionRe = regexp.MustCompile(`sing-box version ([0-9]+\.[0-9]+\.[0-9]+)`)
 
-// VerifyVersion runs `<binary> version` and requires the output to
-// name exactly the locked version. It returns the version found.
-// The full output is included in the error (truncated) so a wrong
-// binary is diagnosable from the error alone.
-func VerifyVersion(ctx context.Context, binary string) (string, error) {
+// InstalledVersion runs `<binary> version` and returns the version
+// it reports, whatever it is — no lock check. The Bot's sing-box
+// auto-upgrade uses it to learn what is installed before deciding
+// whether the latest release is newer.
+func InstalledVersion(ctx context.Context, binary string) (string, error) {
 	if binary == "" {
 		return "", fmt.Errorf("sing-box binary path is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, binary, "version")
 	out, err := cmd.CombinedOutput()
@@ -104,10 +107,28 @@ func VerifyVersion(ctx context.Context, binary string) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("sing-box version output did not contain a version: %s", truncateOutput(strings.TrimSpace(string(out)), 2048))
 	}
-	if m[1] != Version {
-		return "", fmt.Errorf("sing-box version mismatch: want %s, got %s (output: %s)", Version, m[1], truncateOutput(strings.TrimSpace(string(out)), 2048))
-	}
 	return m[1], nil
+}
+
+// VerifyVersionFor runs `<binary> version` and requires the output
+// to name exactly want. It returns the version found. The full
+// output is included in the error (truncated) so a wrong binary is
+// diagnosable from the error alone.
+func VerifyVersionFor(ctx context.Context, binary, want string) (string, error) {
+	v, err := InstalledVersion(ctx, binary)
+	if err != nil {
+		return "", err
+	}
+	if v != want {
+		return "", fmt.Errorf("sing-box version mismatch: want %s, got %s", want, v)
+	}
+	return v, nil
+}
+
+// VerifyVersion runs `<binary> version` and requires the output to
+// name exactly the locked version. It returns the version found.
+func VerifyVersion(ctx context.Context, binary string) (string, error) {
+	return VerifyVersionFor(ctx, binary, Version)
 }
 
 // CheckConfig runs `sing-box check -c <configPath>` with ctx as the
@@ -177,6 +198,67 @@ func Install(ctx context.Context, arch, dest string, download Downloader) error 
 	if err := service.VerifySHA256(tmpName, spec.SHA256); err != nil {
 		return fmt.Errorf("sing-box %s/%s %w", spec.Version, spec.Arch, err)
 	}
+	return installFromTarball(ctx, tmpName, dest, spec.Version)
+}
+
+// singBoxVersionRe is the shape an auto-upgrade target must have:
+// a plain X.Y.Z, no leading "v", no suffix. Anything else is
+// rejected before a URL is built from it, so a bad GitHub tag can
+// never turn into a path traversal or a wrong download.
+var singBoxVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// InstallVersion downloads the sing-box tarball for an arbitrary
+// version (not the pinned lock) from tarballURL and installs it
+// at dest (0755), verifying the staged binary reports exactly
+// version first. Upstream ships no checksum file, so the
+// verification is the download coming from the official GitHub
+// release URL (taken from the release's own asset list) plus the
+// version check — the same standard the pinned install's version
+// check already applies. A failed download or version mismatch
+// never touches an already-installed binary.
+//
+// This is the Bot self-update's auto-upgrade path: the Bot asks
+// GitHub for the latest sing-box release and installs it on every
+// update click, instead of the locked version fresh installs use.
+// The pinned Install stays the fallback for fresh installs and
+// for when the auto-upgrade cannot reach GitHub.
+func InstallVersion(ctx context.Context, version, arch, dest string, download Downloader, tarballURL string) error {
+	if dest == "" {
+		return fmt.Errorf("sing-box install destination is required")
+	}
+	if !singBoxVersionRe.MatchString(version) {
+		return fmt.Errorf("invalid sing-box version %q (want X.Y.Z)", version)
+	}
+	if tarballURL == "" {
+		return fmt.Errorf("sing-box tarball URL is required")
+	}
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	if download == nil {
+		download = service.DefaultDownloader
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tmp, err := os.CreateTemp("", "sing-box-*.tar.gz")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpName)
+	if err := download(ctx, tarballURL, tmpName); err != nil {
+		return fmt.Errorf("download %s: %w", tarballURL, err)
+	}
+	return installFromTarball(ctx, tmpName, dest, version)
+}
+
+// installFromTarball extracts tarballPath to a staging directory,
+// verifies the staged sing-box binary reports wantVersion, then
+// atomically installs it at dest (0755). Shared by Install (pinned
+// size/hash already checked) and InstallVersion (unpinned).
+func installFromTarball(ctx context.Context, tarballPath, dest, wantVersion string) error {
 	parent := filepath.Dir(dest)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
@@ -186,7 +268,7 @@ func Install(ctx context.Context, arch, dest string, download Downloader) error 
 		return err
 	}
 	defer os.RemoveAll(staging)
-	if err := extractTarball(tmpName, staging); err != nil {
+	if err := extractTarball(tarballPath, staging); err != nil {
 		return err
 	}
 	staged, err := findInTree(staging, "sing-box")
@@ -197,11 +279,8 @@ func Install(ctx context.Context, arch, dest string, download Downloader) error 
 		return err
 	}
 	// Verify the staged binary before it replaces anything live.
-	if _, err := VerifyVersion(ctx, staged); err != nil {
+	if _, err := VerifyVersionFor(ctx, staged, wantVersion); err != nil {
 		return fmt.Errorf("downloaded sing-box failed version verification: %w", err)
-	}
-	if err := os.Chmod(staged, 0o755); err != nil {
-		return err
 	}
 	if err := os.Rename(staged, dest); err != nil {
 		return fmt.Errorf("install %s: %w", dest, err)
