@@ -47,6 +47,33 @@ func TestRunStreamingSucceedsSilently(t *testing.T) {
 // TestGoVersionAtLeast pins the version comparison used by
 // ensureGoToolchain (D29): a toolchain older than the lock must be
 // replaced, an equal or newer one trusted.
+func TestInstallProgressLinesHaveNoSlowLinkNag(t *testing.T) {
+	// The installer prints a short progress line before each long
+	// silent phase (apt, Go download, sing-box download) so a slow
+	// install does not look stuck — but it must NOT nag the user
+	// with "慢链路可能要等很久，请勿中断" (the user asked on
+	// 2026-12-08 to drop that reminder; the progress line alone is
+	// enough). Pin the wording here so it cannot creep back.
+	data, err := os.ReadFile("installer.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	for _, want := range []string{
+		"正在安装系统包（apt-get update + install）…",
+		"正在下载 Go ",
+		"（约 70MB）…",
+		"正在下载 sing-box（约 30MB）…",
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("installer.go is missing progress line %q", want)
+		}
+	}
+	if strings.Contains(src, "慢链路可能要等很久") {
+		t.Fatal("installer.go still nags about a slow link; drop that reminder")
+	}
+}
+
 func TestGoVersionAtLeast(t *testing.T) {
 	cases := []struct {
 		out  string

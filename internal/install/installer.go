@@ -787,7 +787,7 @@ func defaultInstallPackages(ctx context.Context, pkgMgr string, pkgs []string) e
 	// part: on a fresh host apt downloads a lot, and on a slow link
 	// that takes a long while with no other output — without this
 	// line the install looks stuck right after the swap step.
-	fmt.Fprintln(os.Stdout, "  正在安装系统包（apt-get update + install），慢链路可能要等很久，请勿中断…")
+	fmt.Fprintln(os.Stdout, "  正在安装系统包（apt-get update + install）…")
 	switch pkgMgr {
 	case "apt-get":
 		env := append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
@@ -877,7 +877,7 @@ func (ins *Installer) defaultInstallGoToolchain(ctx context.Context) error {
 	// toolchain is ~70MB, and on a slow link it takes a long while
 	// with no other output — without this line the install looks
 	// stuck right after the system packages step.
-	fmt.Fprintln(os.Stdout, "  正在下载 Go "+DefaultGoToolchainVersion+"（约 70MB），慢链路可能要等很久，请勿中断…")
+	fmt.Fprintln(os.Stdout, "  正在下载 Go "+DefaultGoToolchainVersion+"（约 70MB）…")
 	spec.DestPath = ins.Paths.GoToolchainDir
 	return service.InstallTarGzip(ctx, spec, ins.download())
 }
@@ -1151,7 +1151,7 @@ func (ins *Installer) installSingBox(ctx context.Context) error {
 	// Say this is starting before the silent download: the
 	// sing-box tarball is ~30MB, and on a slow link it takes a
 	// while with no other output.
-	fmt.Fprintln(os.Stdout, "  正在下载 sing-box（约 30MB），慢链路可能要等很久，请勿中断…")
+	fmt.Fprintln(os.Stdout, "  正在下载 sing-box（约 30MB）…")
 	return install(ctx, runtime.GOARCH, filepath.Join(ins.Paths.BinDir(), "sing-box"), ins.download())
 }
 

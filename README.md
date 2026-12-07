@@ -3,7 +3,7 @@
 服务器端透明代理网关：客户端无需安装代理软件，通过加密 DNS 和服务端分流访问网络。
 
 - 默认透明代理客户端网段：`172.22.0.0/16`
-- 当前版本：**1.2.18**（见 [CHANGELOG](CHANGELOG.md)）
+- 当前版本：**1.2.19**（见 [CHANGELOG](CHANGELOG.md)）
 - 支持：Ubuntu 20.04+、Debian 11+、RHEL 系 8+、Fedora 39+；`amd64` / `arm64`
 
 > 当前架构：全量 Go 实现，单模块、多二进制部署（`5gpn-go` 与 `5gpn-ctl`）。Go 网关直接接管入站流量（TCP/QUIC），sing-box 只做每出口一个 SOCKS5 协议桥，不用 TUN、不用 mihomo。旧 Shell/Python 实现已退役；`install.sh` 只是下载预构建安装器的一键引导脚本。Web 面板和广告拦截不在本项目范围内。

@@ -502,17 +502,16 @@ func AppsScreen(cfg config.Config) Screen {
 }
 
 // AppsScreenFromStatuses renders the app list from live AppStatus
-// values: two columns, a set app's egress display appended to its
-// label, then back to the rules menu.
+// values: two columns of plain app-name buttons, then back to the
+// rules menu. The egress of a set app is NOT appended to its button
+// — it is already listed in the panel text above ("已单独设置 … →
+// …"), and appending it makes the button text overflow
+// ("ChatGPT · 本机直…" — Telegram truncates the button).
 func AppsScreenFromStatuses(list []manage.AppStatus) Screen {
 	var rows [][]Button
 	row := []Button{}
 	for _, st := range list {
-		label := st.Name
-		if st.Egress != "" {
-			label += " · " + truncateRunes(st.EgressDisplay, 6)
-		}
-		row = append(row, Button{Text: label, Data: "app:" + st.Key, IconID: st.EmojiID})
+		row = append(row, Button{Text: st.Name, Data: "app:" + st.Key, IconID: st.EmojiID})
 		if len(row) == 2 {
 			rows = append(rows, row)
 			row = nil

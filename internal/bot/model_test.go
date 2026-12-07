@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Xiuyixx/5GPN-X/internal/config"
+	"github.com/Xiuyixx/5GPN-X/internal/manage"
 )
 
 func TestAppScreenKeepsSelectionModel(t *testing.T) {
@@ -235,6 +236,27 @@ func TestAppMenuGolden(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("set app detail has no appcheck button")
+	}
+}
+
+// A set app's button is just its name: the egress is already listed
+// in the panel text above ("已单独设置 ChatGPT → 本机直出"), and
+// appending it to the button makes the text overflow
+// ("ChatGPT · 本机直…" — Telegram truncates the button).
+func TestAppsScreenSetAppButtonIsJustTheName(t *testing.T) {
+	list := []manage.AppStatus{
+		{Key: "chatgpt", Name: "ChatGPT", EmojiID: "5861557411784957025", Egress: "DIRECT", EgressDisplay: "本机直出"},
+		{Key: "google", Name: "Google", EmojiID: "5855241013836127351", Egress: "", EgressDisplay: "跟随默认"},
+	}
+	s := AppsScreenFromStatuses(list)
+	if got := s.Rows[0][0]; got.Text != "ChatGPT" || got.Data != "app:chatgpt" {
+		t.Fatalf("set app button = %+v, want Text=ChatGPT Data=app:chatgpt", got)
+	}
+	if got := s.Rows[0][1]; got.Text != "Google" || got.Data != "app:google" {
+		t.Fatalf("unset app button = %+v, want Text=Google Data=app:google", got)
+	}
+	if !strings.Contains(s.Text, "ChatGPT → 本机直出") {
+		t.Fatalf("panel text = %q, want it to still list the set app's egress", s.Text)
 	}
 }
 
