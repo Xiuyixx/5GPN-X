@@ -4,13 +4,45 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
+
+// The installer downloads the Go toolchain (~70MB) and sing-box
+// (~30MB) on the host's link, which can be as slow as ~35KB/s —
+// 70MB needs ~35 minutes there. The download timeout must be
+// generous enough to let a merely-slow download finish, not the
+// 120s default that would kill it after ~4MB.
+func TestInstallDownloadTimeoutIsGenerous(t *testing.T) {
+	if installDownloadTimeout < 30*time.Minute {
+		t.Fatalf("installDownloadTimeout = %v, want at least 30m", installDownloadTimeout)
+	}
+}
+
+// runStreaming must keep the captured output in the error when the
+// command fails (the caller wraps it with the step name), so a
+// failed apt run still shows what apt said.
+func TestRunStreamingKeepsOutputOnFailure(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "echo apt-said-no; exit 3")
+	if err := runStreaming(cmd); err == nil {
+		t.Fatal("runStreaming should fail when the command fails")
+	} else if !strings.Contains(err.Error(), "apt-said-no") {
+		t.Fatalf("runStreaming error = %v, want it to contain the captured output", err)
+	}
+}
+
+func TestRunStreamingSucceedsSilently(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "exit 0")
+	if err := runStreaming(cmd); err != nil {
+		t.Fatalf("runStreaming should succeed when the command succeeds: %v", err)
+	}
+}
 
 // TestGoVersionAtLeast pins the version comparison used by
 // ensureGoToolchain (D29): a toolchain older than the lock must be

@@ -58,7 +58,7 @@ set -euo pipefail
 # installed-commit marker the installer writes always matches what
 # was built. Do NOT follow "latest": the self-update backend keys
 # off tags, and latest can move under the user.
-VERSION="1.2.17"
+VERSION="1.2.18"
 COMMIT="00471431eafaac20e65b80266a16e711a1d31801"
 REPO="Xiuyixx/5GPN-X"
 
@@ -96,8 +96,9 @@ download() {
 # you are and what to type. All prompt output goes to stderr (the
 # terminal even when piped). Every answer is read visibly (echo on),
 # including the Bot token, so a typo can be spotted while typing;
-# only the per-answer confirmation masks the token
-# ("已填写（已隐藏）"); the summary shows its value.
+# the per-answer confirmation shows the value as entered, token
+# included (the user asked 2026-12-08 that it not be hidden);
+# the summary shows it again.
 
 # prompt_block <step> <total> <title> <detail>
 #   Prints one question block on the terminal (stderr).
@@ -125,9 +126,10 @@ read_line() {
 
 # confirm_line <title> <value> [empty_note] [silent]
 #   Prints the confirmation for one answer (stderr). A secret is
-#   never shown — only "已填写（已隐藏）". An empty optional answer
-#   is confirmed explicitly as "未填" so the user sees what was
-#   skipped.
+#   shown like any other value unless the caller passes "silent",
+#   which prints only "已填写（已隐藏）" instead. An empty optional
+#   answer is confirmed explicitly as "未填" so the user sees what
+#   was skipped.
 confirm_line() {
 	local title="$1" value="$2" empty_note="${3:-}" silent="${4:-}"
 	if [ -n "$value" ]; then
@@ -325,9 +327,10 @@ ask_block 2 4 EMAIL "证书邮箱" "用于接收证书到期提醒（可留空�
 EMAIL="$ASK_BLOCK_VALUE"
 
 # The Bot token is read visibly (echo on, so a typo can be spotted)
-# but never printed in a per-answer confirmation — only a masked
-# "已填写（已隐藏）"; the summary shows its value.
-ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过）" "" "silent" "将跳过 Bot 配置"
+# and shown in the per-answer confirmation too, exactly like the
+# other answers — the user asked 2026-12-08 that it not be hidden;
+# the summary shows its value as well.
+ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过）" "" "" "将跳过 Bot 配置"
 TG_BOT_TOKEN="$ASK_BLOCK_VALUE"
 
 # The admin ID is the Bot's allow-list: without it the Bot answers

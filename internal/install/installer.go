@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -252,11 +253,17 @@ func (ins *Installer) stdout() io.Writer {
 	return os.Stdout
 }
 
+// installDownloadTimeout bounds one installer download (Go toolchain
+// ~70MB, sing-box ~30MB). The default 120s is far too short on a slow
+// link — 70MB needs ~35 minutes at ~35KB/s — so the installer uses a
+// generous timeout instead of failing a download that is merely slow.
+const installDownloadTimeout = 60 * time.Minute
+
 func (ins *Installer) download() service.Downloader {
 	if ins.Download != nil {
 		return ins.Download
 	}
-	return service.DefaultDownloader
+	return service.DownloaderWithTimeout(installDownloadTimeout)
 }
 
 func (ins *Installer) lookPath(name string) (string, error) {
@@ -776,31 +783,55 @@ func (ins *Installer) installPackages(ctx context.Context) error {
 }
 
 func defaultInstallPackages(ctx context.Context, pkgMgr string, pkgs []string) error {
+	// Tell the user this step is running before the long silent
+	// part: on a fresh host apt downloads a lot, and on a slow link
+	// that takes a long while with no other output — without this
+	// line the install looks stuck right after the swap step.
+	fmt.Fprintln(os.Stdout, "  正在安装系统包（apt-get update + install），慢链路可能要等很久，请勿中断…")
 	switch pkgMgr {
 	case "apt-get":
 		env := append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
-		update := exec.CommandContext(ctx, "apt-get", "-o", "DPkg::Lock::Timeout=300", "update", "-qq")
+		update := exec.CommandContext(ctx, "apt-get", "-o", "DPkg::Lock::Timeout=300", "update", "-q")
 		update.Env = env
-		if out, err := update.CombinedOutput(); err != nil {
-			return fmt.Errorf("apt-get update: %w: %s", err, strings.TrimSpace(string(out)))
+		if err := runStreaming(update); err != nil {
+			return fmt.Errorf("apt-get update: %w", err)
 		}
-		args := append([]string{"-o", "DPkg::Lock::Timeout=300", "install", "-y", "-qq"}, pkgs...)
+		args := append([]string{"-o", "DPkg::Lock::Timeout=300", "install", "-y", "-q"}, pkgs...)
 		install := exec.CommandContext(ctx, "apt-get", args...)
 		install.Env = env
-		if out, err := install.CombinedOutput(); err != nil {
-			return fmt.Errorf("apt-get install: %w: %s", err, strings.TrimSpace(string(out)))
+		if err := runStreaming(install); err != nil {
+			return fmt.Errorf("apt-get install: %w", err)
 		}
 		return nil
 	case "dnf", "yum":
 		args := append([]string{"install", "-y", "-q"}, pkgs...)
 		cmd := exec.CommandContext(ctx, pkgMgr, args...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s install: %w: %s", pkgMgr, err, strings.TrimSpace(string(out)))
+		if err := runStreaming(cmd); err != nil {
+			return fmt.Errorf("%s install: %w", pkgMgr, err)
 		}
 		return nil
 	default:
 		return fmt.Errorf("unsupported package manager: %s", pkgMgr)
 	}
+}
+
+// runStreaming runs cmd with its output streamed to the terminal
+// (so a long download shows progress instead of looking stuck)
+// while capturing it for the error message. The caller wraps the
+// returned error with the step name; the captured output is
+// included only when the command fails.
+func runStreaming(cmd *exec.Cmd) error {
+	var buf bytes.Buffer
+	cmd.Stdout = io.MultiWriter(os.Stdout, &buf)
+	cmd.Stderr = io.MultiWriter(os.Stderr, &buf)
+	if err := cmd.Run(); err != nil {
+		out := strings.TrimSpace(buf.String())
+		if out == "" {
+			return err
+		}
+		return fmt.Errorf("%w: %s", err, out)
+	}
+	return nil
 }
 
 // ensureGoToolchain installs the locked Go 1.23.12 toolchain when
@@ -842,6 +873,11 @@ func (ins *Installer) defaultInstallGoToolchain(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Say this is starting before the long silent download: the Go
+	// toolchain is ~70MB, and on a slow link it takes a long while
+	// with no other output — without this line the install looks
+	// stuck right after the system packages step.
+	fmt.Fprintln(os.Stdout, "  正在下载 Go "+DefaultGoToolchainVersion+"（约 70MB），慢链路可能要等很久，请勿中断…")
 	spec.DestPath = ins.Paths.GoToolchainDir
 	return service.InstallTarGzip(ctx, spec, ins.download())
 }
@@ -1112,6 +1148,10 @@ func (ins *Installer) installSingBox(ctx context.Context) error {
 			return process.Install(ctx, arch, dest, download)
 		}
 	}
+	// Say this is starting before the silent download: the
+	// sing-box tarball is ~30MB, and on a slow link it takes a
+	// while with no other output.
+	fmt.Fprintln(os.Stdout, "  正在下载 sing-box（约 30MB），慢链路可能要等很久，请勿中断…")
 	return install(ctx, runtime.GOARCH, filepath.Join(ins.Paths.BinDir(), "sing-box"), ins.download())
 }
 

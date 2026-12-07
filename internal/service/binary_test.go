@@ -8,10 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func sha256Hex(b []byte) string {
@@ -25,6 +28,40 @@ func fakeDownloader(content []byte, err error) Downloader {
 			return err
 		}
 		return os.WriteFile(dest, content, 0o600)
+	}
+}
+
+// A downloader with a short timeout must fail a download that is
+// merely slow, and one with a generous timeout must let it finish:
+// the installer's Go toolchain (~70MB) needs ~35 minutes at
+// ~35KB/s, so the default 120s would kill a download that is
+// working fine. This pins that the timeout parameter is actually
+// honoured (a slow server that stalls mid-body).
+func TestDownloaderWithTimeoutHonorsTimeout(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		// Trickle the body: one byte every 50ms, 5 bytes total
+		// (~250ms). A 10ms timeout must fail; a 10s timeout must
+		// let it finish.
+		for i := 0; i < 5; i++ {
+			_, _ = w.Write([]byte("x"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+	defer slow.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := DownloaderWithTimeout(10*time.Millisecond)(ctx, slow.URL, filepath.Join(dir, "fast")); err == nil {
+		t.Fatal("short-timeout download should fail on a trickling server")
+	}
+	if err := DownloaderWithTimeout(10*time.Second)(ctx, slow.URL, filepath.Join(dir, "slow")); err != nil {
+		t.Fatalf("generous-timeout download should succeed on a trickling server: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "slow")); err != nil || string(got) != "xxxxx" {
+		t.Fatalf("downloaded body = %q, err = %v, want xxxxx", got, err)
 	}
 }
 

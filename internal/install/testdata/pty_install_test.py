@@ -8,9 +8,9 @@ TERMINAL output:
 
   (a) every step header [1/4]..[4/4] appears,
   (b) the Bot token IS echoed as typed (input is visible, so a typo
-      can be spotted) and IS shown in the pre-install summary, but
-      NEVER appears in a per-answer confirmation line — that shows
-      only "已填写（已隐藏）",
+      can be spotted), IS shown in its per-answer confirmation line,
+      and IS shown in the pre-install summary (the user asked
+      2026-12-08 that it not be hidden),
   (c) each confirmation line appears,
   (d) the summary block appears,
   (e) the collected values are the ones fed in, and no prompt line
@@ -233,18 +233,16 @@ def check_scenario_a(text, rc):
         if h not in text:
             errs.append(f"step header {h} missing from terminal")
     # The token is typed visibly now, so it IS echoed once as input;
-    # and the pre-install summary shows it too (user asked
-    # 2026-11-29), so it can be checked before the install starts.
-    # But the per-answer confirmation line must still mask it.
+    # the per-answer confirmation shows it too (user asked
+    # 2026-12-08 that it not be hidden), and the pre-install summary
+    # shows it as well (user asked 2026-11-29), so it can be checked
+    # before the install starts.
     if TOKEN not in text:
         errs.append("token was not echoed on the terminal (input should be visible)")
-    for line in text.splitlines():
-        if TOKEN in line and line.strip().startswith("✓"):
-            errs.append(f"TOKEN in a confirmation line: {line!r}")
     for want in (
         "✓ 域名：example.com",
         "✓ 证书邮箱：cert@example.com",
-        "✓ Telegram Bot Token：已填写（已隐藏）",
+        "✓ Telegram Bot Token：" + TOKEN,
         "✓ Telegram 管理员 ID：123456789",
         "安装信息确认",
         "Bot Token：" + TOKEN,
@@ -275,9 +273,8 @@ def check_scenario_b(text, rc):
         errs.append("admin-ID prompt did not re-appear (no re-prompt)")
     if TOKEN not in text:
         errs.append("token was not echoed on the terminal (input should be visible)")
-    for line in text.splitlines():
-        if TOKEN in line and line.strip().startswith("✓"):
-            errs.append(f"TOKEN in a confirmation line: {line!r}")
+    if ("✓ Telegram Bot Token：" + TOKEN) not in text:
+        errs.append("token confirmation line missing from terminal")
     for want in (
         "没有管理员 ID，Bot 不会响应任何人",
         "确认跳过 Bot 配置",

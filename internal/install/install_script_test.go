@@ -143,8 +143,8 @@ func TestInstallScriptArchMap(t *testing.T) {
 // own line) printed on stderr with a plain read from /dev/tty, so
 // the prompt and the typed input never share a line. The token is
 // read with echo on (never read -p / read -s) so a typo can be
-// spotted, and is never printed in a confirmation or the summary.
-// There is deliberately no landing-node step: exits are added
+// spotted, and is printed in its confirmation and in the summary
+// (the user asked 2026-12-08 that it not be hidden). There is deliberately no landing-node step: exits are added
 // later in the Bot (user asked 2026-11-29). The admin ID is
 // explained and a token without one is never silently discarded; a
 // summary is shown before the install.
@@ -212,12 +212,14 @@ func TestInstallScriptPromptsInOrder(t *testing.T) {
 	if strings.Contains(script, "stty -echo") {
 		t.Fatal("install.sh must read the Bot token visibly; do not silence the terminal with stty -echo")
 	}
-	// The per-answer confirmation still masks the token
-	// ("已填写（已隐藏）"), but the pre-install summary shows the
-	// token value itself (user asked 2026-11-29) so it can be
+	// The Bot token is read visibly (user asked 2026-11-29) and the
+	// per-answer confirmation shows its value too (user asked
+	// 2026-12-08 that it not be hidden), so a typo can be spotted
+	// while typing and again in the confirmation; the pre-install
+	// summary shows the token value itself as well so it can be
 	// checked once more before the install starts.
-	if !strings.Contains(script, "已填写（已隐藏）") {
-		t.Fatal("install.sh must confirm the token without printing it")
+	if strings.Contains(script, `ask_block 3 4 TG_BOT_TOKEN "Telegram Bot Token" "用于接收通知、管理网关（可留空跳过）" "" "silent"`) {
+		t.Fatal("install.sh must not hide the Bot token in the per-answer confirmation")
 	}
 	if !strings.Contains(script, `printf '  Bot Token：%s\n' "$TG_BOT_TOKEN"`) {
 		t.Fatal("install.sh must show the Bot token value in the pre-install summary")

@@ -24,11 +24,26 @@ type Downloader func(ctx context.Context, url, dest string) error
 // the body to dest. It mirrors curl -fsSL (fail on HTTP error) used by the
 // shell installers.
 func DefaultDownloader(ctx context.Context, url, dest string) error {
+	return downloadWithTimeout(ctx, url, dest, 120*time.Second)
+}
+
+// DownloaderWithTimeout returns a Downloader like DefaultDownloader but
+// with the given total timeout for one download. The default 120s is far
+// too short for a large file on a slow link — the Go toolchain is ~70MB,
+// which needs ~35 minutes at ~35KB/s — so the installer uses a generous
+// timeout instead of failing a download that is merely slow.
+func DownloaderWithTimeout(timeout time.Duration) Downloader {
+	return func(ctx context.Context, url, dest string) error {
+		return downloadWithTimeout(ctx, url, dest, timeout)
+	}
+}
+
+func downloadWithTimeout(ctx context.Context, url, dest string, timeout time.Duration) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", url, err)
