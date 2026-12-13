@@ -295,6 +295,11 @@ func (h *Handler) ops() *Ops {
 			return "", fmt.Errorf("更新未启用")
 		}
 	}
+	if out.UpgradeSingBox == nil {
+		out.UpgradeSingBox = func(ctx context.Context) (string, error) {
+			return "", fmt.Errorf("更新未启用")
+		}
+	}
 	if out.UpdateRules == nil {
 		out.UpdateRules = fail
 	}
@@ -1234,7 +1239,7 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		h.editAsync(ctx, cb, func() string { return ops.Status(ctx) },
 			func() Screen { return StatusKB() }, false)
 	case data == "act:check_update":
-		edit("🔄 正在检查更新…", Screen{})
+		edit("🔄 正在检查更新…\n5GPN-X 已是最新时，也会把 sing-box 升到最新版（下载约 30MB，可能需要几分钟）。", Screen{})
 		var foundTag string
 		h.editAsync(ctx, cb, func() string {
 			has, tag, notes, err := ops.CheckUpdate(ctx)
@@ -1242,7 +1247,16 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 				return "❌ <b>检查更新失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
 			}
 			if !has {
-				return "✅ <b>已是最新版本</b>\n当前版本：" + html.EscapeString(versionString()) + "\n没有可用的新版本。"
+				// 5GPN-X is current, but sing-box ships on its
+				// own cadence: upgrade it here too, so a
+				// sing-box-only release is installable from
+				// the Bot instead of waiting for the next
+				// 5GPN-X version.
+				note, err := ops.UpgradeSingBox(ctx)
+				if err != nil {
+					return "✅ <b>已是最新版本</b>\n当前版本：" + html.EscapeString(versionString()) + "\n❌ " + html.EscapeString(note)
+				}
+				return "✅ <b>已是最新版本</b>\n当前版本：" + html.EscapeString(versionString()) + "\n" + html.EscapeString(note) + "。"
 			}
 			foundTag = tag
 			text := "🆕 <b>发现新版本 " + html.EscapeString(tag) + "</b>\n当前版本：" + html.EscapeString(versionString())

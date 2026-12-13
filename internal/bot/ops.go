@@ -617,11 +617,14 @@ type Ops struct {
 	// Bot checks GitHub for a newer release and installs it.
 	// ApplyUpdate restarts the gateway and the Bot, so the Bot
 	// runs the new binary and the next update works from the
-	// Bot too.
-	CheckUpdate func(ctx context.Context) (hasUpdate bool, tag, notes string, err error)
-	ApplyUpdate func(ctx context.Context, tag string) (string, error)
-	UpdateRules func(ctx context.Context) string
-	IOSURL      func(ctx context.Context) (string, bool)
+	// Bot too. UpgradeSingBox upgrades only the sing-box binary
+	// when 5GPN-X itself is already current (sing-box ships on
+	// its own cadence).
+	CheckUpdate    func(ctx context.Context) (hasUpdate bool, tag, notes string, err error)
+	ApplyUpdate    func(ctx context.Context, tag string) (string, error)
+	UpgradeSingBox func(ctx context.Context) (string, error)
+	UpdateRules    func(ctx context.Context) string
+	IOSURL         func(ctx context.Context) (string, bool)
 	// P8: probe diagnosis (same layered trace as 5gpn-ctl
 	// --probe). Probe runs the trace and renders it as a
 	// Bot message.

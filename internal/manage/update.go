@@ -27,6 +27,13 @@ type Updater interface {
 	// Apply installs the given release tag and returns a human
 	// readable result (the new version, or the rollback note).
 	Apply(ctx context.Context, tag string) (string, error)
+	// UpgradeSingBox upgrades only the sing-box binary to the
+	// latest upstream release, for when 5GPN-X itself is already
+	// current: sing-box ships on its own cadence, so a check for
+	// updates must still be able to move it. Returns a human
+	// readable result (the new version, the already-latest note,
+	// or the rollback note).
+	UpgradeSingBox(ctx context.Context) (string, error)
 	// Rollback restores the given release tag.
 	Rollback(ctx context.Context, tag string) (string, error)
 	// Versions lists the releases that can be rolled back to,
@@ -63,6 +70,16 @@ func (m *Manager) ApplyUpdate(ctx context.Context, tag string) (string, error) {
 		return "", fmt.Errorf("update is not enabled")
 	}
 	return u.Apply(ctx, tag)
+}
+
+// UpgradeSingBox upgrades only the sing-box binary to the latest
+// upstream release (5GPN-X itself is already current).
+func (m *Manager) UpgradeSingBox(ctx context.Context) (string, error) {
+	u := m.updaterOrNil()
+	if u == nil {
+		return "", fmt.Errorf("update is not enabled")
+	}
+	return u.UpgradeSingBox(ctx)
 }
 
 // Rollback restores the given release tag.

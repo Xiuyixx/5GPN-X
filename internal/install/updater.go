@@ -1189,6 +1189,64 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	return msg, nil
 }
 
+// UpgradeSingBox upgrades only the sing-box binary to the latest
+// upstream release, for when 5GPN-X itself is already current.
+// sing-box ships on its own cadence: before this, the auto-upgrade
+// ran only inside Apply, so a sing-box release with no matching
+// 5GPN-X release could never be installed from the Bot — tapping
+// 检查更新 just said 已是最新版本. The upgrade takes the same update
+// lock as Apply, swaps the binary (backing the old one up first),
+// restarts the gateway so the bridges run the new binary, and
+// health-checks; a failed check restores the old sing-box and
+// restarts again. The Bot binary does not change, so the Bot is
+// not restarted and no update-notify marker is written. A check
+// that finds sing-box already latest (or cannot reach GitHub)
+// changes nothing and restarts nothing.
+func (u *Updater) UpgradeSingBox(ctx context.Context) (string, error) {
+	release, err := acquireUpdateLock(u.lockPath())
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	// A previous Apply killed mid-swap leaves a journal and a
+	// half-swapped pair; restore it before touching binaries.
+	if _, err := u.recoverSwapJournal(ctx); err != nil {
+		return "", fmt.Errorf("recovering incomplete swap: %w", err)
+	}
+	sb := u.upgradeSingBox(ctx)
+	if !sb.upgraded {
+		// Already latest, or the upgrade failed soft: nothing
+		// was swapped, so nothing restarts.
+		log.Printf("update: sing-box not upgraded: %s", sb.note)
+		return sb.note, nil
+	}
+	log.Printf("update: sing-box auto-upgraded to %s", sb.version)
+	if err := u.restartAndCheck(ctx); err != nil {
+		// The new sing-box did not come up healthy: restore the
+		// backed-up binary and restart again, so a bad sing-box
+		// cannot strand the gateway.
+		var rbErr error
+		if sb.backup != "" {
+			rbErr = u.restoreOne(sb.backup, filepath.Join(u.cfg.BinDir, "sing-box"))
+		}
+		var reErr error
+		if rbErr == nil {
+			reErr = u.restartAndCheck(ctx)
+		}
+		msg := fmt.Sprintf("sing-box 升到 %s 后健康检查失败（%v），已回退旧版", sb.version, err)
+		if rbErr != nil {
+			msg = fmt.Sprintf("sing-box 升到 %s 后健康检查失败（%v），回退也失败（%v），请手动处理", sb.version, err, rbErr)
+		} else if reErr != nil {
+			msg = fmt.Sprintf("sing-box 升到 %s 后健康检查失败（%v），已回退旧版，但重启后健康检查仍失败（%v），请手动处理", sb.version, err, reErr)
+		}
+		if u.cfg.Notify != nil {
+			u.cfg.Notify(msg)
+		}
+		return msg, fmt.Errorf("sing-box upgrade to %s failed; %s", sb.version, strings.ToLower(msg))
+	}
+	return sb.note, nil
+}
+
 // pruneBackups removes backup pairs for all but the newest keep
 // versions (by backup mtime), so per-version backups do not
 // accumulate forever. The just-installed version's rollback target

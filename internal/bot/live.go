@@ -1065,6 +1065,15 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			return m.ApplyUpdate(ctx, tag)
 		},
 
+		// UpgradeSingBox upgrades only the sing-box binary when
+		// 5GPN-X itself is already current.
+		UpgradeSingBox: func(ctx context.Context) (string, error) {
+			if m == nil {
+				return "", fmt.Errorf("出口管理器未配置")
+			}
+			return m.UpgradeSingBox(ctx)
+		},
+
 		SetDotDomain: func(ctx context.Context, domain string) (string, string) {
 			domain = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(domain, ".")))
 			if !ValidDomain(domain) {

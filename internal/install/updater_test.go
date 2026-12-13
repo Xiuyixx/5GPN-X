@@ -721,3 +721,113 @@ func TestUpdaterApplyRollsBackSingBoxOnHealthFailure(t *testing.T) {
 		t.Fatalf("notified %d times, want exactly once: %v", len(*notified), *notified)
 	}
 }
+
+// 5GPN-X is already current but a newer sing-box exists:
+// UpgradeSingBox installs it, backs up the old binary, restarts
+// the gateway so the bridges run the new binary, and does not
+// restart the Bot (its binary did not change).
+func TestUpgradeSingBoxUpgradesWhenNewer(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	singBoxTarball := makeSingBoxTarball(t, "1.14.9")
+	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.9", singBoxTarball)
+	binDir, backupDir := testUpdaterEnv(t)
+	writeSingBoxBin(t, binDir, "1.14.7")
+	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	res, err := u.UpgradeSingBox(context.Background())
+	if err != nil {
+		t.Fatalf("UpgradeSingBox: %v", err)
+	}
+	if !strings.Contains(res, "sing-box 已升到 1.14.9") {
+		t.Fatalf("UpgradeSingBox result = %q, want the upgrade note", res)
+	}
+	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.9") {
+		t.Fatalf("sing-box binary = %q, want the 1.14.9 stub", got)
+	}
+	if got := readFile(t, filepath.Join(backupDir, "sing-box.1.14.7")); !strings.Contains(got, "1.14.7") {
+		t.Fatalf("sing-box backup = %q, want the 1.14.7 stub", got)
+	}
+	// The gateway restarted (bridges pick up the new binary);
+	// the Bot did not (its binary is unchanged).
+	if len(ctl.restarts) != 1 || ctl.restarts[0] != "5gpn-go.service" {
+		t.Fatalf("restarts = %v, want only the gateway", ctl.restarts)
+	}
+}
+
+// The installed sing-box is already the latest: UpgradeSingBox
+// changes nothing and restarts nothing.
+func TestUpgradeSingBoxSkipsWhenLatest(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.9", nil)
+	binDir, backupDir := testUpdaterEnv(t)
+	writeSingBoxBin(t, binDir, "1.14.9")
+	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	res, err := u.UpgradeSingBox(context.Background())
+	if err != nil {
+		t.Fatalf("UpgradeSingBox: %v", err)
+	}
+	if !strings.Contains(res, "sing-box 已是最新 1.14.9") {
+		t.Fatalf("UpgradeSingBox result = %q, want the already-latest note", res)
+	}
+	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.9") {
+		t.Fatalf("sing-box binary = %q, must be untouched", got)
+	}
+	if len(ctl.restarts) != 0 {
+		t.Fatalf("restarts = %v, want none when nothing was upgraded", ctl.restarts)
+	}
+}
+
+// The sing-box latest check fails: UpgradeSingBox reports the
+// binary unchanged and restarts nothing (fail-soft, like Apply).
+func TestUpgradeSingBoxSoftFailureKeepsBinary(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "", nil)
+	binDir, backupDir := testUpdaterEnv(t)
+	writeSingBoxBin(t, binDir, "1.14.7")
+	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
+	res, err := u.UpgradeSingBox(context.Background())
+	if err != nil {
+		t.Fatalf("UpgradeSingBox must not fail when the sing-box check fails: %v", err)
+	}
+	if !strings.Contains(res, "sing-box 仍为 1.14.7") {
+		t.Fatalf("UpgradeSingBox result = %q, want the unchanged note", res)
+	}
+	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.7") {
+		t.Fatalf("sing-box binary = %q, must be untouched", got)
+	}
+	if len(ctl.restarts) != 0 {
+		t.Fatalf("restarts = %v, want none on a soft failure", ctl.restarts)
+	}
+}
+
+// A newer sing-box is installed, but the post-upgrade health
+// check fails: the old binary is restored, the gateway restarts
+// on it, and the operator is notified exactly once.
+func TestUpgradeSingBoxRollsBackOnHealthFailure(t *testing.T) {
+	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	singBoxTarball := makeSingBoxTarball(t, "1.14.9")
+	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.9", singBoxTarball)
+	binDir, backupDir := testUpdaterEnv(t)
+	writeSingBoxBin(t, binDir, "1.14.7")
+	calls := 0
+	healthy := func() error {
+		calls++
+		if calls <= 2 {
+			return fmt.Errorf("DoT :853 unreachable")
+		}
+		return nil
+	}
+	u, _, notified, _ := newTestUpdater(t, srv, binDir, backupDir, healthy)
+	res, err := u.UpgradeSingBox(context.Background())
+	if err == nil {
+		t.Fatal("UpgradeSingBox with a failing health check must fail")
+	}
+	if !strings.Contains(res, "已回退旧版") {
+		t.Fatalf("UpgradeSingBox result = %q, want a rollback note", res)
+	}
+	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.7") {
+		t.Fatalf("sing-box = %q after rollback, want the 1.14.7 binary back", got)
+	}
+	if len(*notified) != 1 {
+		t.Fatalf("notified %d times, want exactly once: %v", len(*notified), *notified)
+	}
+}

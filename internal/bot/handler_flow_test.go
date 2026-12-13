@@ -553,6 +553,35 @@ func TestHandlerCheckUpdateFlow(t *testing.T) {
 	}
 }
 
+// TestHandlerCheckUpdateUpgradesSingBoxWhenLatest: 5GPN-X is
+// already current, but sing-box has a newer release. Tapping
+// 检查更新 must upgrade sing-box too and report it, instead of
+// just saying 已是最新版本 (the gap this fixes: the sing-box
+// auto-upgrade used to run only inside Apply).
+func TestHandlerCheckUpdateUpgradesSingBoxWhenLatest(t *testing.T) {
+	f, ts := newFakeTG(t)
+	defer ts.Close()
+	ops := stubOps()
+	ops.CheckUpdate = func(ctx context.Context) (bool, string, string, error) {
+		return false, "", "", nil
+	}
+	upgraded := false
+	ops.UpgradeSingBox = func(ctx context.Context) (string, error) {
+		upgraded = true
+		return "sing-box 已升到 1.14.9", nil
+	}
+	h := testHandler(t, f, ts, ops)
+	if err := h.Handle(context.Background(), cbUpdate(1, "act:check_update")); err != nil {
+		t.Fatal(err)
+	}
+	if !upgraded {
+		t.Fatal("check-update must upgrade sing-box when 5GPN-X is already latest")
+	}
+	if !f.contains("已是最新版本") || !f.contains("sing-box 已升到 1.14.9") {
+		t.Fatalf("check-update must report the sing-box upgrade: %v", f.bodies)
+	}
+}
+
 // TestNotifyUpdateCompleteDeletesOldConsole is the 1.2.8 → 1.2.9
 // regression test: after a self-update the new Bot sent the
 // completion notice as a fresh message, so the stale "updating…"
