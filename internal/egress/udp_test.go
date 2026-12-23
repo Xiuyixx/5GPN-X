@@ -2,10 +2,12 @@ package egress
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -260,7 +262,7 @@ func TestSocks5UDPConnReadStripsHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer recv.Close()
-	conn := &socks5UDPConn{udp: recv, host: "example.test", port: 443}
+	conn := &socks5UDPConn{udp: recv}
 	sender, err := net.DialUDP("udp", nil, recv.LocalAddr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatal(err)
@@ -323,5 +325,147 @@ func TestSocks5UDPHeaderRoundTrip(t *testing.T) {
 	}
 	if _, err := stripSocks5UDPHeader([]byte{0, 0}); err == nil {
 		t.Fatal("truncated datagram accepted")
+	}
+}
+
+func socks5TestPair(t testing.TB) (*socks5UDPConn, *socks5UDPConn) {
+	t.Helper()
+	recv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { recv.Close() })
+	send, err := net.DialUDP("udp4", nil, recv.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { send.Close() })
+	hdr, err := socks5UDPHeader("example.test", 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &socks5UDPConn{udp: send, header: hdr}, &socks5UDPConn{udp: recv}
+}
+
+func TestSOCKS5UDPLargeDatagrams(t *testing.T) {
+	send, recv := socks5TestPair(t)
+	if err := recv.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// A maximum domain header is 262 bytes, not 256.
+	hdr, err := socks5UDPHeader(strings.Repeat("x", 255), 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send.header = hdr
+	for _, tc := range []struct{ size, capacity int }{{1200, 1200}, {1201, 1200}, {8192, 1200}, {8192, 8191}, {8192, 8192}, {64000, MaxUDPPayload + 1}} {
+		p := bytes.Repeat([]byte{byte(tc.size + 1)}, tc.size)
+		if n, err := send.Write(p); err != nil || n != len(p) {
+			t.Fatalf("write %d: %d %v", tc.size, n, err)
+		}
+		buf := make([]byte, tc.capacity)
+		n, err := recv.Read(buf)
+		if tc.size > tc.capacity {
+			if n != 0 || err != io.ErrShortBuffer {
+				t.Fatalf("overflow %d into %d: n=%d err=%v", tc.size, tc.capacity, n, err)
+			}
+		} else if err != nil || !bytes.Equal(buf[:n], p) {
+			t.Fatalf("read %d into %d: n=%d err=%v", tc.size, tc.capacity, n, err)
+		}
+	}
+}
+
+func TestSOCKS5UDPConcurrentIO(t *testing.T) {
+	send, recv := socks5TestPair(t)
+	if err := recv.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	const count = 12
+	var wg sync.WaitGroup
+	got := make(chan byte, count)
+	for i := range count {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			p := bytes.Repeat([]byte{byte(i)}, 1200)
+			if _, err := send.Write(p); err != nil {
+				t.Error(err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 1200)
+			n, err := recv.Read(buf)
+			if err != nil || n != len(buf) || !bytes.Equal(buf, bytes.Repeat(buf[:1], n)) {
+				t.Errorf("corrupt concurrent read: n=%d err=%v", n, err)
+				return
+			}
+			got <- buf[0]
+		}()
+	}
+	wg.Wait()
+	close(got)
+	seen := map[byte]bool{}
+	for id := range got {
+		seen[id] = true
+	}
+	if len(seen) != count {
+		t.Fatalf("got %d distinct packets, want %d", len(seen), count)
+	}
+}
+
+// Keep the old dynamically sized receive buffer in a separate call, as
+// in the original Read method, so it isn't folded into a stack array.
+func baselineSOCKS5Read(udp *net.UDPConn, dst []byte) (int, error) {
+	tmp := make([]byte, len(dst)+256)
+	n, err := udp.Read(tmp)
+	if err != nil {
+		return 0, err
+	}
+	payload, err := stripSocks5UDPHeader(tmp[:n])
+	if err != nil {
+		return 0, err
+	}
+	return copy(dst, payload), nil
+}
+
+func BenchmarkSOCKS5UDPDatagram(b *testing.B) {
+	for _, mode := range []string{"baseline", "reuse"} {
+		b.Run(mode, func(b *testing.B) {
+			send, recv := socks5TestPair(b)
+			if err := recv.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+				b.Fatal(err)
+			}
+			p := make([]byte, 1200)
+			dst := make([]byte, MaxUDPPayload+1)
+			b.SetBytes(int64(len(p)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if mode == "baseline" {
+					// Pre-change packet construction and 2048-byte pump read.
+					hdr, err := socks5UDPHeader("example.test", 443)
+					if err != nil {
+						b.Fatal(err)
+					}
+					pkt := make([]byte, 0, len(hdr)+len(p))
+					pkt = append(pkt, hdr...)
+					pkt = append(pkt, p...)
+					if _, err := send.udp.Write(pkt); err != nil {
+						b.Fatal(err)
+					}
+					if n, err := baselineSOCKS5Read(recv.udp, dst[:2048]); err != nil || n != len(p) {
+						b.Fatalf("read %d: %v", n, err)
+					}
+				} else {
+					if _, err := send.Write(p); err != nil {
+						b.Fatal(err)
+					}
+					if n, err := recv.Read(dst); err != nil || n != len(p) {
+						b.Fatalf("read %d: %v", n, err)
+					}
+				}
+			}
+		})
 	}
 }

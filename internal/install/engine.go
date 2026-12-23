@@ -41,10 +41,13 @@ type SingBoxEngine struct {
 	registry *egress.Registry
 	prober   *BridgeProber
 
-	// preferIPv4 mirrors config.PreferIPv4 (D50): nil means true
-	// (upstream default). Set by the runtime from the live
-	// config; registerDialer reads it when a bridge comes up.
-	preferIPv4 *bool
+	// Serialize bridge changes, preference changes and probe completion.
+	// Published dialers are immutable; in-flight dials keep their snapshot.
+	dialMu     sync.Mutex
+	allowIPv6  bool // zero value: prefer_ipv4=true
+	directUDP  *egress.DirectUDPDialer
+	probeIPv6  func(string, time.Duration) bool
+	registered map[string]struct{} // bridge names owned by this engine
 
 	// LoadExit resolves an exit by name for Apply. The runtime
 	// wires it to the exit store's loader; tests inject a stub.
@@ -53,20 +56,21 @@ type SingBoxEngine struct {
 
 // SetPreferIPv4 records the prefer_ipv4 setting registerDialer
 // applies to newly registered SOCKS5 dialers.
-func (e *SingBoxEngine) SetPreferIPv4(v bool) { e.preferIPv4 = &v }
+func (e *SingBoxEngine) SetPreferIPv4(v bool) {
+	e.dialMu.Lock()
+	defer e.dialMu.Unlock()
+	e.allowIPv6 = !v
+}
 
-// ipv4Preferred reports whether IPv6 literals must fail fast
-// (D50): unset means true.
 func (e *SingBoxEngine) ipv4Preferred() bool {
-	if e.preferIPv4 == nil {
-		return true
-	}
-	return *e.preferIPv4
+	e.dialMu.Lock()
+	defer e.dialMu.Unlock()
+	return !e.allowIPv6
 }
 
 // NewSingBoxEngine returns an engine for mgr. registry may be nil.
 func NewSingBoxEngine(mgr *process.Manager, registry *egress.Registry) *SingBoxEngine {
-	e := &SingBoxEngine{mgr: mgr, registry: registry, prober: NewBridgeProber()}
+	e := &SingBoxEngine{mgr: mgr, registry: registry, prober: NewBridgeProber(), probeIPv6: egress.ProbeSocks5IPv6, registered: make(map[string]struct{})}
 	// M27: an adopted bridge that restarts on a new port leaves the
 	// gateway dialing the old port unless the dialer is
 	// re-registered — wire the manager's hook to do it.
@@ -85,11 +89,40 @@ func (e *SingBoxEngine) OnSocksAddrChanged(name, addr string) {
 	if e.registry == nil || addr == "" {
 		return
 	}
-	d := egress.NewSOCKS5Dialer(addr)
-	if !e.ipv4Preferred() {
-		d.SetHasV6(egress.ProbeSocks5IPv6(addr, 4*time.Second))
+	e.dialMu.Lock()
+	defer e.dialMu.Unlock()
+	e.registerSOCKSLocked(name, addr, true)
+}
+
+func (e *SingBoxEngine) registerSOCKSLocked(name, addr string, force bool) {
+	e.registered[name] = struct{}{}
+	if !force {
+		old, _ := e.registry.Get(name)
+		if d, ok := old.(*egress.SOCKS5Dialer); ok && d.Upstream() == addr && (e.allowIPv6 || !d.HasIPv6()) {
+			return // same bridge and preference: reuse its probe and bad-target cache
+		}
 	}
+	d := egress.NewSOCKS5Dialer(addr)
 	_ = e.registry.Replace(name, d)
+	if !e.allowIPv6 {
+		return
+	}
+	// Up can run under both Manager.mu and ExitStore.mu. Fail fast until
+	// the probe succeeds; a late answer must not resurrect a removed
+	// bridge, undo a port change or override a newer preference.
+	go func() {
+		if !e.probeIPv6(addr, 4*time.Second) {
+			return
+		}
+		e.dialMu.Lock()
+		defer e.dialMu.Unlock()
+		if current, _ := e.registry.Get(name); current != d || !e.allowIPv6 {
+			return
+		}
+		ready := egress.NewSOCKS5Dialer(addr)
+		ready.SetHasV6(true)
+		_ = e.registry.Replace(name, ready)
+	}()
 }
 
 var _ manage.ExitEngine = (*SingBoxEngine)(nil)
@@ -143,7 +176,7 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 	}
 	if inst, ok := e.mgr.Get(exit.Name); ok {
 		if inst.Running() {
-			e.registerDialer(exit, inst)
+			e.registerDialer(exit, inst, false)
 			return nil
 		}
 		// The bridge config is a derived artifact: Add writes it
@@ -188,7 +221,7 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 					return fmt.Errorf("start sing-box bridge %q: %w", exit.Name, err)
 				}
 			} else {
-				e.registerDialer(exit, inst)
+				e.registerDialer(exit, inst, true)
 				return nil
 			}
 		}
@@ -197,7 +230,7 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 	if err != nil {
 		return fmt.Errorf("add sing-box bridge %q: %w", exit.Name, err)
 	}
-	e.registerDialer(exit, inst)
+	e.registerDialer(exit, inst, true)
 	return nil
 }
 
@@ -249,7 +282,10 @@ func (e *SingBoxEngine) Remove(ctx context.Context, exit *egress.Exit) error {
 		return fmt.Errorf("remove sing-box bridge %q: %w", exit.Name, err)
 	}
 	if e.registry != nil {
+		e.dialMu.Lock()
+		delete(e.registered, exit.Name)
 		e.registry.Remove(exit.Name)
+		e.dialMu.Unlock()
 	}
 	if endpoint := exit.Addr(); endpoint != "" {
 		e.prober.Unregister(endpoint)
@@ -273,26 +309,16 @@ func (e *SingBoxEngine) Apply(ctx context.Context, name string) error {
 	return e.Up(ctx, exit)
 }
 
-func (e *SingBoxEngine) registerDialer(exit *egress.Exit, inst *process.Instance) {
+func (e *SingBoxEngine) registerDialer(exit *egress.Exit, inst *process.Instance, restarted bool) {
 	if e.registry == nil {
 		return
 	}
+	e.dialMu.Lock()
 	addr := inst.SocksAddr()
-	if addr == "" {
-		return
+	if addr != "" {
+		e.registerSOCKSLocked(exit.Name, addr, restarted)
 	}
-	// Replace (not Register): Up is idempotent and the SOCKS port
-	// is stable per instance, so re-registering must not fail.
-	// D40/D41: with prefer_ipv4 off, the dialer's IPv6 capability
-	// is the end-to-end probe result; with prefer_ipv4 on (the
-	// default) hasV6 stays false and IPv6 literals fail fast in
-	// the dialer. The probe only runs when prefer_ipv4 is off, so
-	// the default path pays nothing here.
-	d := egress.NewSOCKS5Dialer(addr)
-	if !e.ipv4Preferred() {
-		d.SetHasV6(egress.ProbeSocks5IPv6(addr, 4*time.Second))
-	}
-	_ = e.registry.Replace(exit.Name, d)
+	e.dialMu.Unlock()
 	if endpoint := exit.Addr(); endpoint != "" {
 		e.prober.Register(endpoint, inst)
 	}

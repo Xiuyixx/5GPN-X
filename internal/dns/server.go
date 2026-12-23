@@ -42,6 +42,17 @@ func (s *Server) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
+// CacheCounts reports shared upstream cache counters (zero before Listen).
+func (s *Server) CacheCounts() (hits, misses uint64) {
+	s.mu.Lock()
+	p := s.pipeline
+	s.mu.Unlock()
+	if p == nil {
+		return 0, 0
+	}
+	return p.CacheCounts()
+}
+
 // PublicRateLimited returns the DoT pipeline's count of
 // public-source queries refused by the rate limiter (0 before
 // Listen).

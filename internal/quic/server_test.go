@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -716,5 +717,44 @@ func TestVersionNegotiationRateLimitedPerSource(t *testing.T) {
 	s.handlePacket(mkPkt(), clientAddr(50012), nil)
 	if got := lc.sentCount(); got != vnBurst+1 {
 		t.Fatalf("VN replies after a second source = %d, want %d", got, vnBurst+1)
+	}
+}
+
+// A plain UDP read may return a prefix without an error. A wrapped
+// relay can instead signal overflow with an explicit short-buffer error.
+type datagramRelay struct {
+	*fakeRelay
+	packets [][]byte
+}
+
+func (r *datagramRelay) Read(p []byte) (int, error) {
+	if len(r.packets) == 0 {
+		return 0, net.ErrClosed
+	}
+	pkt := r.packets[0]
+	r.packets = r.packets[1:]
+	if pkt == nil {
+		return copy(p, "partial"), fmt.Errorf("relay: %w", io.ErrShortBuffer)
+	}
+	return copy(p, pkt), nil
+}
+
+func TestRelayLoopLargeDatagrams(t *testing.T) {
+	s, listener, _ := newTestServer(t, Config{}, Options{})
+	client := clientAddr(50015)
+	key := client.String()
+	large := bytes.Repeat([]byte{0xa7}, 8192)
+	max := bytes.Repeat([]byte{0x8d}, egress.MaxUDPPayload)
+	relay := &datagramRelay{newFakeRelay(), [][]byte{large, make([]byte, egress.MaxUDPPayload+20), nil, max}}
+	sess := newSession(client, relay, "example.test", nil)
+	s.sessions.Store(key, sess)
+	s.stats.sessionsActive.Add(1)
+	s.relayLoop(sess, key)
+	st := s.Stats()
+	if st.Truncated != 2 || st.RelayedToClient != 2 || len(listener.sent) != 2 {
+		t.Fatalf("unexpected relay stats: %+v, sent %d", st, len(listener.sent))
+	}
+	if !bytes.Equal(listener.sent[0], large) || !bytes.Equal(listener.sent[1], max) {
+		t.Fatal("large downstream datagram corrupted")
 	}
 }

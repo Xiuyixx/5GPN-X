@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -105,7 +106,7 @@ func (d *DirectUDPDialer) SetHasV6(v bool) { d.hasV6 = v }
 // slab_unreclaimable: it ignores GOMEMLIMIT and cannot be reclaimed
 // from the application side — the production OOM post-mortem (see
 // 5gpn-next) was anon 222MB + slab 260MB against a 512MB cap.
-// A QUIC datagram is at most ~1500 bytes, so 64KB still buffers
+// A typical QUIC datagram is ~1500 bytes, so 64KB still buffers
 // ~40 datagrams per direction while cutting per-session kernel
 // overhead to about a third.
 const udpSocketBuffer = 64 << 10
@@ -227,6 +228,10 @@ func (s *SOCKS5UDPDialer) DialUDP(ctx context.Context, target string) (UDPConn, 
 	if err := guardIPv6(target, s.hasV6); err != nil {
 		return nil, err
 	}
+	header, err := socks5UDPHeader(host, port)
+	if err != nil {
+		return nil, err
+	}
 	tcp, err := s.dialer.DialContext(ctx, "tcp", s.upstream)
 	if err != nil {
 		return nil, fmt.Errorf("connect SOCKS5 upstream: %w", err)
@@ -248,7 +253,7 @@ func (s *SOCKS5UDPDialer) DialUDP(ctx context.Context, target string) (UDPConn, 
 		return nil, fmt.Errorf("unexpected conn type %T for UDP dial", udp)
 	}
 	limitUDPBuffers(uc)
-	return &socks5UDPConn{tcp: tcp, udp: uc, host: host, port: port}, nil
+	return &socks5UDPConn{tcp: tcp, udp: uc, header: header}, nil
 }
 
 // socks5Associate runs the greeting + UDP ASSOCIATE exchange and
@@ -341,35 +346,83 @@ func socks5Associate(ctx context.Context, conn net.Conn, upstream string) (*net.
 // it on Read. The TCP association conn is held open for the lifetime
 // of the relay, as the RFC requires, and closed with the conn.
 type socks5UDPConn struct {
-	tcp  net.Conn
-	udp  *net.UDPConn
-	host string
-	port int
+	tcp    net.Conn
+	udp    *net.UDPConn
+	header []byte // immutable across concurrent writes
+}
+
+// The 16-bit UDP length includes its eight-byte header. Reserve a
+// sentinel byte beyond the largest non-jumbogram to detect truncation.
+const MaxUDPPayload = 65535 - 8
+
+// RFC 1928 §7: RSV, FRAG, ATYP, domain length, domain, port.
+const maxSOCKS5UDPHeader = 2 + 1 + 1 + 1 + 255 + 2
+
+// Each operation owns its scratch space until the socket call completes.
+// Keep jumbo packets out of the normal MTU-sized pool.
+func udpBufferPool(size int) *sync.Pool {
+	return &sync.Pool{New: func() any {
+		buf := make([]byte, size)
+		return &buf
+	}}
+}
+
+const smallUDPBuffer = 2048
+
+var udpSmallPool = udpBufferPool(smallUDPBuffer)
+var udpLargePool = udpBufferPool(MaxUDPPayload + 1)
+
+func udpScratch(size int) *sync.Pool {
+	if size <= smallUDPBuffer {
+		return udpSmallPool
+	}
+	return udpLargePool
 }
 
 func (c *socks5UDPConn) Write(p []byte) (int, error) {
-	hdr, err := socks5UDPHeader(c.host, c.port)
-	if err != nil {
-		return 0, err
+	if len(p) > MaxUDPPayload-len(c.header) {
+		return 0, io.ErrShortBuffer
 	}
-	pkt := make([]byte, 0, len(hdr)+len(p))
-	pkt = append(pkt, hdr...)
-	pkt = append(pkt, p...)
+	size := len(c.header) + len(p)
+	pool := udpScratch(size)
+	buf := pool.Get().(*[]byte)
+	defer pool.Put(buf)
+	pkt := (*buf)[:size]
+	copy(pkt, c.header)
+	copy(pkt[len(c.header):], p)
 	if _, err := c.udp.Write(pkt); err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
+func (c *socks5UDPConn) SetReadDeadline(t time.Time) error { return c.udp.SetReadDeadline(t) }
+
 func (c *socks5UDPConn) Read(p []byte) (int, error) {
-	buf := make([]byte, len(p)+256)
+	// The QUIC pump already provides room for a complete wire datagram.
+	// Strip in place rather than pinning a second 64 KiB per blocked read.
+	buf := p
+	if len(p) <= MaxUDPPayload {
+		// Even with the longest possible header, a silently truncated
+		// socket read must leave more payload than fits in p.
+		pool := udpScratch(len(p) + maxSOCKS5UDPHeader + 1)
+		scratch := pool.Get().(*[]byte)
+		defer pool.Put(scratch)
+		buf = *scratch
+	}
 	n, err := c.udp.Read(buf)
 	if err != nil {
 		return 0, err
 	}
+	if n > MaxUDPPayload {
+		return 0, io.ErrShortBuffer
+	}
 	payload, err := stripSocks5UDPHeader(buf[:n])
 	if err != nil {
 		return 0, err
+	}
+	if len(payload) > len(p) {
+		return 0, io.ErrShortBuffer
 	}
 	return copy(p, payload), nil
 }

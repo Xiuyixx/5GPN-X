@@ -28,6 +28,7 @@ type Cache struct {
 
 type cacheEntry struct {
 	msg       *mdns.Msg
+	storedAt  time.Time
 	expiresAt time.Time
 }
 
@@ -53,39 +54,53 @@ func (c *Cache) Get(key string) (CacheLookup, bool) {
 		return CacheLookup{}, false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[key]
-	if !ok {
+	e := c.entries[key]
+	if e == nil {
+		c.mu.Unlock()
 		return CacheLookup{}, false
 	}
 	now := c.now()
-	if now.Before(e.expiresAt) {
-		return CacheLookup{Msg: e.msg.Copy()}, true
+	if !now.Before(e.expiresAt) {
+		delete(c.entries, key)
+		c.mu.Unlock()
+		return CacheLookup{}, false
 	}
-	delete(c.entries, key)
-	return CacheLookup{}, false
+	c.mu.Unlock()
+
+	// Stored messages are immutable. Copy outside the lock and age each
+	// record independently; OPT's TTL field is EDNS metadata.
+	msg := e.msg.Copy()
+	age := uint32(max(0, now.Sub(e.storedAt)/time.Second))
+	for _, section := range [][]mdns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range section {
+			h := rr.Header()
+			if h.Rrtype != mdns.TypeOPT {
+				h.Ttl -= min(h.Ttl, age)
+			}
+		}
+	}
+	return CacheLookup{Msg: msg}, true
 }
 
-// Put stores resp under key. Only answers carrying records are
-// stored: an empty NOERROR answer is not cached (see Cache), and a
-// response whose answers all carry TTL 0 is not stored either. The
-// TTL is the first answer record's TTL (0 < ttl < 3600, else 60 —
-// the 5gpn-next rule). When full, expired entries are cleared
-// first, then arbitrary entries are dropped until the prune target.
+// Put stores an independent snapshot of a complete positive response.
 func (c *Cache) Put(key string, resp *mdns.Msg) {
-	if c.maxSize <= 0 || resp == nil || len(resp.Answer) == 0 {
-		return
+	if c.maxSize > 0 && cacheTTL(resp) > 0 {
+		c.putImmutable(key, resp.Copy())
 	}
+}
+
+// putImmutable shares the read-only response with singleflight waiters.
+func (c *Cache) putImmutable(key string, resp *mdns.Msg) {
 	ttl := cacheTTL(resp)
-	if ttl <= 0 {
+	if c.maxSize <= 0 || ttl == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
 	if _, ok := c.entries[key]; !ok && len(c.entries) >= c.maxSize {
-		now := c.now()
 		for k, e := range c.entries {
-			if now.After(e.expiresAt) {
+			if !now.Before(e.expiresAt) {
 				delete(c.entries, k)
 			}
 		}
@@ -106,7 +121,7 @@ func (c *Cache) Put(key string, resp *mdns.Msg) {
 			delete(c.entries, k)
 		}
 	}
-	c.entries[key] = &cacheEntry{msg: resp.Copy(), expiresAt: c.now().Add(time.Duration(ttl) * time.Second)}
+	c.entries[key] = &cacheEntry{msg: resp, storedAt: now, expiresAt: now.Add(time.Duration(ttl) * time.Second)}
 }
 
 // PurgeExpired drops entries past their TTL. The pipeline
@@ -116,7 +131,7 @@ func (c *Cache) PurgeExpired() {
 	defer c.mu.Unlock()
 	now := c.now()
 	for k, e := range c.entries {
-		if now.After(e.expiresAt) {
+		if !now.Before(e.expiresAt) {
 			delete(c.entries, k)
 		}
 	}
@@ -130,11 +145,15 @@ func (c *Cache) Len() int {
 }
 
 func cacheTTL(resp *mdns.Msg) uint32 {
-	if len(resp.Answer) == 0 {
+	if resp == nil || resp.Truncated || resp.Rcode != mdns.RcodeSuccess || len(resp.Answer) == 0 {
 		return 0
 	}
 	ttl := resp.Answer[0].Header().Ttl
-	if ttl == 0 || ttl >= 3600 {
+	for _, rr := range resp.Answer[1:] {
+		ttl = min(ttl, rr.Header().Ttl)
+	}
+	// Keep the existing conservative lifetime for very long answers.
+	if ttl >= 3600 {
 		return 60
 	}
 	return ttl

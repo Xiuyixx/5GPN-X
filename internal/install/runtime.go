@@ -132,28 +132,12 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	if registry == nil {
 		registry = egress.NewRegistry()
 	}
-	// D50: prefer_ipv4 is read live from the manager snapshot
-	// (unset = true, the upstream default), so a SIGHUP reload
-	// that changes it re-wires the dialers below.
-	preferIPv4 := func() bool {
-		if cfg.Manager == nil {
-			return true
-		}
-		return cfg.Manager.Snapshot().IPv4Preferred()
+	preferIPv4 := true
+	if cfg.Manager != nil {
+		preferIPv4 = cfg.Manager.Snapshot().IPv4Preferred()
 	}
-	newDirectDialer := func() *egress.DirectDialer {
-		d := egress.NewDirectDialer()
-		d.SetHasV6(!preferIPv4() && egress.ProbeLocalIPv6())
-		return d
-	}
-	if _, ok := registry.Get(egress.Direct); !ok {
-		if err := registry.Register(egress.Direct, newDirectDialer()); err != nil {
-			return nil, fmt.Errorf("register DIRECT dialer: %w", err)
-		}
-	}
-
 	engine := NewSingBoxEngine(process.NewManager(cfg.SingBox), registry)
-	engine.SetPreferIPv4(preferIPv4())
+	engine.syncDialers(preferIPv4, nil)
 	if cfg.BridgeValidator != nil {
 		engine.Manager().WithValidator(cfg.BridgeValidator)
 	}
@@ -214,47 +198,15 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		// for switch-time verification inside the manager.
 		cfg.Manager.SetRegistry(registry)
 		cfg.Manager.SetBridgeAddrResolver(engine.SocksAddr)
-		// P5 hot reload (Registry side): after a config save +
-		// engine rebuild, re-sync the egress dialers with the
-		// bridges that are actually up. DIRECT is always
-		// present; each exit whose bridge has a SOCKS5 address
-		// gets its dialer replaced, and an exit whose bridge is
-		// gone loses its dialer (fail-closed: the probe and the
-		// gateway report the exit missing instead of dialing a
-		// dead bridge). Runs under Manager.mu inside
-		// ReloadRuntime, so it must not call back into any
-		// Manager method that takes Manager.mu — ExitStore and
-		// the bridge engine take only their own locks.
-		cfg.Manager.SetRuntimeReloader(func() error {
-			// D50: a reload re-reads prefer_ipv4 (live) and
-			// re-probes SOCKS5 IPv6 capability when it is off.
-			engine.SetPreferIPv4(preferIPv4())
-			if _, ok := registry.Get(egress.Direct); !ok {
-				if err := registry.Register(egress.Direct, newDirectDialer()); err != nil {
-					return err
-				}
-			}
-			names, err := cfg.Manager.ExitStore().Names()
+		// Under Manager.mu: use the supplied preference, not Snapshot.
+		// Complete all fallible work before publishing any new dialers.
+		store := cfg.Manager.ExitStore()
+		cfg.Manager.SetRuntimePreferenceReloader(func(preferIPv4 bool) error {
+			names, err := store.Names()
 			if err != nil {
 				return err
 			}
-			for _, name := range names {
-				addr, ok := engine.SocksAddr(name)
-				if !ok {
-					registry.Remove(name)
-					continue
-				}
-				// D40/D41: same probe wiring as the bridge
-				// engine's registerDialer; only runs when
-				// prefer_ipv4 is off.
-				d := egress.NewSOCKS5Dialer(addr)
-				if !preferIPv4() {
-					d.SetHasV6(egress.ProbeSocks5IPv6(addr, 4*time.Second))
-				}
-				if err := registry.Replace(name, d); err != nil {
-					return err
-				}
-			}
+			engine.syncDialers(preferIPv4, names)
 			return nil
 		})
 	}
@@ -374,30 +326,11 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		if qcfg.GatewayIP == "" {
 			qcfg.GatewayIP = cfg.DNS.GatewayIP
 		}
-		directUDP := egress.NewDirectUDPDialer()
-		directUDP.SetHasV6(!preferIPv4() && egress.ProbeLocalIPv6())
 		srv, err := quic.New(qcfg, quic.Options{
 			Decider: decider,
-			Egress: func(action string) (egress.UDPDialer, bool) {
-				if action == "" || action == egress.Direct {
-					return directUDP, true
-				}
-				if addr, ok := engine.SocksAddr(action); ok {
-					d := egress.NewSOCKS5UDPDialer(addr)
-					// D40: copy the probed IPv6 capability from
-					// the registered TCP dialer for the same
-					// exit instead of probing per session.
-					if rd, ok := registry.Get(action); ok {
-						if s5, ok := rd.(*egress.SOCKS5Dialer); ok {
-							d.SetHasV6(s5.HasIPv6())
-						}
-					}
-					return d, true
-				}
-				return nil, false
-			},
-			Hints: hints,
-			Logf:  logf,
+			Egress:  engine.udpDialer,
+			Hints:   hints,
+			Logf:    logf,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("quic server: %w", err)
@@ -417,7 +350,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		if cfg.Manager != nil {
 			cfg.DNS.EngineFunc = func() dns.Decider { return cfg.Manager.Engine() }
 			cfg.DNS.UpstreamFunc = func() []string {
-				return cfg.Manager.Snapshot().DNS.LocalUpstream
+				return cfg.Manager.LocalDNSUpstreams()
 			}
 		}
 		// P6: serve DoT through a hot-loading KeyPair so a timer
@@ -463,6 +396,63 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	}
 
 	return rt, nil
+}
+
+// syncDialers updates the live registry without mutating dialers already
+// in use. Only the cached host route probe applies to DIRECT.
+func (e *SingBoxEngine) syncDialers(preferIPv4 bool, names []string) {
+	// DIRECT construction at startup warms the process-wide route cache.
+	hasV6 := !preferIPv4 && egress.ProbeLocalIPv6()
+	e.dialMu.Lock()
+	defer e.dialMu.Unlock()
+	changed := e.allowIPv6 == preferIPv4
+	e.allowIPv6 = !preferIPv4
+	old, exists := e.registry.Get(egress.Direct)
+	if d, ok := old.(*egress.DirectDialer); !exists || (ok && d.HasIPv6() != hasV6) {
+		d := egress.NewDirectDialer()
+		d.SetHasV6(hasV6)
+		_ = e.registry.Replace(egress.Direct, d)
+	}
+	if e.directUDP == nil || e.directUDP.HasIPv6() != hasV6 {
+		d := egress.NewDirectUDPDialer()
+		d.SetHasV6(hasV6)
+		e.directUDP = d
+	}
+	// The store no longer lists a deleted/renamed exit. Drop its dialer
+	// too, so a late probe cannot leave it usable with a stale preference.
+	previous := e.registered
+	e.registered = make(map[string]struct{}, len(names))
+	for _, name := range names {
+		delete(previous, name)
+		if name == egress.Direct || name == egress.Local {
+			continue
+		}
+		if addr, ok := e.SocksAddr(name); ok {
+			e.registerSOCKSLocked(name, addr, changed)
+		} else {
+			e.registry.Remove(name)
+		}
+	}
+	for name := range previous {
+		e.registry.Remove(name)
+	}
+}
+
+func (e *SingBoxEngine) udpDialer(action string) (egress.UDPDialer, bool) {
+	e.dialMu.Lock()
+	defer e.dialMu.Unlock()
+	if action == "" || action == egress.Direct {
+		return e.directUDP, true
+	}
+	// Use the same immutable bridge address and probe result as TCP.
+	rd, _ := e.registry.Get(action)
+	s5, ok := rd.(*egress.SOCKS5Dialer)
+	if !ok {
+		return nil, false
+	}
+	d := egress.NewSOCKS5UDPDialer(s5.Upstream())
+	d.SetHasV6(e.allowIPv6 && s5.HasIPv6())
+	return d, true
 }
 
 // StopLegacySingBoxUnits stops the legacy per-exit sing-box

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/ruleset"
@@ -115,11 +116,12 @@ type Pipeline struct {
 // pipelines of one Server: one bounded cache, one singleflight table,
 // one exchanger.
 type upstreamState struct {
-	exchanger Exchanger
-	cache     *Cache
-	flightMu  sync.Mutex
-	flights   map[string]*inflight
-	gcOnce    sync.Once
+	exchanger    Exchanger
+	cache        *Cache
+	flightMu     sync.Mutex
+	flights      map[string]*inflight
+	gcOnce       sync.Once
+	hits, misses atomic.Uint64
 }
 
 type inflight struct {
@@ -641,6 +643,15 @@ func (p *Pipeline) ServeDNS(w mdns.ResponseWriter, req *mdns.Msg) {
 	p.report(name, "proxy")
 }
 
+// CacheCounts counts one outcome per lookup, including misses coalesced
+// by singleflight. Both listeners share these cumulative counters.
+func (p *Pipeline) CacheCounts() (hits, misses uint64) {
+	if p.state == nil {
+		return 0, 0
+	}
+	return p.state.hits.Load(), p.state.misses.Load()
+}
+
 // lookup resolves req through the bounded cache + singleflight,
 // racing all configured upstreams. requireAnswer (A queries) means
 // an empty NOERROR answer does not count: it is skipped and the
@@ -649,16 +660,19 @@ func (p *Pipeline) ServeDNS(w mdns.ResponseWriter, req *mdns.Msg) {
 // answer and caching it.
 func (p *Pipeline) lookup(req *mdns.Msg, qname string, requireAnswer bool) (*mdns.Msg, error) {
 	qtype := req.Question[0].Qtype
-	key := CacheKey(qname, qtype, req.Question[0].Qclass)
+	// Snapshot once: an old race completing after reload must publish only
+	// under the resolver list it actually queried.
+	upstreams := p.upstreams()
+	key := strings.Join(upstreams, "\x00") + "\x00" + CacheKey(qname, qtype, req.Question[0].Qclass)
 
 	if hit, ok := p.state.cache.Get(key); ok {
-		// D7-04: expired entries are a miss (no serve-stale);
-		// Get only returns fresh answers now.
-		m := hit.Msg.Copy()
+		p.state.hits.Add(1)
+		m := hit.Msg
 		m.Id = req.Id
-		m.Question = append([]mdns.Question(nil), req.Question...)
+		m.Question = append(m.Question[:0], req.Question...)
 		return m, nil
 	}
+	p.state.misses.Add(1)
 
 	p.state.flightMu.Lock()
 	if call, ok := p.state.flights[key]; ok {
@@ -669,14 +683,17 @@ func (p *Pipeline) lookup(req *mdns.Msg, qname string, requireAnswer bool) (*mdn
 		}
 		m := call.resp.Copy()
 		m.Id = req.Id
-		m.Question = append([]mdns.Question(nil), req.Question...)
+		m.Question = append(m.Question[:0], req.Question...)
 		return m, nil
 	}
 	call := &inflight{done: make(chan struct{})}
 	p.state.flights[key] = call
 	p.state.flightMu.Unlock()
 
-	resp, err := p.lookupUncached(req, key, requireAnswer)
+	resp, err := p.queryUpstreams(req, requireAnswer, upstreams)
+	if err == nil {
+		p.state.cache.putImmutable(key, resp)
+	}
 	call.resp, call.err = resp, err
 	close(call.done)
 
@@ -689,19 +706,8 @@ func (p *Pipeline) lookup(req *mdns.Msg, qname string, requireAnswer bool) (*mdn
 	}
 	m := resp.Copy()
 	m.Id = req.Id
-	m.Question = append([]mdns.Question(nil), req.Question...)
+	m.Question = append(m.Question[:0], req.Question...)
 	return m, nil
-}
-
-func (p *Pipeline) lookupUncached(req *mdns.Msg, key string, requireAnswer bool) (*mdns.Msg, error) {
-	resp, err := p.query(req, requireAnswer)
-	if err != nil || resp == nil {
-		return nil, err
-	}
-	// Only successful answers with records are cached; failures
-	// and empty answers are never stored (no negative caching).
-	p.state.cache.Put(key, resp)
-	return resp, nil
 }
 
 // query races req against every configured upstream over UDP (each
@@ -710,8 +716,11 @@ func (p *Pipeline) lookupUncached(req *mdns.Msg, key string, requireAnswer bool)
 // other upstreams, and if all answer empty the lookup fails rather
 // than handing the client an empty answer.
 func (p *Pipeline) query(req *mdns.Msg, requireAnswer bool) (*mdns.Msg, error) {
+	return p.queryUpstreams(req, requireAnswer, p.upstreams())
+}
+
+func (p *Pipeline) queryUpstreams(req *mdns.Msg, requireAnswer bool, upstreams []string) (*mdns.Msg, error) {
 	start := time.Now()
-	upstreams := p.upstreams()
 	if len(upstreams) == 0 {
 		return nil, fmt.Errorf("no DNS upstreams configured")
 	}
@@ -724,19 +733,26 @@ func (p *Pipeline) query(req *mdns.Msg, requireAnswer bool) (*mdns.Msg, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for _, up := range upstreams {
-		go func(up string) {
+		go func(up string, query *mdns.Msg) {
 			// Each upstream gets its own copy: miekg/dns Pack()
 			// mutates the message (OPT extended rcode), so sharing
 			// one Msg across the racing goroutines is a data race.
-			resp, _, err := p.state.exchanger.Exchange(ctx, ecsReq.Copy(), "udp", up)
+			resp, _, err := p.state.exchanger.Exchange(ctx, query, "udp", up)
+			if err == nil && resp != nil && resp.Truncated {
+				resp, _, err = p.state.exchanger.Exchange(ctx, query, "tcp", up)
+			}
 			ch <- result{resp, err}
-		}(up)
+		}(up, ecsReq.Copy())
 	}
 	var lastErr error
 	for range upstreams {
 		r := <-ch
 		if r.err == nil && r.resp != nil {
-			if !requireAnswer || usableAnswer(r.resp) {
+			if r.resp.Truncated {
+				lastErr = fmt.Errorf("truncated DNS response over TCP")
+				continue
+			}
+			if usableAnswer(r.resp) || (!requireAnswer && r.resp.Rcode == mdns.RcodeSuccess) {
 				if p.OnUpstream != nil {
 					p.OnUpstream(true, time.Since(start).Milliseconds())
 				}
@@ -780,6 +796,9 @@ var errUpstreamRefused = fmt.Errorf("all DNS upstreams returned error responses"
 // any non-NOERROR rcode as usable, so a fast REFUSED from 8.8.8.8
 // won the race and was handed to the client).
 func usableAnswer(resp *mdns.Msg) bool {
+	if resp == nil || resp.Truncated {
+		return false
+	}
 	if resp.Rcode == mdns.RcodeNameError {
 		return true
 	}

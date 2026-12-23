@@ -51,12 +51,10 @@ func TestCacheMinTTLAndEviction(t *testing.T) {
 	if aOK && bOK {
 		t.Fatal("one of the two older entries must have been pruned")
 	}
-	// TTL 0 answers are stored with the 60s floor (5gpn-next
-	// model: ttl := 60, replaced only when 0 < t < 3600).
 	c2 := NewCache(10)
 	c2.Put("x/A", testCacheMsg(0))
-	if _, ok := c2.Get("x/A"); !ok {
-		t.Fatal("TTL 0 response must be cached with the 60s floor")
+	if _, ok := c2.Get("x/A"); ok {
+		t.Fatal("TTL 0 response must not be cached")
 	}
 	// Empty answers are not stored (no negative caching).
 	c3 := NewCache(10)
@@ -81,5 +79,45 @@ func TestCacheKey(t *testing.T) {
 	}
 	if CacheKey("example.com.", mdns.TypeA, mdns.ClassINET) == CacheKey("example.com.", mdns.TypeMX, mdns.ClassINET) {
 		t.Fatal("different qtypes must have different cache keys")
+	}
+}
+
+func TestCacheShortestTTLAgingAndOwnership(t *testing.T) {
+	now := time.Unix(100, 0)
+	c := NewCache(10)
+	c.now = func() time.Time { return now }
+	m := testCacheMsg(60)
+	m.Answer = append(m.Answer, testCacheMsg(4).Answer[0])
+	m.Ns = testCacheMsg(12).Answer
+	m.Extra = testCacheMsg(1).Answer
+	m.SetEdns0(1232, true)
+	flags := m.IsEdns0().Hdr.Ttl
+	c.Put("k", m)
+	m.Answer[0].Header().Ttl = 99
+	now = now.Add(2 * time.Second)
+	for range 2 {
+		hit, ok := c.Get("k")
+		r := hit.Msg
+		if !ok || r.Answer[0].Header().Ttl != 58 || r.Answer[1].Header().Ttl != 2 || r.Ns[0].Header().Ttl != 10 || r.Extra[0].Header().Ttl != 0 || r.IsEdns0().Hdr.Ttl != flags {
+			t.Fatalf("aged response: %v", r)
+		}
+		r.Answer[0].Header().Ttl = 100
+	}
+	now = now.Add(2 * time.Second)
+	if _, ok := c.Get("k"); ok {
+		t.Fatal("hit at shortest answer expiry")
+	}
+	m.Answer[1].Header().Ttl = 0
+	c.Put("zero", m)
+	m.Answer[1].Header().Ttl = 4
+	m.Truncated = true
+	c.Put("tc", m)
+	m.Truncated = false
+	for _, code := range []int{mdns.RcodeNameError, mdns.RcodeServerFailure} {
+		m.Rcode = code
+		c.Put("error", m)
+	}
+	if c.Len() != 0 {
+		t.Fatal("cached mixed-zero TTL, partial or negative response")
 	}
 }

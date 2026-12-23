@@ -479,3 +479,68 @@ func TestPipelinePlaintext(t *testing.T) {
 		t.Fatalf("plaintext AAAA = rcode %d answers %d, want empty NOERROR", resp.Rcode, len(resp.Answer))
 	}
 }
+
+func TestLookupIsolatesLiveUpstreamsAndCounts(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	ex := &fakeExchanger{handle: func(req *mdns.Msg, network, addr string) (*mdns.Msg, error) {
+		if addr == "192.0.2.1:53" {
+			close(started)
+			<-release
+			return fakeAResponse(req, "192.0.2.10", 60), nil
+		}
+		return fakeAResponse(req, "192.0.2.20", 60), nil
+	}}
+	var snapshots atomic.Int32
+	p := testPipeline(t, ex)
+	p.cfg.UpstreamFunc = func() []string {
+		if snapshots.Add(1) == 1 {
+			return []string{"192.0.2.1"}
+		}
+		return []string{"192.0.2.2"}
+	}
+	var server Server
+	if h, m := server.CacheCounts(); h != 0 || m != 0 {
+		t.Fatal("nonzero counters before Listen")
+	}
+	server.pipeline = p
+	plain := p.clonePlaintext()
+	lookup := func(p *Pipeline, name string, id uint16) string {
+		req := new(mdns.Msg).SetQuestion(name, mdns.TypeA)
+		req.Id = id
+		resp, err := p.lookup(req, name, true)
+		if err != nil || resp == nil || resp.Id != id || resp.Question[0].Name != name {
+			return "bad reply"
+		}
+		ip := answerSummary(resp)
+		resp.Answer[0].(*mdns.A).A = nil
+		return ip
+	}
+	old, fresh := make(chan string, 1), make(chan string, 1)
+	go func() { old <- lookup(p, "example.com.", 1) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first lookup did not use initial snapshot")
+	}
+	go func() { fresh <- lookup(plain, "example.com.", 2) }()
+	select {
+	case ip := <-fresh:
+		if ip != "192.0.2.20" {
+			t.Fatalf("new answer: %s", ip)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("new query joined old flight")
+	}
+	unblock()
+	if ip := <-old; ip != "192.0.2.10" {
+		t.Fatalf("old answer: %s", ip)
+	}
+	if ip := lookup(p, "EXAMPLE.com.", 3); ip != "192.0.2.20" {
+		t.Fatalf("late reply contaminated new cache: %s", ip)
+	}
+	if h, m := server.CacheCounts(); h != 1 || m != 2 || snapshots.Load() != 3 || len(ex.Calls()) != 2 {
+		t.Fatalf("hits=%d misses=%d snapshots=%d calls=%v", h, m, snapshots.Load(), ex.Calls())
+	}
+}

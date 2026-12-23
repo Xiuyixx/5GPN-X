@@ -216,6 +216,7 @@ func StatusKB() Screen {
 		{{Text: "🔄 刷新", Data: "act:status_refresh"}},
 		// P8: new entries only — the refresh row above is the
 		// tgbot.py status keyboard, unchanged.
+		{{Text: "📡 网络质量", Data: "act:quality"}},
 		{{Text: "🩺 诊断", Data: "menu:probe"}},
 		{{Text: "« 返回", Data: "menu:main"}},
 	}}

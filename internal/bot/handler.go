@@ -1266,6 +1266,8 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		edit(ops.ShowRuleSets(ctx), BackKB("menu:rules"))
 	case data == "rules:builtin":
 		edit("🧱 <b>内置规则</b>\n\n系统保护、国内直连和协议兼容规则由网关自动维护，不需要手动启用。", BackKB("menu:rules"))
+	case data == "act:quality":
+		edit(h.networkQuality(), Screen{Rows: [][]Button{{{Text: "🔄 刷新", Data: "act:quality"}, {Text: "🩺 诊断", Data: "menu:probe"}}, {{Text: "« 返回状态", Data: "act:status"}}}})
 	case data == "act:status":
 		edit("⏳ 正在获取运行状态…", Screen{})
 		h.editAsync(ctx, cb, func() string { return ops.Status(ctx) },

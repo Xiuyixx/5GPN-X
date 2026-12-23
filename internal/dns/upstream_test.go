@@ -314,3 +314,83 @@ func TestWithECSReplacesExistingSubnet(t *testing.T) {
 		t.Fatalf("ECS = %+v, want the new subnet 139.226.48.1", outOpt.Option[0])
 	}
 }
+
+func TestUpstreamRaceRetriesTruncatedUDPOverTCP(t *testing.T) {
+	for _, outcome := range []string{"complete", "truncated", "failure"} {
+		t.Run(outcome, func(t *testing.T) {
+			ex := &fakeExchanger{handle: func(req *mdns.Msg, network, addr string) (*mdns.Msg, error) {
+				if network == "tcp" && outcome == "failure" {
+					return nil, errors.New("tcp failed")
+				}
+				m := fakeAResponse(req, "192.0.2.1", 30)
+				m.Truncated = network == "udp" || outcome == "truncated"
+				return m, nil
+			}}
+			p := testPipeline(t, ex)
+			p.cfg.Upstream = []string{"192.0.2.53:5353"}
+			var reports []bool
+			p.OnUpstream = func(ok bool, ms int64) { reports = append(reports, ok) }
+			req := new(mdns.Msg).SetQuestion("example.com.", mdns.TypeA)
+			got, err := p.lookup(req, "example.com", true)
+			ok := outcome == "complete"
+			if ok {
+				if err != nil || got == nil || got.Truncated || p.state.cache.Len() != 1 {
+					t.Fatalf("TCP retry = %v, %v", got, err)
+				}
+			} else if err == nil || got != nil || p.state.cache.Len() != 0 {
+				t.Fatalf("partial reply accepted: %v, %v", got, err)
+			}
+			calls := ex.Calls()
+			if len(calls) != 2 || calls[0].network != "udp" || calls[1].network != "tcp" || calls[0].addr != p.cfg.Upstream[0] || calls[1].addr != calls[0].addr || !calls[1].hasECS {
+				t.Fatalf("calls = %+v", calls)
+			}
+			if len(reports) != 1 || reports[0] != ok {
+				t.Fatalf("reports = %v", reports)
+			}
+		})
+	}
+}
+
+func TestNonARaceRcodes(t *testing.T) {
+	for _, code := range []int{mdns.RcodeSuccess, mdns.RcodeNameError, mdns.RcodeServerFailure, mdns.RcodeRefused, mdns.RcodeFormatError} {
+		t.Run(mdns.RcodeToString[code], func(t *testing.T) {
+			ex := &fakeExchanger{handle: func(req *mdns.Msg, network, addr string) (*mdns.Msg, error) {
+				if addr == "223.5.5.5:53" {
+					return new(mdns.Msg).SetRcode(req, mdns.RcodeRefused), nil
+				}
+				return new(mdns.Msg).SetRcode(req, code), nil
+			}}
+			p := testPipeline(t, ex)
+			got, err := p.query(new(mdns.Msg).SetQuestion("example.com.", mdns.TypeMX), false)
+			if code == mdns.RcodeSuccess || code == mdns.RcodeNameError {
+				if err != nil || got == nil || got.Rcode != code {
+					t.Fatalf("legitimate response lost: %v, %v", got, err)
+				}
+			} else if err == nil || got != nil {
+				t.Fatalf("error won race: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func BenchmarkPipelineCacheHit(b *testing.B) {
+	ex := &fakeExchanger{handle: func(req *mdns.Msg, network, addr string) (*mdns.Msg, error) {
+		return fakeAResponse(req, "1.2.3.4", 30), nil
+	}}
+	p, err := NewPipeline(Config{PublicGatewayIP: "203.0.113.10", LocalUpstreams: []string{"192.0.2.1"}}, ex)
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := new(mdns.Msg)
+	req.SetQuestion("bench.example.", mdns.TypeA)
+	if _, err := p.lookup(req, "bench.example", true); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := p.lookup(req, "bench.example", true); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -75,6 +75,11 @@ func directPolicy() fakePolicy {
 
 func startGateway(t testing.TB, cfg GatewayConfig) *Gateway {
 	t.Helper()
+	return startObservedGateway(t, cfg, nil)
+}
+
+func startObservedGateway(t testing.TB, cfg GatewayConfig, observer func(bool, int64)) *Gateway {
+	t.Helper()
 	if len(cfg.ClientCIDRs) == 0 {
 		// Tests dial from loopback; the production zero value
 		// (DefaultClientCIDR, 172.22.0.0/16 — D19) would deny
@@ -86,6 +91,7 @@ func startGateway(t testing.TB, cfg GatewayConfig) *Gateway {
 	if err != nil {
 		t.Fatal(err)
 	}
+	g.SetDialObserver(observer)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	t.Cleanup(func() { g.Close() })
@@ -1119,5 +1125,50 @@ func TestGatewayBareProxyViaDirectEgress(t *testing.T) {
 	}
 	if got := dialer.dialed(); len(got) != 1 || got[0] != "dl.google.com:443" {
 		t.Fatalf("dialed = %v, want [dl.google.com:443]", got)
+	}
+}
+
+func TestDialObserverFailureAndPreDialDrop(t *testing.T) {
+	var mu sync.Mutex
+	var observations []int64
+	g := startObservedGateway(t, GatewayConfig{
+		TLSListen: "127.0.0.1:0", Direct: &fakeDialer{backend: "invalid-address"}, Policy: directPolicy(),
+	}, func(ok bool, ms int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ok {
+			t.Error("unexpected successful dial")
+		}
+		observations = append(observations, ms)
+	})
+	for _, host := range []string{"127.0.0.1", "example.com"} {
+		dialAndReadAll(t, g.TLSAddr(), buildClientHello(t, host))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if s := g.Snapshot(); s.SelfBlocked != 1 || s.DialErrors != 1 || len(observations) != 1 || observations[0] < 0 {
+		t.Fatalf("snapshot=%+v, observations=%v", s, observations)
+	}
+}
+
+func TestDirectRegistryReload(t *testing.T) {
+	r := egress.NewRegistry()
+	a, b := &fakeDialer{backend: "first"}, &fakeDialer{backend: "second"}
+	if err := r.Register(egress.Direct, a); err != nil {
+		t.Fatal(err)
+	}
+	g, err := NewGateway(GatewayConfig{TLSListen: "127.0.0.1:0", Registry: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := policy.Decision{Action: "DIRECT"}
+	if g.pickDialer(dec, "example.com") != a {
+		t.Fatal("did not use initial registry")
+	}
+	if err := r.Replace(egress.Direct, b); err != nil {
+		t.Fatal(err)
+	}
+	if g.pickDialer(dec, "example.com") != b {
+		t.Fatal("stale DIRECT after reload")
 	}
 }

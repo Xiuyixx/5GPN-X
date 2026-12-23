@@ -484,3 +484,43 @@ func TestReloadKeepsAppRulesWhenBridgeFails(t *testing.T) {
 		t.Errorf("post-reload discord.com: action %q egress %q, want proxy:WTT (FINAL)", d.Action, d.Egress)
 	}
 }
+
+func TestPreferenceReloadHookRollback(t *testing.T) {
+	m, _ := newTestManager(t)
+	old := m.Engine()
+	cfg := m.Snapshot()
+	off := false
+	cfg.PreferIPv4 = &off
+	if err := cfg.Save(m.paths.Config); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	refused := errors.New("registry refused")
+	m.SetRuntimePreferenceReloader(func(prefer bool) error {
+		calls++
+		if prefer {
+			t.Error("hook saw stale preference")
+		}
+		return refused
+	})
+	for _, reload := range []func() error{m.Reload, m.ReloadRuntime} {
+		if err := reload(); !errors.Is(err, refused) {
+			t.Fatalf("reload: %v", err)
+		}
+		if !m.Snapshot().IPv4Preferred() || m.Engine() != old {
+			t.Fatal("failed hook did not restore policy and config")
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("got %d hook calls, want 2", calls)
+	}
+	m.SetRuntimeReloader(nil)
+	if err := m.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	snap := m.Snapshot()
+	*snap.PreferIPv4 = true
+	if m.Snapshot().IPv4Preferred() {
+		t.Fatal("snapshot aliases live preference")
+	}
+}

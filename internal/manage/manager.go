@@ -82,7 +82,7 @@ type Manager struct {
 	// runtimeReloader rebuilds the live egress dialers after a
 	// config reload (installed by install.Runtime); nil means the
 	// engine rebuild is the whole reload.
-	runtimeReloader func() error
+	runtimeReloader func(preferIPv4 bool) error
 	// bridgeAddr resolves a named exit to its running SOCKS5
 	// bridge address (installed by install.Runtime / 5gpn-ctl);
 	// nil means "no bridge known in this process", and
@@ -261,7 +261,14 @@ func (m *Manager) Engine() *policy.Engine {
 	if e := m.engine.Load(); e != nil {
 		return e
 	}
-	e := m.buildEngine()
+	// Publish before releasing the read lock: a concurrent reload must
+	// not be overwritten by an older lazy build.
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if e := m.engine.Load(); e != nil {
+		return e
+	}
+	e := m.buildEngineLocked()
 	m.engine.Store(e)
 	return e
 }
@@ -647,9 +654,11 @@ func (m *Manager) reloadLocked() error {
 	prevDefault := m.defaultExit
 	prevEngine := m.engine.Load()
 	prevTable := m.table.Load()
+	prevSets, prevFiles := m.builtinSets, m.builtinFiles
 	restore := func() {
 		m.cfg = prevCfg
 		m.defaultExit = prevDefault
+		m.builtinSets, m.builtinFiles = prevSets, prevFiles
 		m.table.Store(prevTable)
 		m.engine.Store(prevEngine)
 	}
@@ -688,6 +697,15 @@ func (m *Manager) reloadLocked() error {
 		return err
 	}
 	m.refreshBuiltinSetsLocked()
+	// Both SIGHUP and ReloadRuntime commit through this hook, including
+	// soft bridge failures where the new policy remains live.
+	commit := func() error {
+		if err := m.syncRuntimeLocked(); err != nil {
+			restore()
+			return fmt.Errorf("reload runtime: registry re-sync failed: %w", err)
+		}
+		return nil
+	}
 	if err := m.bringUpDefaultExitLocked(); err != nil {
 		if prevDefault != m.defaultExit {
 			// The default exit changed and the new bridge
@@ -709,7 +727,7 @@ func (m *Manager) reloadLocked() error {
 		// failure and report the reload as applied; the
 		// bridge is a separate, retryable health problem.
 		fmt.Fprintf(os.Stderr, "reload: policy updated but default exit bridge failed: %v\n", err)
-		return nil
+		return commit()
 	}
 	// The single engine always applies, so a reload always
 	// pre-starts the bridges for exits the rules reference,
@@ -718,7 +736,7 @@ func (m *Manager) reloadLocked() error {
 	if err := m.preStartRuleExitsLocked(context.Background()); err != nil {
 		// Same as above: policy stays, bridge failure logged.
 		fmt.Fprintf(os.Stderr, "reload: policy updated but rule-exit bridge failed: %v\n", err)
-		return nil
+		return commit()
 	}
 	// A switch away from a named default stops its bridge when
 	// no rule/app still references it (fix11): without this, a
@@ -726,6 +744,9 @@ func (m *Manager) reloadLocked() error {
 	// (the reload only ever brought bridges UP). Best-effort --
 	// a stop failure must not fail the reload, and with no
 	// engine in this process (ctl / Bot) ExitDown is a no-op.
+	if err := commit(); err != nil {
+		return err
+	}
 	m.stopUnusedPrevDefaultLocked(prevDefault)
 	return nil
 }
@@ -1062,6 +1083,10 @@ func (m *Manager) saveLocked() error {
 
 func clone(in config.Config) config.Config {
 	out := in
+	if in.PreferIPv4 != nil {
+		v := *in.PreferIPv4
+		out.PreferIPv4 = &v
+	}
 	out.Egress = append([]config.EgressConfig(nil), in.Egress...)
 	out.Rules = append([]string(nil), in.Rules...)
 	out.RuleSets = append([]config.RuleSetConfig(nil), in.RuleSets...)
@@ -1081,3 +1106,10 @@ func clone(in config.Config) config.Config {
 }
 
 func isNotExist(err error) bool { return errors.Is(err, os.ErrNotExist) }
+
+// LocalDNSUpstreams copies only the resolver list on the DNS lookup hot path.
+func (m *Manager) LocalDNSUpstreams() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.cfg.DNS.LocalUpstream...)
+}

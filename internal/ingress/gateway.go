@@ -270,10 +270,11 @@ type GatewayConfig struct {
 
 // Gateway is a running TCP takeover ingress.
 type Gateway struct {
-	cfg   GatewayConfig
-	hints *hint.Store
-	stats *Stats
-	sem   chan struct{}
+	cfg          GatewayConfig
+	hints        *hint.Store
+	stats        *Stats
+	sem          chan struct{}
+	dialObserver func(ok bool, ms int64)
 
 	mu      sync.Mutex
 	httpLn  net.Listener
@@ -288,6 +289,11 @@ func DefaultGatewayConfig() GatewayConfig {
 		TLSListen:  "0.0.0.0:443",
 	}
 }
+
+// SetDialObserver installs a callback for each completed outbound DialContext.
+// Set it before Serve. The callback runs inline and must be fast and safe
+// for concurrent calls. Pass nil to disable it.
+func (g *Gateway) SetDialObserver(fn func(ok bool, ms int64)) { g.dialObserver = fn }
 
 // NewGateway builds a Gateway from cfg. It registers GatewayIP /
 // GatewayHost with the egress self-connection guard.
@@ -328,10 +334,8 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 	if stats == nil {
 		stats = &Stats{}
 	}
-	direct := cfg.Direct
-	if direct == nil {
-		direct = egress.NewDirectDialer()
-		cfg.Direct = direct
+	if cfg.Direct == nil && cfg.Registry == nil {
+		cfg.Direct = egress.NewDirectDialer()
 	}
 	return &Gateway{
 		cfg:   cfg,
@@ -340,6 +344,16 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 		sem:   make(chan struct{}, cfg.MaxConns),
 	}, nil
 }
+
+// Explicitly injected dialers take precedence. Otherwise follow registry swaps.
+func (g *Gateway) directDialer() egress.Dialer {
+	if g.cfg.Direct != nil {
+		return g.cfg.Direct
+	}
+	return g.cfg.Registry.Direct()
+}
+
+func (g *Gateway) ConnectionSlots() (int, int) { return len(g.sem), cap(g.sem) }
 
 // Snapshot returns the current diagnostics counters.
 func (g *Gateway) Snapshot() Snapshot { return g.stats.Snapshot() }
@@ -555,7 +569,7 @@ func (g *Gateway) pickDialer(dec policy.Decision, host string) egress.Dialer {
 	act := strings.TrimSpace(dec.Action)
 	switch strings.ToUpper(act) {
 	case "DIRECT":
-		return g.cfg.Direct
+		return g.directDialer()
 	case "REJECT", "BLOCK":
 		return nil
 	case "":
@@ -568,7 +582,7 @@ func (g *Gateway) pickDialer(dec policy.Decision, host string) egress.Dialer {
 		// a named exit means that exit's dialer.
 		eg := dec.EgressName()
 		if eg == "" || strings.EqualFold(eg, "DIRECT") {
-			return g.cfg.Direct
+			return g.directDialer()
 		}
 		if g.cfg.Registry != nil {
 			if d, ok := g.cfg.Registry.Get(eg); ok {
@@ -694,7 +708,7 @@ func (g *Gateway) handle(client net.Conn, port int, ctx context.Context) {
 			return
 		}
 	} else {
-		dialer = g.cfg.Direct
+		dialer = g.directDialer()
 	}
 
 	target := net.JoinHostPort(host, fmt.Sprint(port))
@@ -711,6 +725,9 @@ func (g *Gateway) handle(client net.Conn, port int, ctx context.Context) {
 	dialStart := time.Now()
 	upstream, err := dialer.DialContext(ctx, target)
 	dialMs := time.Since(dialStart).Milliseconds()
+	if g.dialObserver != nil {
+		g.dialObserver(err == nil, dialMs)
+	}
 	if err != nil {
 		// N2-2: a dial failure used to be silent (only a
 		// DialErrors counter moved), so a dead exit looked
@@ -812,6 +829,10 @@ var relayBufPool = sync.Pool{
 	},
 }
 
+// relayWriter hides TCPConn.ReadFrom from io.CopyBuffer. With activityReader
+// as the source, ReadFrom falls back to a fresh 32 KiB buffer, bypassing ours.
+type relayWriter struct{ io.Writer }
+
 // activityReader records the time of the last successful read
 // into a shared stamp, so traffic in either relay direction
 // counts as activity for the whole connection.
@@ -879,12 +900,12 @@ func relayConn(client net.Conn, clientSrc io.Reader, upstream net.Conn, upstream
 	bufDown := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bufDown)
 	go func() {
-		_, _ = io.CopyBuffer(upstream, &activityReader{r: clientSrc, last: &lastActivity}, *bufUp)
+		_, _ = io.CopyBuffer(relayWriter{upstream}, &activityReader{r: clientSrc, last: &lastActivity}, *bufUp)
 		_ = closeWrite(upstream)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.CopyBuffer(client, &activityReader{r: upstreamSrc, last: &lastActivity}, *bufDown)
+		_, _ = io.CopyBuffer(relayWriter{client}, &activityReader{r: upstreamSrc, last: &lastActivity}, *bufDown)
 		_ = closeWrite(client)
 		done <- struct{}{}
 	}()

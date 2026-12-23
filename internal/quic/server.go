@@ -36,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"sync"
@@ -85,6 +86,7 @@ type Stats struct {
 	DialError          uint64
 	RelayedToUpstream  uint64
 	RelayedToClient    uint64
+	Truncated          uint64 // downstream datagrams dropped rather than forwarding a prefix
 }
 
 type stats struct {
@@ -105,6 +107,7 @@ type stats struct {
 	dialError          atomic.Uint64
 	relayedToUpstream  atomic.Uint64
 	relayedToClient    atomic.Uint64
+	truncated          atomic.Uint64
 }
 
 func (s *stats) snapshot() Stats {
@@ -126,6 +129,7 @@ func (s *stats) snapshot() Stats {
 		DialError:          s.dialError.Load(),
 		RelayedToUpstream:  s.relayedToUpstream.Load(),
 		RelayedToClient:    s.relayedToClient.Load(),
+		Truncated:          s.truncated.Load(),
 	}
 }
 
@@ -848,6 +852,12 @@ func (s *Server) relayLoop(sess *session, key string) {
 			_ = rc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		}
 		n, err := sess.relay.Read(*buf)
+		// Plain UDP reads can silently fill the buffer; SOCKS5 reports
+		// overflow explicitly after removing its variable-length header.
+		if errors.Is(err, io.ErrShortBuffer) || (err == nil && n >= len(*buf)) {
+			s.stats.truncated.Add(1)
+			continue
+		}
 		if err != nil {
 			// A read timeout only proves downstream silence. Client
 			// datagrams may have refreshed the session during Read.
@@ -871,11 +881,12 @@ func (s *Server) relayLoop(sess *session, key string) {
 	}
 }
 
-// relayBufPool pools the 2048-byte relay read buffers (5gpn-next
-// pump size: a QUIC datagram is at most ~1500 bytes on the wire).
+// One full wire buffer per live pump (32 MiB at the default 512 sessions),
+// shared with SOCKS5 decapsulation. A full read is necessarily oversized:
+// the UDP length field includes the 8-byte UDP header.
 var relayBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 2048)
+		b := make([]byte, egress.MaxUDPPayload+1)
 		return &b
 	},
 }

@@ -59,6 +59,16 @@ func (m *Manager) Registry() *egress.Registry {
 // renamed or removed an exit cannot leave the registry dialing a
 // deleted bridge). A nil hook clears it.
 func (m *Manager) SetRuntimeReloader(fn func() error) {
+	if fn == nil {
+		m.SetRuntimePreferenceReloader(nil)
+		return
+	}
+	m.SetRuntimePreferenceReloader(func(bool) error { return fn() })
+}
+
+// SetRuntimePreferenceReloader passes the effective preference under
+// Manager.mu. The hook must not call Snapshot or otherwise take that lock.
+func (m *Manager) SetRuntimePreferenceReloader(fn func(preferIPv4 bool) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.runtimeReloader = fn
@@ -92,22 +102,14 @@ func (m *Manager) SetProbeRemote(remote string) {
 func (m *Manager) ReloadRuntime() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	old := m.engine.Load()
-	if err := m.reloadLocked(); err != nil {
-		if old != nil {
-			m.engine.Store(old)
-		}
-		return err
+	return m.reloadLocked()
+}
+
+func (m *Manager) syncRuntimeLocked() error {
+	if m.runtimeReloader == nil {
+		return nil
 	}
-	if m.runtimeReloader != nil {
-		if err := m.runtimeReloader(); err != nil {
-			if old != nil {
-				m.engine.Store(old)
-			}
-			return fmt.Errorf("reload runtime: registry re-sync failed: %w", err)
-		}
-	}
-	return nil
+	return m.runtimeReloader(m.cfg.IPv4Preferred())
 }
 
 // saveAndReloadLocked persists the already-mutated config and
@@ -125,6 +127,10 @@ func (m *Manager) ReloadRuntime() error {
 func (m *Manager) saveAndReloadLocked(prev config.Config) error {
 	if m.paths.Config == "" {
 		m.engine.Store(nil)
+		if err := m.syncRuntimeLocked(); err != nil {
+			m.cfg = prev
+			return fmt.Errorf("apply config failed, rolled back: %w", err)
+		}
 		return nil
 	}
 	prevBytes, prevErr := os.ReadFile(m.paths.Config)
@@ -134,26 +140,24 @@ func (m *Manager) saveAndReloadLocked(prev config.Config) error {
 		return fmt.Errorf("save config: %w", err)
 	}
 	m.engine.Store(m.buildEngineLocked())
-	if m.runtimeReloader != nil {
-		if err := m.runtimeReloader(); err != nil {
-			m.cfg = prev
-			if prevErr != nil {
-				// M18: the config file did not exist before
-				// the save, so "restore the old bytes" means
-				// remove the file the save just created —
-				// leaving it would keep the new config on
-				// disk while memory rolled back to prev.
-				if rerr := os.Remove(m.paths.Config); rerr != nil && !os.IsNotExist(rerr) {
-					m.engine.Store(m.buildEngineLocked())
-					return fmt.Errorf("apply config failed (%v); rollback (removing new config) also failed (%v)", err, rerr)
-				}
-			} else if werr := writeFileAtomic(m.paths.Config, prevBytes, 0o600); werr != nil {
+	if err := m.syncRuntimeLocked(); err != nil {
+		m.cfg = prev
+		if prevErr != nil {
+			// M18: the config file did not exist before
+			// the save, so "restore the old bytes" means
+			// remove the file the save just created —
+			// leaving it would keep the new config on
+			// disk while memory rolled back to prev.
+			if rerr := os.Remove(m.paths.Config); rerr != nil && !os.IsNotExist(rerr) {
 				m.engine.Store(m.buildEngineLocked())
-				return fmt.Errorf("apply config failed (%v); rollback write also failed (%v)", err, werr)
+				return fmt.Errorf("apply config failed (%v); rollback (removing new config) also failed (%v)", err, rerr)
 			}
+		} else if werr := writeFileAtomic(m.paths.Config, prevBytes, 0o600); werr != nil {
 			m.engine.Store(m.buildEngineLocked())
-			return fmt.Errorf("apply config failed, rolled back: %w", err)
+			return fmt.Errorf("apply config failed (%v); rollback write also failed (%v)", err, werr)
 		}
+		m.engine.Store(m.buildEngineLocked())
+		return fmt.Errorf("apply config failed, rolled back: %w", err)
 	}
 	return nil
 }

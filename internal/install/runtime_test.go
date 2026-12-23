@@ -756,3 +756,154 @@ func TestRuntimeServeStartupBindFailure(t *testing.T) {
 		t.Fatal("Serve did not return promptly on startup bind failure")
 	}
 }
+
+func TestRuntimePreferenceReloadAndSave(t *testing.T) {
+	m := testManager(t)
+	if _, err := m.AddExitURI("tokyo", testSSURI); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetExit(context.Background(), "tokyo"); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := NewRuntime(RuntimeConfig{
+		Manager: m, SingBox: testSingBoxConfig(t),
+		QUIC:            quic.Config{Listen: "127.0.0.1:0"},
+		BridgeValidator: func(context.Context, *process.Instance) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := rt.Engine()
+	defer e.Manager().Stop("tokyo")
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	e.probeIPv6 = func(string, time.Duration) bool {
+		started <- struct{}{}
+		<-release
+		return true
+	}
+	if err := rt.ApplyCurrentExit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(prefer, socksV6 bool) {
+		t.Helper()
+		localV6 := !prefer && egress.ProbeLocalIPv6()
+		if e.ipv4Preferred() != prefer || m.Snapshot().IPv4Preferred() != prefer || m.Engine().EgressHasV6() != localV6 {
+			t.Fatalf("policy/engine mismatch, prefer_ipv4=%v", prefer)
+		}
+		for name, want := range map[string]bool{egress.Direct: localV6, "tokyo": socksV6} {
+			tcp, ok := rt.Registry().Get(name)
+			udp, udpOK := e.udpDialer(name)
+			if !ok || !udpOK || tcp.(interface{ HasIPv6() bool }).HasIPv6() != want || udp.(interface{ HasIPv6() bool }).HasIPv6() != want {
+				t.Fatalf("%s TCP/UDP want IPv6=%v", name, want)
+			}
+		}
+	}
+	bounded := func(fn func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- fn() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("runtime reload/save blocked on manager lock or probe")
+		}
+	}
+	write := func(prefer bool) {
+		t.Helper()
+		c := m.Snapshot()
+		c.PreferIPv4 = &prefer
+		if err := c.Save(filepath.Join(m.ExitStore().Paths().ConfDir, "5gpn-go.json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(true, false)
+	write(false)
+	bounded(m.Reload)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("no SOCKS5 probe on opt-out")
+	}
+	check(false, false)
+	bounded(m.ReloadRuntime)
+	unblock()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		d, _ := rt.Registry().Get("tokyo")
+		if d.(*egress.SOCKS5Dialer).HasIPv6() {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	check(false, true)
+	old, _ := rt.Registry().Get("tokyo")
+	write(true)
+	bounded(m.ReloadRuntime)
+	check(true, false)
+	if !old.(*egress.SOCKS5Dialer).HasIPv6() {
+		t.Fatal("modified a published dialer")
+	}
+	rt.Registry().Remove(egress.Direct)
+	bounded(func() error { return m.SetExit(context.Background(), egress.Local) })
+	if m.Snapshot().DefaultExit != egress.Local {
+		t.Fatal("save did not switch exit")
+	}
+	check(true, false)
+	if len(started) != 0 {
+		t.Fatal("redundant IPv6 probe")
+	}
+}
+
+func TestRuntimePreferenceConcurrentReload(t *testing.T) {
+	m := testManager(t)
+	rt, err := NewRuntime(RuntimeConfig{Manager: m, SingBox: testSingBoxConfig(t), QUIC: quic.Config{Listen: "127.0.0.1:0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := rt.Engine()
+	e.probeIPv6 = func(string, time.Duration) bool { return true }
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			e.OnSocksAddrChanged("bridge", "127.0.0.1:12345")
+			e.ipv4Preferred()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			m.Engine().EgressHasV6()
+			for _, name := range []string{egress.Direct, "bridge"} {
+				if tcp, ok := rt.Registry().Get(name); ok {
+					tcp.(interface{ HasIPv6() bool }).HasIPv6()
+				}
+				if udp, ok := e.udpDialer(name); ok {
+					udp.(interface{ HasIPv6() bool }).HasIPv6()
+				}
+			}
+		}
+	}()
+	for i := 0; i < 30; i++ {
+		c := m.Snapshot()
+		prefer := i%2 != 0
+		c.PreferIPv4 = &prefer
+		if err := c.Save(filepath.Join(m.ExitStore().Paths().ConfDir, "5gpn-go.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Reload(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+	if !e.ipv4Preferred() || m.Engine().EgressHasV6() {
+		t.Fatal("stale preference after concurrent reload")
+	}
+}

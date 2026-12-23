@@ -285,13 +285,17 @@ func runAllContext(ctx context.Context, m *manage.Manager) error {
 	// domain lives in the .domain file, not in 5gpn-go.json.
 	domain, _ := cert.ReadDomainFile(cert.Config{}.DomainFile())
 	ensureCertRenewal(ctx, domain, cfg.DNS.CertFile)
-	rt, err := install.NewRuntime(runtimeConfigFor(m, cfg))
+	rc := runtimeConfigFor(m, cfg)
+	rt, err := install.NewRuntime(rc)
 	if err != nil {
 		return err
 	}
 	// N3: no in-process Bot here — the token in cfg.Bot is only a
 	// fallback for run-bot (bot.ResolveBotConfig); the gateway
 	// never calls the poll loop.
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	monitorQuality(watchCtx, rt, m, rc.QUIC.WithDefaults().MaxSessions)
 	return nilOnCancel(rt.Serve(ctx))
 }
 
@@ -766,7 +770,7 @@ func runDNSContext(ctx context.Context, m *manage.Manager) error {
 		CertFile:         cfg.DNS.CertFile, KeyFile: cfg.DNS.KeyFile,
 		EngineFunc: func() gdns.Decider { return m.Engine() },
 		// D29: the live domestic leg only, never the merged list.
-		UpstreamFunc: func() []string { return m.Snapshot().DNS.LocalUpstream },
+		UpstreamFunc: func() []string { return m.LocalDNSUpstreams() },
 	}
 	// P6: standalone run-dns serves through the same hot-loading
 	// KeyPair as the full runtime (see install.NewRuntime).

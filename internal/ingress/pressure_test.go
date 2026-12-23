@@ -1,12 +1,16 @@
 package ingress
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,4 +100,125 @@ func BenchmarkGateway1024TCP(b *testing.B) {
 		heap2/1024/1024, rss2/1024/1024, heap0/1024/1024, rss0/1024/1024)
 	fmt.Fprintf(os.Stderr, "pressure: n=%d heap-delta=%.1fMB rss-delta=%.1fMB\n",
 		n, float64(heap1-heap0)/1024/1024, float64(rss1-rss0)/1024/1024)
+}
+
+// BenchmarkRelayTCPBuffer isolates one relay direction over an established
+// TCP socket. Keep activityReader on both paths, as in the idle watchdog.
+func BenchmarkRelayTCPBuffer(b *testing.B) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	dst, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer dst.Close()
+	peer, err := ln.Accept()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer peer.Close()
+	go io.Copy(io.Discard, peer)
+	data := make([]byte, 32<<10)
+	for _, tc := range []struct {
+		name   string
+		pooled bool
+	}{
+		{"TCPReaderFrom", false},
+		{"Pooled", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var last atomic.Int64
+			var r bytes.Reader
+			src := &activityReader{r: &r, last: &last}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for i := 0; i < b.N; i++ {
+				r.Reset(data)
+				buf := relayBufPool.Get().(*[]byte)
+				var w io.Writer = dst
+				if tc.pooled {
+					w = relayWriter{dst}
+				}
+				n, err := io.CopyBuffer(w, src, *buf)
+				relayBufPool.Put(buf)
+				if err != nil || n != int64(len(data)) {
+					b.Fatalf("copied %d: %v", n, err)
+				}
+			}
+		})
+	}
+}
+
+// Keep all sessions open across repeated exchanges, then send a final burst
+// and FIN before reading it back. The reverse copy must drain through EOF.
+func TestGatewayConcurrentLongLivedHalfClose(t *testing.T) {
+	const sessions, rounds = 32, 16
+	backend := echoBackend(t)
+	var successes, elapsed atomic.Int64
+	g := startObservedGateway(t, GatewayConfig{
+		TLSListen: "127.0.0.1:0",
+		Direct:    &fakeDialer{backend: backend.Addr().String()},
+		Policy:    directPolicy(),
+	}, func(ok bool, ms int64) {
+		if ok {
+			successes.Add(1)
+		}
+		elapsed.Add(ms)
+	})
+	hello := buildClientHello(t, "example.com")
+	var clients []*net.TCPConn
+	for i := 0; i < sessions; i++ {
+		c, err := net.DialTimeout("tcp", g.TLSAddr(), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := c.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write(hello); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(hello))
+		if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, hello) {
+			t.Fatalf("hello %d: %v, equal=%v", i, err, bytes.Equal(got, hello))
+		}
+		clients = append(clients, c.(*net.TCPConn))
+	}
+	var wg sync.WaitGroup
+	for i, c := range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte{byte(i)}, 64<<10)
+			got := make([]byte, len(payload))
+			for round := 0; round < rounds; round++ {
+				payload[0] = byte(round)
+				if _, err := c.Write(payload); err != nil {
+					t.Errorf("session %d write: %v", i, err)
+					return
+				}
+				if round == rounds-1 {
+					if err := c.CloseWrite(); err != nil {
+						t.Errorf("session %d FIN: %v", i, err)
+						return
+					}
+				}
+				if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, payload) {
+					t.Errorf("session %d round %d: corrupted or incomplete echo: %v", i, round, err)
+					return
+				}
+			}
+			if n, err := c.Read(got); n != 0 || err != io.EOF {
+				t.Errorf("session %d: expected EOF, got %d, %v", i, n, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if s := g.Snapshot(); s.Relayed != sessions || successes.Load() != sessions || elapsed.Load() != s.DialMsTotal {
+		t.Fatalf("snapshot=%+v, observed %d successes, %d ms", s, successes.Load(), elapsed.Load())
+	}
 }
