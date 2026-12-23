@@ -170,7 +170,7 @@ func TestMatchDomainShortCircuit(t *testing.T) {
 }
 
 // DoH block outranks user rules; Google fix sits before BuiltinPost;
-// APNs and Gmail mail hosts are direct at BuiltinPre level.
+// APNs and Gmail mail hosts default to real addresses.
 func TestBuiltinOrder(t *testing.T) {
 	cfg := config.Default()
 	cfg.Final = "node1"
@@ -195,11 +195,8 @@ func TestBuiltinOrder(t *testing.T) {
 	if d := eng.MatchApp("", "push.apple.com"); !d.IsDirect() {
 		t.Fatalf("push.apple.com = %+v, want direct (APNs never synthesised)", d)
 	}
-	// P4: Gmail mail hosts are proxy now (synthesised, dialled
-	// out via the gateway); push.apple.com stays direct. This
-	// engine's default exit is node1, so the bare proxy fills it.
-	if d := eng.MatchApp("", "imap.gmail.com"); !d.IsProxy() || d.EgressName() != "node1" {
-		t.Fatalf("imap.gmail.com = %+v, want proxy via node1 (P4)", d)
+	if d := eng.DecideResolved("imap.gmail.com", 443, nil); !d.RealIP() {
+		t.Fatalf("Gmail must get the mail server address: %+v", d)
 	}
 	// Private IPs are direct; the client subnet itself is blocked.
 	if d := eng.MatchIP("", netip.MustParseAddr("10.1.2.3")); !d.IsDirect() {
@@ -471,5 +468,27 @@ func TestAppListSetExtendsCore(t *testing.T) {
 	}
 	if d := eng2.MatchApp("", "api.openai.com"); d.Action != "node1" {
 		t.Fatalf("api.openai.com without set = %+v, want node1 via Core fallback", d)
+	}
+}
+
+func TestMailEndpointPriority(t *testing.T) {
+	cfg := config.Default()
+	cfg.Final = "node1"
+	cfg.Egress = append(cfg.Egress, config.EgressConfig{Name: "node1"})
+	cfg.Rules = []string{"DOMAIN,imap.gmail.com,block", "DOMAIN,smtp.mail.me.com,proxy:node1", "DOMAIN,pop.googlemail.com,direct"}
+	eng := testEngine(t, cfg, cnSets())
+	if !eng.DecideResolved("imap.gmail.com", 443, nil).IsBlock() {
+		t.Fatal("mail exception bypassed block")
+	}
+	if d := eng.DecideResolved("smtp.mail.me.com", 443, nil); d.Action != "node1" || d.RealIP() {
+		t.Fatal(d)
+	}
+	if d := eng.DecideResolved("POP.GOOGLEMAIL.COM.", 443, nil); !d.RealIP() {
+		t.Fatal(d)
+	}
+	for _, host := range []string{"mail.google.com", "accounts.google.com", "www.icloud.com", "outlook.live.com", "m.hotmail.com", "x.imap.gmail.com", "imap.gmail.com.example.org", "notimap.mail.me.com"} {
+		if d := eng.DecideResolved(host, 443, nil); d.RealIP() || d.Action != "node1" {
+			t.Errorf("unexpected override %s: %+v", host, d)
+		}
 	}
 }

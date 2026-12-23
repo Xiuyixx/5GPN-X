@@ -35,7 +35,7 @@ remote-dns: on
 
 ## 智能分流
 
-单一策略引擎 + 默认出口，没有 `smart` 模式。判定顺序：**内置前置（私网段、`172.22.0.0/16` 自连保护、APNs、Gmail、DoH 拦截）→ 自定义规则 → 应用分流 → 内置修正（国内直连）→ 默认出口**。内置前置规则优先于自定义规则。
+单一策略引擎 + 默认出口，没有 `smart` 模式。判定顺序：**内置前置（私网段、`172.22.0.0/16` 自连保护、APNs、DoH 拦截）→ 自定义规则 → 邮件服务器直连 → 应用分流 → 内置修正（国内直连）→ 默认出口**。内置前置规则优先于自定义规则。
 
 规则动作只有四种：`direct`（直连）、`block`（拒绝）、`proxy`（走默认出口）、`proxy:<出口名>`（走指定出口）。规则写在 `/etc/5gpn/rules.conf`，`FINAL` 必须在最后一行：
 
@@ -207,4 +207,6 @@ sudo /opt/5gpn/bin/5gpn-ctl --update-rules
 - 网关接管 `:80`/`:443` TCP 与 `:443` UDP QUIC，peek SNI/Host 还原目标后按单一策略引擎重新拨号；出站由当前出口控制，出口切换基于 `ip rule fwmark` + 独立路由表，只影响代理进程出站，不影响 SSH、DNS、证书续期。
 - URI 类出口由锁定版 sing-box 桥接（SOCKS5）提供，网关按单一策略引擎分流，无 TUN。
 - `push.apple.com` 及其子域默认返回真实地址，避免 APNs 的 TCP/5223 连接被送到不支持该端口的网关；`push.apple.com` 与 `dns.google` 等内置例外不可被自定义规则或显式 `--proxy-domain` 覆盖。
-- Gmail/Googlemail 的 IMAP、SMTP、POP 主机名走网关代理（DoT 返回网关地址，网关从服务器直拨）。
+- Gmail/Googlemail、iCloud 和 Outlook 常用收发服务器默认返回真实 IPv4，由设备直接连接，不经代理节点。
+  - 精确匹配 `imap`、`smtp`、`pop` 下的 `gmail.com` / `googlemail.com` 邮件主机（如 `imap.gmail.com`），以及 `imap.mail.me.com`、`smtp.mail.me.com`、`outlook.office365.com`、`smtp-mail.outlook.com`、`smtp.office365.com`。
+  - DNS 无法区分端口，同一主机上的 HTTPS 也会直连。其他网页、登录域名和 `m.hotmail.com` 的 ActiveSync 仍按原规则。自定义规则优先。设备所在网络必须能直达服务商；网关不开放邮件端口。

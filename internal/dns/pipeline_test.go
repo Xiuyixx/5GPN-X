@@ -41,8 +41,8 @@ func (fakeDecider) Decide(_ context.Context, host string, _ int) Decision {
 		return Decision{Action: "REJECT", Index: 5, Rule: "DOMAIN-SUFFIX,block.example.com,block"}
 	case host == "push.apple.com" || strings.HasSuffix(host, ".push.apple.com"):
 		return Decision{Action: "DIRECT", Index: 0, Rule: "DOMAIN-SUFFIX,push.apple.com,direct"}
-	case strings.HasSuffix(host, "gmail.com") || strings.HasSuffix(host, "googlemail.com"):
-		return Decision{Action: "DIRECT", Index: 1, Rule: "DOMAIN-SUFFIX,imap.gmail.com,direct"}
+	case host == "imap.gmail.com":
+		return Decision{Action: "DIRECT", Index: 1, Rule: "DOMAIN,imap.gmail.com,direct"}
 	default:
 		return Decision{Action: "node1", Index: -1, Rule: "FINAL"}
 	}

@@ -973,19 +973,10 @@ func parseAction(s string) (action, egressName string) {
 // BuiltinPre is always first: private networks never leave the
 // gateway, the client subnet itself is blocked (self-connect), and
 // the mosdns APNs exception lives here as a domain-direct rule
-// (push.apple.com must never be synthesised). The Gmail mail
-// hosts are proxy rules (P4): DoT synthesises them to the gateway
-// IP and the gateway dials them out, instead of handing the phone
-// their real IPs for a cellular direct connection.
+// (push.apple.com must never be synthesised).
 func BuiltinPre() []string {
 	return []string{
 		"DOMAIN-SUFFIX,push.apple.com,direct",
-		"DOMAIN-SUFFIX,imap.gmail.com,proxy",
-		"DOMAIN-SUFFIX,smtp.gmail.com,proxy",
-		"DOMAIN-SUFFIX,pop.gmail.com,proxy",
-		"DOMAIN-SUFFIX,imap.googlemail.com,proxy",
-		"DOMAIN-SUFFIX,smtp.googlemail.com,proxy",
-		"DOMAIN-SUFFIX,pop.googlemail.com,proxy",
 		"IP-CIDR,172.22.0.0/16,block",
 		"IP-CIDR,10.0.0.0/8,direct",
 		"IP-CIDR,172.16.0.0/12,direct",
@@ -1042,7 +1033,7 @@ func BuiltinPost() []string {
 }
 
 // ---------------------------------------------------------------------------
-// Compilation: BuiltinPre -> DoH block -> user rules -> AppRules ->
+// Compilation: BuiltinPre -> DoH block -> user rules -> mail endpoints -> AppRules ->
 // GoogleFix -> BuiltinPost -> FINAL (safety valve on FINAL=proxy)
 // ---------------------------------------------------------------------------
 
@@ -1201,6 +1192,17 @@ func Compile(opts CompileOptions) (*Engine, error) {
 		for _, line := range opts.Config.Rules {
 			addLine(line)
 		}
+	}
+	// Mail clients use non-Web ports the gateway does not listen on. DNS
+	// cannot know the destination port. Only exempt exact server names,
+	// after explicit rules and before broad application lists and FINAL.
+	for _, host := range []string{
+		"imap.gmail.com", "smtp.gmail.com", "pop.gmail.com",
+		"imap.googlemail.com", "smtp.googlemail.com", "pop.googlemail.com",
+		"imap.mail.me.com", "smtp.mail.me.com",
+		"outlook.office365.com", "smtp-mail.outlook.com", "smtp.office365.com",
+	} {
+		addLine("DOMAIN," + host + ",direct")
 	}
 	// AppRules: one app's core domains + its community lists
 	// (RULE-SET,app-<list>), in MatchOrder — specific apps
