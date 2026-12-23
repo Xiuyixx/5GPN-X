@@ -41,9 +41,13 @@ func (w *Window) Summary() Summary {
 	data := w.values
 	n := w.count
 	w.mu.Unlock()
-	out := Summary{Total: n}
+	return summarize(data[:n])
+}
+
+func summarize(data []int64) Summary {
+	out := Summary{Total: len(data)}
 	ok := data[:0]
-	for _, v := range data[:n] {
+	for _, v := range data {
 		if v < 0 {
 			out.Failed++
 			continue
@@ -62,6 +66,7 @@ func (w *Window) Summary() Summary {
 type Snapshot struct {
 	At                               time.Time
 	TCP, DNS                         Summary
+	Breakdown                        *Breakdown `json:",omitempty"`
 	Active, Capacity                 int
 	DNSOn                            bool
 	Hits, Misses                     uint64

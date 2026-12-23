@@ -13,8 +13,7 @@ import (
 
 // Attach callbacks before listeners start. Never persist domains or client IPs.
 func monitorQuality(ctx context.Context, rt *install.Runtime, m *manage.Manager, limit int) {
-	var tcp, dns netquality.Window
-	rt.Gateway().SetDialObserver(tcp.Record)
+	var dns netquality.Window
 	if server := rt.DNS(); server != nil {
 		server.OnUpstream = dns.Record
 	}
@@ -29,7 +28,8 @@ func monitorQuality(ctx context.Context, rt *install.Runtime, m *manage.Manager,
 			case <-ctx.Done():
 				return
 			case now := <-t.C:
-				s := netquality.Snapshot{At: now, TCP: tcp.Summary(), DNS: dns.Summary()}
+				total, breakdown := rt.Gateway().DialQuality()
+				s := netquality.Snapshot{At: now, TCP: total, Breakdown: breakdown, DNS: dns.Summary()}
 				s.Active, s.Capacity = rt.Gateway().ConnectionSlots()
 				if server := rt.DNS(); server != nil {
 					s.DNSOn = true

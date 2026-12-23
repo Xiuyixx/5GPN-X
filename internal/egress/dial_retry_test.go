@@ -169,7 +169,7 @@ func TestClassifyDialError(t *testing.T) {
 		{&net.DNSError{Err: "no such host", Name: "example.test"}, "resolve"},
 		{fakeTimeoutError{"i/o timeout"}, "timeout"},
 		{errors.New("connect: connection refused"), "refused"},
-		{context.DeadlineExceeded, "context"},
+		{context.DeadlineExceeded, "deadline"}, {context.Canceled, "context"}, {fmt.Errorf("%w: connection refused", ErrBridgeConnect), "bridge"}, {ErrSOCKSReply, "socks-reply"},
 		{errors.New("boom"), "other"},
 	}
 	for _, c := range cases {
@@ -247,5 +247,33 @@ func TestGuardIPv6Unit(t *testing.T) {
 	}
 	if !strings.Contains(ErrNoIPv6.Error(), "IPv6") {
 		t.Fatalf("ErrNoIPv6=%q, want it to name IPv6", ErrNoIPv6)
+	}
+}
+
+func TestConcurrentDialAttempts(t *testing.T) {
+	d := NewDirectDialer()
+	first := make(chan struct{})
+	done := make(chan int, 1)
+	n := 0
+	d.dialOne = func(_ context.Context, _, addr string) (net.Conn, error) {
+		if addr == "slow.test:443" {
+			n++
+			if n == 1 {
+				close(first)
+				return nil, fakeTimeoutError{"timeout"}
+			}
+		}
+		return nil, errors.New("refused")
+	}
+	go func() { _, _, count := d.DialWithAttempts(context.Background(), "slow.test:443"); done <- count }()
+	<-first
+	if _, _, count := d.DialWithAttempts(context.Background(), "fast.test:443"); count != 1 {
+		t.Fatal(count)
+	}
+	if count := <-done; count != 2 {
+		t.Fatal(count)
+	}
+	if _, _, count := d.DialWithAttempts(PublicOnly(context.Background()), "127.0.0.1:443"); count != 0 {
+		t.Fatal(count)
 	}
 }

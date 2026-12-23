@@ -1149,6 +1149,10 @@ func TestDialObserverFailureAndPreDialDrop(t *testing.T) {
 	if s := g.Snapshot(); s.SelfBlocked != 1 || s.DialErrors != 1 || len(observations) != 1 || observations[0] < 0 {
 		t.Fatalf("snapshot=%+v, observations=%v", s, observations)
 	}
+	total, b := g.DialQuality()
+	if total.Total != 1 || b.Routes["DIRECT"].Failed != 1 || b.Sources["other"].Total != 1 {
+		t.Fatal(total, b)
+	}
 }
 
 func TestDirectRegistryReload(t *testing.T) {
@@ -1170,5 +1174,18 @@ func TestDirectRegistryReload(t *testing.T) {
 	}
 	if g.pickDialer(dec, "example.com") != b {
 		t.Fatal("stale DIRECT after reload")
+	}
+}
+
+func TestDialPartitions(t *testing.T) {
+	for ip, want := range map[string]string{"172.22.1.2": "client", "::ffff:172.22.0.5": "client", "8.8.8.8": "public", "127.0.0.1": "other", "10.1.1.1": "other"} {
+		if sourceGroup(net.ParseIP(ip)) != want {
+			t.Error(ip)
+		}
+	}
+	for _, tc := range []struct{ act, exit, want string }{{"proxy", "DIRECT", "DIRECT"}, {"proxy", "hk", "hk"}, {"DIRECT", "", "DIRECT"}, {"hk", "", "hk"}} {
+		if got := dialRoute(policy.Decision{Action: tc.act, Egress: tc.exit}); got != tc.want {
+			t.Fatal(got, tc)
+		}
 	}
 }

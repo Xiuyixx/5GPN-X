@@ -65,7 +65,7 @@ func isDialTimeout(err error) bool {
 }
 
 // ClassifyDialError buckets a dial error for the gateway log (D20):
-// timeout / resolve / refused / self-blocked / non-public /
+// bridge / socks-reply / deadline / timeout / resolve / refused / self-blocked / non-public /
 // no-ipv6 / recently-dead / context / other. The next dial failure
 // must be locatable from the log line alone.
 func ClassifyDialError(err error) string {
@@ -73,6 +73,10 @@ func ClassifyDialError(err error) string {
 		return "ok"
 	}
 	switch {
+	case errors.Is(err, ErrBridgeConnect):
+		return "bridge"
+	case errors.Is(err, ErrSOCKSReply):
+		return "socks-reply"
 	case errors.Is(err, ErrSelfConnect):
 		return "self-blocked"
 	case errors.Is(err, ErrNonPublicTarget):
@@ -87,10 +91,13 @@ func ClassifyDialError(err error) string {
 		return "resolve"
 	}
 	// Context expiry first: a dial killed by the caller's ctx
-	// (e.g. the gateway's 10s outer budget) is a "context"
+	// (e.g. the gateway's 10s outer budget) is a "deadline"
 	// failure, distinct from a dialer/kernel timeout, even
 	// though DeadlineExceeded also reports Timeout()=true.
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline"
+	}
+	if errors.Is(err, context.Canceled) {
 		return "context"
 	}
 	if isDialTimeout(err) {
@@ -161,6 +168,12 @@ func (d *DirectDialer) SetHasV6(v bool) { d.hasV6 = v }
 func (d *DirectDialer) LastAttempts() int { return int(d.lastAttempts.Load()) }
 
 func (d *DirectDialer) DialContext(ctx context.Context, addr string) (net.Conn, error) {
+	conn, err, _ := d.DialWithAttempts(ctx, addr)
+	return conn, err
+}
+
+// DialWithAttempts returns the count for this call, not another concurrent dial.
+func (d *DirectDialer) DialWithAttempts(ctx context.Context, addr string) (net.Conn, error, int) {
 	// F7-22: the self-takeover check is unconditional — a
 	// dial back into the gateway's own takeover port loops
 	// forever no matter which path issued it. Only the
@@ -168,11 +181,11 @@ func (d *DirectDialer) DialContext(ctx context.Context, addr string) (net.Conn, 
 	// and tests dialing loopback backends carry no such mark
 	// and must not be refused.
 	if IsSelfTakeover(addr) {
-		return nil, ErrSelfConnect
+		return nil, ErrSelfConnect, 0
 	}
 	if IsPublicOnly(ctx) {
 		if err := guardPublicLiteral(ctx, addr); err != nil {
-			return nil, err
+			return nil, err, 0
 		}
 	}
 	// D10: IPv6 literals fail fast when this host has no IPv6
@@ -180,7 +193,7 @@ func (d *DirectDialer) DialContext(ctx context.Context, addr string) (net.Conn, 
 	// The guard applies regardless of PublicOnly: a loopback
 	// probe dials IPv4, so no probe is affected.
 	if err := guardIPv6(addr, d.hasV6); err != nil {
-		return nil, err
+		return nil, err, 0
 	}
 	var lastErr error
 	attempts := 0
@@ -195,7 +208,7 @@ func (d *DirectDialer) DialContext(ctx context.Context, addr string) (net.Conn, 
 				_ = tc.SetNoDelay(true)
 			}
 			d.lastAttempts.Store(int32(attempts))
-			return conn, nil
+			return conn, nil, attempts
 		}
 		lastErr = err
 		// Retry once, timeout failures only: a refused or
@@ -214,8 +227,11 @@ func (d *DirectDialer) DialContext(ctx context.Context, addr string) (net.Conn, 
 		}
 	}
 	d.lastAttempts.Store(int32(attempts))
-	return nil, lastErr
+	return nil, lastErr, attempts
 }
+
+var ErrBridgeConnect = errors.New("connect SOCKS5 upstream")
+var ErrSOCKSReply = errors.New("SOCKS5 connect failed")
 
 type SOCKS5Dialer struct {
 	upstream string
@@ -309,7 +325,7 @@ func (s *SOCKS5Dialer) DialContext(ctx context.Context, target string) (net.Conn
 func (s *SOCKS5Dialer) dialRaw(ctx context.Context, target string) (net.Conn, error) {
 	conn, err := s.dialer.DialContext(ctx, "tcp", s.upstream)
 	if err != nil {
-		return nil, fmt.Errorf("connect SOCKS5 upstream: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrBridgeConnect, err)
 	}
 	// D9 (5gpn-next): disable Nagle on the upstream connection.
 	if tc, ok := conn.(*net.TCPConn); ok {
@@ -393,7 +409,7 @@ func socks5Connect(conn net.Conn, target string) error {
 		return err
 	}
 	if reply[0] != 5 || reply[1] != 0 {
-		return fmt.Errorf("SOCKS5 connect failed: code %d", reply[1])
+		return fmt.Errorf("%w: code %d", ErrSOCKSReply, reply[1])
 	}
 	var n int
 	switch reply[3] {

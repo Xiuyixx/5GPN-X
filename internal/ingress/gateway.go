@@ -62,6 +62,7 @@ import (
 
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/hint"
+	"github.com/Xiuyixx/5GPN-X/internal/netquality"
 	"github.com/Xiuyixx/5GPN-X/internal/policy"
 )
 
@@ -275,6 +276,7 @@ type Gateway struct {
 	stats        *Stats
 	sem          chan struct{}
 	dialObserver func(ok bool, ms int64)
+	quality      netquality.Dials
 
 	mu      sync.Mutex
 	httpLn  net.Listener
@@ -341,7 +343,8 @@ func NewGateway(cfg GatewayConfig) (*Gateway, error) {
 		cfg:   cfg,
 		hints: hints,
 		stats: stats,
-		sem:   make(chan struct{}, cfg.MaxConns),
+
+		sem: make(chan struct{}, cfg.MaxConns),
 	}, nil
 }
 
@@ -354,6 +357,11 @@ func (g *Gateway) directDialer() egress.Dialer {
 }
 
 func (g *Gateway) ConnectionSlots() (int, int) { return len(g.sem), cap(g.sem) }
+
+// DialQuality partitions the same bounded set of completed dial decisions.
+func (g *Gateway) DialQuality() (netquality.Summary, *netquality.Breakdown) {
+	return g.quality.Snapshot()
+}
 
 // Snapshot returns the current diagnostics counters.
 func (g *Gateway) Snapshot() Snapshot { return g.stats.Snapshot() }
@@ -723,12 +731,22 @@ func (g *Gateway) handle(client net.Conn, port int, ctx context.Context) {
 	// every dial feeds the DialOK / DialMsTotal counters so
 	// 5gpn-ctl can show the dial latency distribution.
 	dialStart := time.Now()
-	upstream, err := dialer.DialContext(ctx, target)
+	source := sourceGroup(ip)
+	attempts := 1
+	var upstream net.Conn
+	var dialErr error
+	if dd, ok := dialer.(*egress.DirectDialer); ok {
+		upstream, dialErr, attempts = dd.DialWithAttempts(ctx, target)
+	} else {
+		upstream, dialErr = dialer.DialContext(ctx, target)
+	}
 	dialMs := time.Since(dialStart).Milliseconds()
 	if g.dialObserver != nil {
-		g.dialObserver(err == nil, dialMs)
+		g.dialObserver(dialErr == nil, dialMs)
 	}
-	if err != nil {
+	class := egress.ClassifyDialError(dialErr)
+	g.quality.Record(dialRoute(dec), source, class, dialMs)
+	if dialErr != nil {
 		// N2-2: a dial failure used to be silent (only a
 		// DialErrors counter moved), so a dead exit looked
 		// exactly like a healthy one in the logs while every
@@ -742,13 +760,8 @@ func (g *Gateway) handle(client net.Conn, port int, ctx context.Context) {
 		// The counter still moves, so the failure rate stays
 		// visible in stats.
 		g.stats.DialErrors.Add(1)
-		attempts := 1
-		if dd, ok := dialer.(*egress.DirectDialer); ok {
-			attempts = dd.LastAttempts()
-		}
-		class := egress.ClassifyDialError(err)
 		if class != "recently-dead" {
-			g.logf("gateway: dial %q via %s (%s) failed: %v (client=%s dial_ms=%d class=%s attempts=%d)", target, dec.Action, dec.Rule, err, ip, dialMs, class, attempts)
+			g.logf("gateway: dial %q via %s (%s) failed: %v (client=%s dial_ms=%d class=%s attempts=%d)", target, dec.Action, dec.Rule, dialErr, ip, dialMs, class, attempts)
 		}
 		return
 	}
