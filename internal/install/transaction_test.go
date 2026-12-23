@@ -221,3 +221,20 @@ func TestRenameFileCrossDeviceFallback(t *testing.T) {
 		t.Fatalf("dst must not exist after a failed rename, err = %v", err)
 	}
 }
+
+func TestSnapshotInspectionFailureAbortsTransaction(t *testing.T) {
+	root := t.TempDir()
+	original := filepath.Join(root, "original")
+	writeFile(t, original, "keep")
+	// Traversing a regular file fails with ENOTDIR even when run as root.
+	txn, err := NewUpgradeTransaction(root, []string{original, filepath.Join(original, "child")})
+	if txn != nil || !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("expected ENOTDIR and no transaction, got %v, %v", txn, err)
+	}
+	if data, err := os.ReadFile(original); err != nil || string(data) != "keep" {
+		t.Fatalf("original changed: %q, %v", data, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+		t.Fatalf("partial snapshot left behind: %v, %v", entries, err)
+	}
+}

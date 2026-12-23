@@ -485,6 +485,17 @@ func TestReloadRefreshesBuiltinSetsFromCache(t *testing.T) {
 	cacheDir := filepath.Join(t.TempDir(), "rulesets")
 	t.Setenv("PGW_RULESET_CACHE", cacheDir)
 	seedBuiltinCache(t, cacheDir, "a.cn\nb.cn\n", "10.0.0.0/8\n")
+	path := filepath.Join(cacheDir, "cn-domain.list")
+	stamp := time.Unix(1700000000, 0)
+	pinTimes := func() {
+		t.Helper()
+		for _, file := range []string{path, filepath.Join(cacheDir, "geoip_cn.list")} {
+			if err := os.Chtimes(file, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pinTimes()
 	m, _ := newTestManager(t)
 	if err := m.Reload(); err != nil {
 		t.Fatalf("Reload: %v", err)
@@ -495,14 +506,29 @@ func TestReloadRefreshesBuiltinSetsFromCache(t *testing.T) {
 	if n := m.Engine().DomainSetLen(ruleset.BuiltinCNDomainName); n != 2 {
 		t.Fatalf("cn-domain len = %d, want 2", n)
 	}
-	// A cache rewrite (new bytes, new mtime) is picked up by the
-	// next reload; an unchanged cache is not re-parsed.
+	// In-place rewrite with a different size but identical timestamps.
 	seedBuiltinCache(t, cacheDir, "a.cn\nb.cn\nc.cn\n", "10.0.0.0/8\n")
+	pinTimes()
 	if err := m.Reload(); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
 	if n := m.Engine().DomainSetLen(ruleset.BuiltinCNDomainName); n != 3 {
 		t.Fatalf("cn-domain len after cache change = %d, want 3", n)
+	}
+	// The production fetcher atomically replaces lists, even for equal-length changes.
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, []byte("d.cn\nb.cn\nc.cn\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	m.refreshBuiltinSetsIfChanged()
+	if !m.builtinSets[ruleset.BuiltinCNDomainName].MatchDomain("d.cn") || m.builtinSets[ruleset.BuiltinCNDomainName].MatchDomain("a.cn") {
+		t.Fatal("same-size atomic replacement not loaded")
 	}
 }
 

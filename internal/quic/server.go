@@ -849,6 +849,12 @@ func (s *Server) relayLoop(sess *session, key string) {
 		}
 		n, err := sess.relay.Read(*buf)
 		if err != nil {
+			// A read timeout only proves downstream silence. Client
+			// datagrams may have refreshed the session during Read.
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && !sess.closed.Load() && sess.idleFor(time.Now()) < s.cfg.IdleTimeout {
+				continue
+			}
 			s.removeSession(key, sess)
 			return
 		}

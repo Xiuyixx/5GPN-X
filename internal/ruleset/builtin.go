@@ -302,11 +302,20 @@ func (f *Fetcher) Statuses() map[string]Status {
 // CacheInfo returns the cache file's last-modification time (i.e.
 // when its content last changed).
 func (f *Fetcher) CacheInfo(name string) (time.Time, bool) {
-	st, err := os.Stat(f.cachePath(name))
-	if err != nil || st.Size() == 0 {
+	st, ok := f.CacheFileInfo(name)
+	if !ok {
 		return time.Time{}, false
 	}
 	return st.ModTime(), true
+}
+
+// CacheFileInfo returns metadata for a non-empty cache file without reading its contents.
+func (f *Fetcher) CacheFileInfo(name string) (os.FileInfo, bool) {
+	st, err := os.Stat(f.cachePath(name))
+	if err != nil || st.Size() == 0 {
+		return nil, false
+	}
+	return st, true
 }
 
 func (f *Fetcher) readStatus() map[string]Status {

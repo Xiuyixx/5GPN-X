@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,5 +189,56 @@ func TestCheckUpgradePrereqsAcceptsGoConfig(t *testing.T) {
 	}
 	if err := ins.CheckUpgradePrereqs(); err == nil {
 		t.Error("domain-only install must fail the preflight")
+	}
+}
+func TestUpgradeRollbackQUICProxy(t *testing.T) {
+	for _, tc := range []struct {
+		file, runtime string
+		reject        bool
+	}{
+		{"enabled", "active", false}, {"enabled", "inactive", false},
+		{"disabled", "active", false}, {"disabled", "inactive", false},
+		{"static", "active", false}, {"masked", "inactive", false},
+		{"masked", "active", true}, {"enabled-runtime", "inactive", true},
+		{"query-error", "active", true}, {"unknown", "active", true}, {"enabled", "unknown", true},
+	} {
+		t.Run(tc.file+"/"+tc.runtime, func(t *testing.T) {
+			fx := testInstaller(t)
+			ins := fx.ins
+			if err := os.MkdirAll(ins.Paths.BaseDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".remote_dns"), "1.1.1.1\n")
+			writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".local_dns"), "101.226.4.6\n")
+			writeFile(t, filepath.Join(ins.Paths.SystemdDir, UnitQUICProxy), "[Unit]\n")
+			fx.ctl.active[UnitQUICProxy] = tc.runtime == "active"
+			run := ins.RunCmd
+			ins.RunCmd = func(ctx context.Context, name string, args ...string) (string, error) {
+				if name == "systemctl" && len(args) > 1 && args[0] == "show" && args[len(args)-1] == UnitQUICProxy {
+					if tc.file == "query-error" {
+						return "", errors.New("query failed")
+					}
+					return "ActiveState=" + tc.runtime + "\nUnitFileState=" + tc.file + "\nLoadState=loaded\n", nil
+				}
+				return run(ctx, name, args...)
+			}
+			ins.HealthTimeout = 1
+			ins.HealthCheck = func(context.Context) error { return errors.New("injected unhealthy") }
+			err := ins.UpgradeCode(context.Background())
+			wantErr := "injected unhealthy"
+			if tc.reject {
+				wantErr = UnitQUICProxy
+			}
+			if err == nil || !strings.Contains(err.Error(), wantErr) || strings.Contains(err.Error(), "rollback failed") {
+				t.Fatalf("unexpected upgrade result: %v", err)
+			}
+			enabled := tc.file == "enabled" && !tc.reject
+			active := tc.runtime == "active" && !tc.reject
+			for op, want := range map[string]bool{"disable": enabled, "enable": enabled, "stop": active, "restart": active} {
+				if fx.ctl.saw(op, UnitQUICProxy) != want {
+					t.Errorf("want %s=%v, calls: %v", op, want, fx.ctl.calls)
+				}
+			}
+		})
 	}
 }

@@ -345,6 +345,12 @@ func testInstaller(t *testing.T) *testInstallerFixture {
 		return "", fmt.Errorf("exec: %q not found", name)
 	}
 	ins.RunCmd = func(ctx context.Context, name string, args ...string) (string, error) {
+		if name == "systemctl" && len(args) > 1 && args[0] == "show" && args[len(args)-1] == UnitQUICProxy {
+			if !ctl.UnitFileExists(ctx, UnitQUICProxy) {
+				return "LoadState=not-found\nActiveState=inactive\n", nil
+			}
+			return "LoadState=loaded\nUnitFileState=enabled\nActiveState=" + ctl.Status(ctx, UnitQUICProxy), nil
+		}
 		record("runcmd:" + name)
 		if strings.HasSuffix(name, "/go") {
 			return "go version go1.23.12 linux/amd64", nil
@@ -770,8 +776,8 @@ func TestRetireQUICProxyRestore(t *testing.T) {
 	ctx := context.Background()
 	// No leftover unit: retire is a no-op.
 	fx := testInstaller(t)
-	if installed, active, err := fx.ins.retireQUICProxy(ctx); err != nil || installed || active {
-		t.Fatalf("retire with no unit = %v, %v, %v", installed, active, err)
+	if state, err := fx.ins.retireQUICProxy(ctx); err != nil || state != (quicProxyState{}) {
+		t.Fatalf("retire with no unit = %+v, %v", state, err)
 	}
 	// Leftover unit, active: retire disables + stops it.
 	unitPath := filepath.Join(fx.ins.Paths.SystemdDir, UnitQUICProxy)
@@ -782,9 +788,9 @@ func TestRetireQUICProxyRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.ctl.active[UnitQUICProxy] = true
-	installed, active, err := fx.ins.retireQUICProxy(ctx)
-	if err != nil || !installed || !active {
-		t.Fatalf("retire with an active unit = %v, %v, %v", installed, active, err)
+	state, err := fx.ins.retireQUICProxy(ctx)
+	if err != nil || !state.enabled || !state.active {
+		t.Fatalf("retire with an active unit = %+v, %v", state, err)
 	}
 	if !fx.ctl.saw("disable", UnitQUICProxy) || !fx.ctl.saw("stop", UnitQUICProxy) {
 		t.Error("retire should disable + stop the unit")
@@ -793,7 +799,7 @@ func TestRetireQUICProxyRestore(t *testing.T) {
 		t.Error("retire should leave the unit inactive")
 	}
 	// Restore: re-enable + restart (it was active).
-	if err := fx.ins.restoreQUICProxy(ctx, true); err != nil {
+	if err := fx.ins.restoreQUICProxy(ctx, state); err != nil {
 		t.Fatalf("restoreQUICProxy = %v", err)
 	}
 	if !fx.ctl.saw("enable", UnitQUICProxy) {
@@ -814,10 +820,11 @@ func TestRetireQUICProxyRestore(t *testing.T) {
 	if err := os.WriteFile(unitPath2, []byte("[Unit]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if installed, active, err := fx2.ins.retireQUICProxy(ctx); err != nil || !installed || active {
-		t.Fatalf("retire with an inactive unit = %v, %v, %v", installed, active, err)
+	state, err = fx2.ins.retireQUICProxy(ctx)
+	if err != nil || !state.enabled || state.active {
+		t.Fatalf("retire with an inactive unit = %+v, %v", state, err)
 	}
-	if err := fx2.ins.restoreQUICProxy(ctx, false); err != nil {
+	if err := fx2.ins.restoreQUICProxy(ctx, state); err != nil {
 		t.Fatalf("restoreQUICProxy (inactive) = %v", err)
 	}
 	if !fx2.ctl.saw("enable", UnitQUICProxy) {

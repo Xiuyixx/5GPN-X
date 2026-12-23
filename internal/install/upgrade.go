@@ -159,10 +159,7 @@ func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
 		return err
 	}
 	committed := false
-	// quicProxyWasInstalled / quicProxyWasActive record the
-	// leftover quic-proxy.service state before the retire stage,
-	// so a failed upgrade can put it back (M6).
-	var quicProxyWasInstalled, quicProxyWasActive bool
+	var proxy quicProxyState
 	defer func() {
 		if committed {
 			return
@@ -181,13 +178,8 @@ func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
 		}); rerr != nil {
 			rbErrs = append(rbErrs, rerr)
 		}
-		// Undo the quic-proxy retire: the upgrade failed, so the
-		// leftover unit goes back to its pre-upgrade state
-		// (enabled, and running again when it was active).
-		if quicProxyWasInstalled {
-			if rerr := ins.restoreQUICProxy(ctx, quicProxyWasActive); rerr != nil {
-				rbErrs = append(rbErrs, rerr)
-			}
+		if rerr := ins.restoreQUICProxy(ctx, proxy); rerr != nil {
+			rbErrs = append(rbErrs, rerr)
 		}
 		if len(rbErrs) > 0 {
 			joined := errors.Join(rbErrs...)
@@ -325,8 +317,7 @@ func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
 	// so it can no longer grab the port; it is never reinstalled or
 	// re-enabled.
 	txn.SetStage("retire-quic-proxy")
-	installed, active, err := ins.retireQUICProxy(ctx)
-	quicProxyWasInstalled, quicProxyWasActive = installed, active
+	proxy, err = ins.retireQUICProxy(ctx)
 	if err != nil {
 		return err
 	}
@@ -388,50 +379,77 @@ func (ins *Installer) upgradeDNSPreflight() (remote, local []string, err error) 
 	return remote, local, nil
 }
 
-// retireQUICProxy disables and stops a leftover quic-proxy.service
-// from an older install, so the retired standalone proxy can no
-// longer compete with the gateway's in-process QUIC server for UDP
-// :443. It is a no-op when no such unit is installed or running.
-// The unit file itself is left in place (uninstall removes it);
-// only its enablement and runtime state are retired.
-// retireQUICProxy disables and stops a leftover quic-proxy.service
-// (retire M12). It returns whether the unit was installed and
-// whether it was active before retiring, so a failed upgrade can
-// put it back (restoreQUICProxy); the state is returned even when
-// the retire itself fails, so the rollback path can still restore
-// a half-retired unit.
-func (ins *Installer) retireQUICProxy(ctx context.Context) (installed, active bool, err error) {
-	ctl := ins.ServicesCtl()
-	installed = ctl.UnitFileExists(ctx, UnitQUICProxy)
-	active = service.IsActive(ctx, ctl, UnitQUICProxy)
-	if !installed && !active {
-		return false, false, nil
-	}
-	if err := ins.Services.Disable(ctx, UnitQUICProxy, false); err != nil {
-		return installed, active, fmt.Errorf("disable quic-proxy.service: %w", err)
-	}
-	if err := ins.Services.Stop(ctx, UnitQUICProxy); err != nil {
-		return installed, active, fmt.Errorf("stop quic-proxy.service: %w", err)
-	}
-	ins.log().Info("已退役旧 quic-proxy.service（disable + stop），UDP :443 改由网关进程内 QUIC 服务接管")
-	return installed, active, nil
+type quicProxyState struct {
+	enabled, active bool
 }
 
-// restoreQUICProxy undoes retireQUICProxy after a failed upgrade:
-// re-enable the unit, and restart it when it was active before
-// retiring. Without this the upgrade failure leaves the
-// (previously running) quic-proxy down and nothing on UDP :443.
-func (ins *Installer) restoreQUICProxy(ctx context.Context, wasActive bool) error {
-	if err := ins.Services.Enable(ctx, UnitQUICProxy, false); err != nil {
-		return fmt.Errorf("re-enable quic-proxy.service: %w", err)
+// Snapshot both axes before making changes. is-enabled's exit code alone
+// cannot distinguish static from enabled, or disabled from a failed query.
+func (ins *Installer) retireQUICProxy(ctx context.Context) (quicProxyState, error) {
+	out, err := ins.runCmd(ctx, "systemctl", "show", "-p", "LoadState", "-p", "UnitFileState", "-p", "ActiveState", UnitQUICProxy)
+	if err != nil {
+		return quicProxyState{}, fmt.Errorf("query quic-proxy.service: %w", err)
 	}
-	if !wasActive {
-		return nil
+	var load, file, runtime string
+	for _, line := range strings.Split(out, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "LoadState":
+			load = value
+		case "UnitFileState":
+			file = value
+		case "ActiveState":
+			runtime = value
+		}
 	}
-	if err := ins.Services.Restart(ctx, UnitQUICProxy); err != nil {
-		return fmt.Errorf("restart quic-proxy.service: %w", err)
+	if load == "not-found" && runtime == "inactive" {
+		return quicProxyState{}, nil
 	}
-	return nil
+	var state quicProxyState
+	switch runtime {
+	case "active":
+		state.active = true
+	case "inactive", "failed":
+	default:
+		return quicProxyState{}, fmt.Errorf("unexpected quic-proxy.service ActiveState %q", runtime)
+	}
+	switch file {
+	case "enabled":
+		state.enabled = true
+	case "disabled", "static", "indirect":
+	case "masked", "masked-runtime":
+		if state.active {
+			return quicProxyState{}, errors.New("cannot safely retire active masked quic-proxy.service")
+		}
+	default:
+		return quicProxyState{}, fmt.Errorf("unexpected quic-proxy.service UnitFileState %q", file)
+	}
+	if state.enabled {
+		if err := ins.Services.Disable(ctx, UnitQUICProxy, false); err != nil {
+			return quicProxyState{enabled: true}, fmt.Errorf("disable quic-proxy.service: %w", err)
+		}
+	}
+	if state.active {
+		if err := ins.Services.Stop(ctx, UnitQUICProxy); err != nil {
+			return state, fmt.Errorf("stop quic-proxy.service: %w", err)
+		}
+	}
+	return state, nil
+}
+
+func (ins *Installer) restoreQUICProxy(ctx context.Context, state quicProxyState) error {
+	var errs []error
+	if state.enabled {
+		if err := ins.Services.Enable(ctx, UnitQUICProxy, false); err != nil {
+			errs = append(errs, fmt.Errorf("re-enable quic-proxy.service: %w", err))
+		}
+	}
+	if state.active {
+		if err := ins.Services.Restart(ctx, UnitQUICProxy); err != nil {
+			errs = append(errs, fmt.Errorf("restart quic-proxy.service: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // activeUnits returns the units that are currently active, from the

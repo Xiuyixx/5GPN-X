@@ -43,7 +43,11 @@ func NewUpgradeTransaction(baseDir string, paths []string) (*UpgradeTransaction,
 	txn := &UpgradeTransaction{dir: dir, paths: paths, snapshots: map[string]bool{}}
 	for i, path := range paths {
 		if _, err := os.Lstat(path); err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			os.RemoveAll(dir)
+			return nil, fmt.Errorf("inspect snapshot path %s: %w", path, err)
 		}
 		if err := copyPath(path, filepath.Join(dir, fmt.Sprintf("%d", i))); err != nil {
 			os.RemoveAll(dir)

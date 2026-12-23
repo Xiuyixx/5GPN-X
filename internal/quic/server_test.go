@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -316,6 +317,59 @@ func TestNoSNIWithoutHintDropsAndCounts(t *testing.T) {
 	s.pendMu.Unlock()
 	if pending != 0 {
 		t.Fatalf("pending handshakes = %d, want 0", pending)
+	}
+}
+
+type scriptedRelay struct {
+	*fakeRelay
+	readErr func() error
+}
+
+func (r *scriptedRelay) Read([]byte) (int, error) { return 0, r.readErr() }
+
+func TestRelayLoopReadError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		upload    bool
+		err       error
+		wantReads int
+	}{
+		{"upload keeps session alive", true, os.ErrDeadlineExceeded, 2},
+		{"idle timeout", false, os.ErrDeadlineExceeded, 1},
+		{"real error despite upload", true, net.ErrClosed, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := newTestServer(t, Config{IdleTimeout: time.Minute}, Options{})
+			client := clientAddr(50005)
+			key := client.String()
+			relay := &scriptedRelay{fakeRelay: newFakeRelay()}
+			sess := newSession(client, relay, "example.test", nil)
+			sess.lastActivity.Store(time.Now().Add(-2 * time.Minute).UnixNano())
+			s.sessions.Store(key, sess)
+			s.stats.sessionsActive.Add(1)
+			reads := 0
+			relay.readErr = func() error {
+				reads++
+				if reads > 1 {
+					if reads > tc.wantReads || relay.closed || s.Sessions() != 1 {
+						t.Fatal("unexpected retry or session already removed")
+					}
+					return net.ErrClosed
+				}
+				// Simulate a client datagram arriving while the relay read blocks.
+				if tc.upload {
+					s.handlePacket([]byte{1}, client, nil)
+				}
+				return tc.err
+			}
+			s.relayLoop(sess, key)
+			if reads != tc.wantReads {
+				t.Fatalf("reads = %d, want %d", reads, tc.wantReads)
+			}
+			if !relay.closed || s.Sessions() != 0 {
+				t.Fatal("terminal read error did not reclaim session")
+			}
+		})
 	}
 }
 

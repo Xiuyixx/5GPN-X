@@ -59,12 +59,12 @@ type Manager struct {
 	// (P2). Nil until supplied; the engine's safety valve is armed
 	// only once they are supplied (see policy.Compile).
 	builtinSets map[string]*ruleset.Set
-	// builtinMtimes records the cache mtimes of the builtin sets
+	// builtinFiles records the cache file metadata of the builtin sets
 	// last loaded into builtinSets, so a SIGHUP reload can tell a
 	// real content change (the Fetcher only rewrites the cache
 	// file when the bytes changed) from a no-op reload without
 	// re-parsing 110k domains every time.
-	builtinMtimes map[string]time.Time
+	builtinFiles map[string]os.FileInfo
 	// registry is the live egress dialer registry, wired by
 	// install.Runtime (P5): the gateway holds the same instance,
 	// so a probe or a hot reload sees the same dialers the data
@@ -269,30 +269,30 @@ func (m *Manager) Engine() *policy.Engine {
 // SetBuiltinSets supplies the named rule sets BuiltinPost needs
 // ("cn-domain", "geoip:cn") and rebuilds the engine. A non-nil map
 // (even an empty one) arms the FINAL safety valve in policy.Compile.
-// The cache mtimes are recorded best-effort so a later SIGHUP
+// The cache file metadata are recorded best-effort so a later SIGHUP
 // reload can tell a real content change from a no-op.
 func (m *Manager) SetBuiltinSets(sets map[string]*ruleset.Set) {
 	m.mu.Lock()
 	m.builtinSets = sets
-	m.builtinMtimes = builtinCacheMTimes(m.cfg.Apps)
+	m.builtinFiles = builtinCacheFiles(m.cfg.Apps)
 	m.mu.Unlock()
 	m.engine.Store(nil)
 }
 
-// builtinCacheMTimes stats the builtin caches (best-effort; a
-// missing cache yields the zero time). The app community lists
+// builtinCacheFiles stats the builtin caches (best-effort; a
+// missing cache is skipped). The app community lists
 // are included, so a refreshed app list triggers a SIGHUP reload
 // too.
-func builtinCacheMTimes(appTargets map[string]string) map[string]time.Time {
+func builtinCacheFiles(appTargets map[string]string) map[string]os.FileInfo {
 	f := ruleset.NewFetcher(ruleset.CacheDir(""))
-	out := map[string]time.Time{}
+	out := map[string]os.FileInfo{}
 	names := []string{ruleset.BuiltinCNDomainName, ruleset.BuiltinGeoIPCNName}
 	for _, bs := range ruleset.AppListSets(appTargets) {
 		names = append(names, bs.Name)
 	}
 	for _, name := range names {
-		if mt, ok := f.CacheInfo(name); ok {
-			out[name] = mt
+		if info, ok := f.CacheFileInfo(name); ok {
+			out[name] = info
 		}
 	}
 	return out
@@ -548,7 +548,7 @@ func (m *Manager) SetRuleTable(table *rules.Table) {
 // config save and publish an engine built from half-old state
 // (the 5gpn-next saveAndReloadLocked / ReloadRuntime model). The
 // builtin rule sets are re-read from the cache here too — but only
-// when a cache mtime actually moved, so a no-op SIGHUP does not
+// when cache metadata changed, so a no-op SIGHUP does not
 // re-parse 110k domains or rebuild the engine for identical lists.
 func (m *Manager) Reload() error {
 	m.mu.Lock()
@@ -756,26 +756,31 @@ func (m *Manager) stopUnusedPrevDefaultLocked(prevDefault string) {
 	_ = m.ExitDown(context.Background(), prevDefault)
 }
 
+// Caller holds m.mu. Atomic renames can preserve both size and mtime.
+func (m *Manager) builtinFilesChanged(files map[string]os.FileInfo) bool {
+	for name, info := range files {
+		old := m.builtinFiles[name]
+		if old == nil || old.Size() != info.Size() || !old.ModTime().Equal(info.ModTime()) || !os.SameFile(old, info) {
+			return true
+		}
+	}
+	return false
+}
+
 // refreshBuiltinSetsLocked re-reads the builtin rule sets from the
-// cache when a cache file's mtime moved since the sets were last
+// cache when cache metadata changed since the sets were last
 // loaded. The Fetcher only rewrites a cache file when the bytes
-// actually changed, so an mtime move is a real content change; an
+// actually changed, so a file replacement is a real content change; an
 // unchanged cache keeps the current sets (and the current engine)
 // untouched. A cache that is not Ready (missing / unparseable)
 // never replaces good sets. Best-effort and infallible: a SIGHUP
 // must not fail because a rule-set cache is unreadable.
 func (m *Manager) refreshBuiltinSetsLocked() {
-	mtimes := builtinCacheMTimes(m.cfg.Apps)
-	if len(mtimes) == 0 {
+	files := builtinCacheFiles(m.cfg.Apps)
+	if len(files) == 0 {
 		return
 	}
-	changed := false
-	for name, mt := range mtimes {
-		if old, ok := m.builtinMtimes[name]; !ok || !old.Equal(mt) {
-			changed = true
-			break
-		}
-	}
+	changed := m.builtinFilesChanged(files)
 	if !changed {
 		return
 	}
@@ -785,12 +790,12 @@ func (m *Manager) refreshBuiltinSetsLocked() {
 		return
 	}
 	m.builtinSets = load.Sets
-	m.builtinMtimes = mtimes
+	m.builtinFiles = files
 	m.engine.Store(nil)
 }
 
 // refreshBuiltinSetsIfChanged re-reads the builtin rule sets from
-// the cache when a cache file's mtime moved since they were last
+// the cache when cache metadata changed since they were last
 // loaded. Fix14: the Bot process has no SIGHUP reload and no
 // periodic refresher, so without this the app screens would show
 // the startup snapshot forever — a list the gateway's refresher
@@ -803,14 +808,8 @@ func (m *Manager) refreshBuiltinSetsLocked() {
 // Manager.mu, so the lock dance here cannot deadlock.
 func (m *Manager) refreshBuiltinSetsIfChanged() {
 	m.mu.RLock()
-	mtimes := builtinCacheMTimes(m.cfg.Apps)
-	changed := false
-	for name, mt := range mtimes {
-		if old, ok := m.builtinMtimes[name]; !ok || !old.Equal(mt) {
-			changed = true
-			break
-		}
-	}
+	files := builtinCacheFiles(m.cfg.Apps)
+	changed := m.builtinFilesChanged(files)
 	m.mu.RUnlock()
 	if !changed {
 		return
