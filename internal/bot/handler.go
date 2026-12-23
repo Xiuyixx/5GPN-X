@@ -32,6 +32,7 @@ type Handler struct {
 	// Tests set this for deterministic assertions; production leaves it false.
 	Sync bool
 
+	panelMu       sync.Mutex // serialize navigation with delayed panel edits
 	mu            sync.Mutex
 	initOnce      sync.Once
 	pending       map[int64]pendingFlow
@@ -43,6 +44,7 @@ type Handler struct {
 	busy          map[[2]int64]int
 	bgSem         chan struct{}
 	liveOps       *Ops
+	updating      bool
 }
 
 type iosKey struct {
@@ -336,6 +338,8 @@ func (h *Handler) generationOf(chatID int64) int {
 }
 
 func (h *Handler) bumpGeneration(chatID int64) int {
+	h.panelMu.Lock()
+	defer h.panelMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.init()
@@ -557,7 +561,9 @@ func (h *Handler) setConsole(chatID, mid int64) {
 	// the console in memory only). Best-effort: a failed write
 	// only loses the cross-restart cleanup, never the panel.
 	if h.State != nil {
-		_ = h.State.SetConsole(chatID, mid)
+		if err := h.State.SetConsole(chatID, mid); err != nil {
+			fmt.Fprintf(os.Stderr, "bot: cannot save console: %v\n", err)
+		}
 	}
 }
 
@@ -600,6 +606,11 @@ func (h *Handler) upsertConsole(ctx context.Context, chatID int64, text string, 
 	}
 	if generation == nil || *generation == h.generationOf(chatID) {
 		h.setConsole(chatID, newMID)
+		if mid != 0 && mid != newMID {
+			h.retireMessage(ctx, chatID, mid)
+		}
+	} else {
+		h.retireMessage(ctx, chatID, newMID)
 	}
 	return newMID
 }
@@ -607,30 +618,30 @@ func (h *Handler) upsertConsole(ctx context.Context, chatID int64, text string, 
 // reanchorConsole sends a fresh console message at the bottom of the
 // chat and drops the old one (slash commands must always be visible).
 func (h *Handler) reanchorConsole(ctx context.Context, chatID int64, text string, screen Screen) int64 {
-	old, _ := h.popConsole(chatID)
+	old, _ := h.consoleMID(chatID)
 	newMID, err := h.Client.SendMessageID(ctx, chatID, text, screen)
-	if err != nil {
+	if err != nil || newMID == 0 {
 		return 0
 	}
 	h.setConsole(chatID, newMID)
 	if old != 0 && old != newMID {
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, old) })
+		h.retireMessage(ctx, chatID, old)
 	}
-	// Retire any open iOS QR pages for this chat.
+	// Schedule network operations only after releasing the state lock.
+	var photos []int64
 	h.mu.Lock()
 	for key, v := range h.iosPages {
 		if key.ChatID == chatID {
-			if photoMID, ok := v.(int64); ok {
-				h.background(ctx, func() {
-					if err := h.Client.DeleteMessage(ctx, chatID, photoMID); err != nil {
-						_ = h.Client.ClearMessageKeyboard(ctx, chatID, photoMID)
-					}
-				})
+			if id, ok := v.(int64); ok {
+				photos = append(photos, id)
 				h.iosPages[key] = closedMarker{}
 			}
 		}
 	}
 	h.mu.Unlock()
+	for _, id := range photos {
+		h.retireMessage(ctx, chatID, id)
+	}
 	return newMID
 }
 
@@ -642,20 +653,17 @@ func (h *Handler) reanchorConsole(ctx context.Context, chatID int64, text string
 // lands. Best-effort per admin; a send failure is logged, not
 // fatal — the panel stays available via /menu.
 func (h *Handler) NotifyUpdateComplete(ctx context.Context, version string) {
-	text := "✅ <b>5GPN-X 已更新到 " + html.EscapeString(version) + "</b>\n网关与 Bot 均已重启到新版本。"
 	for id := range h.Admins {
-		if mid := h.reanchorConsole(ctx, id, text, MainMenu()); mid == 0 {
-			fmt.Fprintf(os.Stderr, "bot: update-complete notice to admin %d failed\n", id)
-		}
+		h.RestoreUpdatePanel(ctx, id, 0, version)
 	}
 }
 
 // editCallback edits the message a button belongs to, falling back to
 // a fresh message when the edit cannot be applied.
-func (h *Handler) editCallback(ctx context.Context, cb CallbackQuery, text string, screen Screen, mono bool) {
+func (h *Handler) editCallback(ctx context.Context, cb CallbackQuery, text string, screen Screen, mono bool) int64 {
 	msg := cb.Message
 	if msg == nil {
-		return
+		return 0
 	}
 	chatID, mid := msg.Chat.ID, msg.MessageID
 	if mono {
@@ -667,12 +675,16 @@ func (h *Handler) editCallback(ctx context.Context, cb CallbackQuery, text strin
 	}
 	if err := h.Client.EditMessage(ctx, chatID, mid, text, screen); err == nil {
 		h.setConsole(chatID, mid)
-		return
+		return mid
 	}
-	_ = h.Client.DeleteMessage(ctx, chatID, mid)
 	if newMID, err := h.Client.SendMessageID(ctx, chatID, text, screen); err == nil && newMID != 0 {
 		h.setConsole(chatID, newMID)
+		if newMID != mid {
+			h.retireMessage(ctx, chatID, mid)
+		}
+		return newMID
 	}
+	return mid
 }
 
 // editAsync runs textFn in the background, then edits the result into
@@ -711,7 +723,11 @@ func (h *Handler) editAsync(ctx context.Context, cb CallbackQuery, textFn func()
 		if kbFn != nil {
 			kb = kbFn()
 		}
-		h.editCallback(ctx, cb, text, kb, mono)
+		h.panelMu.Lock()
+		defer h.panelMu.Unlock()
+		if gen == h.generationOf(key[0]) {
+			h.editCallback(ctx, cb, text, kb, mono)
+		}
 	}
 	if h.Sync {
 		run()
@@ -738,6 +754,8 @@ func (h *Handler) consoleAsync(ctx context.Context, chatID int64, textFn func() 
 		if kbFn != nil {
 			kb = kbFn()
 		}
+		h.panelMu.Lock()
+		defer h.panelMu.Unlock()
 		h.upsertConsole(ctx, chatID, text, kb, &gen, messageID)
 	}
 	if h.Sync {
@@ -819,13 +837,14 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 		h.popPending(chatID)
 		payload := msg.Text
 		promptMID := state.PromptMID
-		h.background(ctx, func() { h.processAddExit(ctx, chatID, msg.MessageID, payload, promptMID) })
+		gen := h.generationOf(chatID)
+		h.background(ctx, func() { h.processAddExit(ctx, chatID, msg.MessageID, payload, promptMID, gen) })
 	case pendingRenameExit:
 		oldName := state.Old
 		newName := text
 		promptMID := state.PromptMID
 		h.popPending(chatID)
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		mid := h.upsertConsole(ctx, chatID, "⏳ 正在重命名出口 <b>"+html.EscapeString(oldName)+"</b>…", Screen{}, nil, promptMID)
 		h.consoleAsync(ctx, chatID, func() string { return ops.RenameExit(ctx, oldName, newName) },
 			func() Screen { return ExitsMenu(ops.ExitNames(ctx), ops.CurrentExit(ctx)) }, mid)
@@ -833,14 +852,14 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 		promptMID := state.PromptMID
 		h.popPending(chatID)
 		rulesText := msg.Text
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		mid := h.upsertConsole(ctx, chatID, "⏳ 正在校验并应用规则…", Screen{}, nil, promptMID)
 		h.consoleAsync(ctx, chatID, func() string { return ops.SetRules(ctx, rulesText) },
 			func() Screen { return RulesMenu() }, mid)
 	case pendingRulesAddValue:
 		ruleType := state.RuleType
 		promptMID := state.PromptMID
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		if errText := ValidateRuleValue(ruleType, text); errText != "" {
 			mid := h.upsertConsole(ctx, chatID, errText, CancelKB("rules"), nil, promptMID)
 			h.setPending(chatID, pendingFlow{Action: pendingRulesAddValue, RuleType: ruleType, PromptMID: mid})
@@ -854,14 +873,14 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 		promptMID := state.PromptMID
 		h.popPending(chatID)
 		ruleLine := text
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		mid := h.upsertConsole(ctx, chatID, "⏳ 正在添加规则…", Screen{}, nil, promptMID)
 		h.consoleAsync(ctx, chatID, func() string { return ops.AddRule(ctx, ruleLine) },
 			func() Screen { return RulesMenu() }, mid)
 	case pendingRulesAddSet:
 		promptMID := state.PromptMID
 		rulesetURL := strings.TrimSpace(text)
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		if errText := ValidateRuleSetURL(rulesetURL); errText != "" {
 			mid := h.upsertConsole(ctx, chatID, errText, CancelKB("rules"), nil, promptMID)
 			h.setPending(chatID, pendingFlow{Action: pendingRulesAddSet, PromptMID: mid})
@@ -875,7 +894,7 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 		promptMID := state.PromptMID
 		h.popPending(chatID)
 		domainText := text
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		mid := h.upsertConsole(ctx, chatID, "⏳ 正在校验域名 A 记录并签发证书，可能需要 1-2 分钟…", Screen{}, nil, promptMID)
 		h.background(ctx, func() {
 			result, failedDomain := ops.SetDotDomain(ctx, domainText)
@@ -897,7 +916,7 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 		promptMID := state.PromptMID
 		h.popPending(chatID)
 		target := text
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		if errText := ValidateProbeTarget(target); errText != "" {
 			mid := h.upsertConsole(ctx, chatID, errText, CancelKB("probe"), nil, promptMID)
 			h.setPending(chatID, pendingFlow{Action: pendingProbe, PromptMID: mid})
@@ -914,7 +933,7 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 		if state.Action == pendingDotDNSLocal {
 			kind = "local"
 		}
-		h.background(ctx, func() { _ = h.Client.DeleteMessage(ctx, chatID, msg.MessageID) })
+		h.retireMessage(ctx, chatID, msg.MessageID)
 		mid := h.upsertConsole(ctx, chatID, "⏳ 正在更新 DNS 上游并重载网关…", Screen{}, nil, promptMID)
 		h.consoleAsync(ctx, chatID, func() string { return ops.SetDNS(ctx, kind, dnsText) },
 			func() Screen { return DotMenu() }, mid)
@@ -925,11 +944,12 @@ func (h *Handler) handleMessage(ctx context.Context, msg Message) error {
 	return nil
 }
 
-func (h *Handler) processAddExit(ctx context.Context, chatID, messageID int64, payload string, promptMID int64) {
+func (h *Handler) processAddExit(ctx context.Context, chatID, messageID int64, payload string, promptMID int64, gen int) {
 	ops := h.ops()
 	deleted := h.Client.DeleteMessage(ctx, chatID, messageID) == nil
 	deleteWarning := ""
 	if !deleted {
+		h.retireMessage(ctx, chatID, messageID)
 		deleteWarning = "\n\n⚠️ 未能自动删除含凭据的消息，请手动删除上一条节点消息。"
 	}
 	existing := map[string]bool{}
@@ -938,12 +958,12 @@ func (h *Handler) processAddExit(ctx context.Context, chatID, messageID int64, p
 	}
 	items, errText := ParseAddExitInputs(payload, existing)
 	if errText != "" {
-		h.upsertConsole(ctx, chatID, errText+deleteWarning, AddExitRetryKB(), nil, promptMID)
+		h.upsertConsole(ctx, chatID, errText+deleteWarning, AddExitRetryKB(), &gen, promptMID)
 		return
 	}
-	promptMID = h.upsertConsole(ctx, chatID, fmt.Sprintf("⏳ 正在后台添加 %d 个出口…%s", len(items), deleteWarning), Screen{}, nil, promptMID)
+	promptMID = h.upsertConsole(ctx, chatID, fmt.Sprintf("⏳ 正在后台添加 %d 个出口…%s", len(items), deleteWarning), Screen{}, &gen, promptMID)
 	result := ops.AddExits(ctx, items)
-	h.upsertConsole(ctx, chatID, result, ExitsMenu(ops.ExitNames(ctx), ops.CurrentExit(ctx)), nil, promptMID)
+	h.upsertConsole(ctx, chatID, result, ExitsMenu(ops.ExitNames(ctx), ops.CurrentExit(ctx)), &gen, promptMID)
 }
 
 // --- callbacks ---
@@ -965,6 +985,14 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 
 	if !h.Authorized(uid) {
 		return h.Client.AnswerCallbackAlert(ctx, cbID, "⛔ 未授权")
+	}
+	if data == "act:check_update" || strings.HasPrefix(data, "act:apply_update:") {
+		h.mu.Lock()
+		running := h.updating
+		h.mu.Unlock()
+		if running {
+			return h.Client.AnswerCallback(ctx, cbID, "更新正在进行，请稍候…")
+		}
 	}
 	if h.isBusy(chatID, cbMID) && !strings.HasPrefix(data, "menu:") {
 		return h.Client.AnswerCallback(ctx, cbID, "正在处理上一项操作，请稍候…")
@@ -1006,6 +1034,7 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 			(hasPage && func() bool { m, ok := page.(int64); return ok && m != cbMID }()) {
 			return h.Client.AnswerCallback(ctx, cbID, "")
 		}
+		h.bumpGeneration(chatID)
 		h.iosBack(ctx, cb)
 		return nil
 	}
@@ -1013,7 +1042,14 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 	h.bumpGeneration(chatID)
 	_ = h.Client.AnswerCallback(ctx, cbID, "")
 
-	edit := func(text string, screen Screen) { h.editCallback(ctx, cb, text, screen, false) }
+	edit := func(text string, screen Screen) {
+		mid := h.editCallback(ctx, cb, text, screen, false)
+		if mid != 0 && mid != cb.Message.MessageID {
+			msg := *cb.Message
+			msg.MessageID = mid
+			cb.Message = &msg
+		}
+	}
 
 	switch {
 	// ---- cancel ----
@@ -1239,7 +1275,7 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		h.editAsync(ctx, cb, func() string { return ops.Status(ctx) },
 			func() Screen { return StatusKB() }, false)
 	case data == "act:check_update":
-		edit("🔄 正在检查更新…\n5GPN-X 已是最新时，也会把 sing-box 升到最新版（下载约 30MB，可能需要几分钟）。", Screen{})
+		edit("🔄 正在检查更新…\n5GPN-X 已是最新时，也会检查并更新 sing-box。", Screen{Rows: [][]Button{}})
 		var foundTag string
 		h.editAsync(ctx, cb, func() string {
 			has, tag, notes, err := ops.CheckUpdate(ctx)
@@ -1281,14 +1317,8 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 			edit("更新标签无效，请重新点「🔄 检查更新」。", BackKB("menu:dot"))
 			break
 		}
-		edit("⏳ 正在更新到 <code>"+html.EscapeString(tag)+"</code>…\n下载、校验、换二进制、重启网关与 Bot，完成后 Bot 会发一条更新完成的消息。", Screen{})
-		h.editAsync(ctx, cb, func() string {
-			result, err := ops.ApplyUpdate(ctx, tag)
-			if err != nil {
-				return "❌ <b>更新失败</b>\n" + html.EscapeString(Reason(err.Error(), 4)) + "\n\n" + html.EscapeString(result)
-			}
-			return "✅ <b>" + html.EscapeString(result) + "</b>\nBot 正在重启到新版本，稍后会发一条更新完成的消息。"
-		}, func() Screen { return BackKB("menu:dot") }, false)
+		edit("⏳ 正在更新到 <code>"+html.EscapeString(tag)+"</code>…", Screen{Rows: [][]Button{}})
+		h.applyWithProgress(ctx, cb, ops, tag)
 	case data == "exits:check":
 		edit("⏳ 正在检查出口连通性…", Screen{})
 		h.editAsync(ctx, cb, func() string { return ops.CheckExits(ctx) },
@@ -1451,6 +1481,12 @@ func (h *Handler) iosSendInline(ctx context.Context, cb CallbackQuery, generatio
 	if err != nil || photoMID == 0 {
 		return "二维码生成或发送失败，请重试。\n" + cap
 	}
+	h.panelMu.Lock()
+	defer h.panelMu.Unlock()
+	if generation != h.generationOf(chatID) {
+		h.retireMessage(ctx, chatID, photoMID)
+		return ""
+	}
 	h.mu.Lock()
 	h.init()
 	key := iosKey{ChatID: chatID, SourceMID: sourceMID}
@@ -1487,7 +1523,14 @@ func (h *Handler) iosSendInline(ctx context.Context, cb CallbackQuery, generatio
 	}
 	h.mu.Unlock()
 	h.popConsole(chatID)
+	// A QR is a temporary page, not a live console after a restart.
+	if h.State != nil {
+		if err := h.State.QueueCleanup(chatID, photoMID); err != nil {
+			fmt.Fprintf(os.Stderr, "bot: save QR cleanup: %v\n", err)
+		}
+	}
 	if err := h.Client.DeleteMessage(ctx, chatID, sourceMID); err != nil {
+		h.retireMessage(ctx, chatID, sourceMID)
 		if err := h.Client.EditMessage(ctx, chatID, sourceMID, "📱 iOS 二维码已打开，请在二维码下方点击返回。", Screen{Rows: [][]Button{}}); err != nil {
 			_ = h.Client.ClearMessageKeyboard(ctx, chatID, sourceMID)
 		}
@@ -1515,6 +1558,9 @@ func (h *Handler) iosBack(ctx context.Context, cb CallbackQuery) {
 	h.mu.Unlock()
 
 	deleted := h.Client.DeleteMessage(ctx, chatID, photoMID) == nil
+	if deleted && h.State != nil {
+		_ = h.State.FinishCleanup(chatID, photoMID)
+	}
 	cleared := deleted
 	if !deleted {
 		cleared = h.Client.ClearMessageKeyboard(ctx, chatID, photoMID) == nil

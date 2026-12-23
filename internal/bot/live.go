@@ -772,8 +772,16 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 				return "❌ <b>删除失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
 			}
 			if wasCurrent {
+				// Deletion changes the saved default to local, but that
+				// is not the data-plane state until the gateway reloads
+				// and publishes live-exit=local. Do not claim fallback
+				// without that verification.
+				since := time.Now()
 				if err := reloadGateway(ctx); err != nil {
-					return "✅ 出口 <b>" + html.EscapeString(name) + "</b> 已删除，已回落本机直出，但网关未重载：\n" + html.EscapeString(Reason(err.Error(), 4))
+					return "✅ 出口 <b>" + html.EscapeString(name) + "</b> 已删除，但回落本机直出未确认（网关未重载）：\n" + html.EscapeString(Reason(err.Error(), 4))
+				}
+				if err := verifyLiveExit(ctx, "local", since, true); err != nil {
+					return "✅ 出口 <b>" + html.EscapeString(name) + "</b> 已删除，但回落本机直出未确认：\n" + html.EscapeString(Reason(err.Error(), 4))
 				}
 				return "✅ 出口 <b>" + html.EscapeString(name) + "</b> 已删除，已自动回落本机直出"
 			}

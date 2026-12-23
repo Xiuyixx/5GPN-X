@@ -604,9 +604,9 @@ func TestNotifyUpdateCompleteDeletesOldConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &Handler{Client: client, Admins: map[int64]bool{123: true}, State: store, Sync: true}
-	h.NotifyUpdateComplete(context.Background(), "1.2.9")
+	h.NotifyUpdateComplete(context.Background(), versionString())
 	// The new notice carries the main menu and names the version.
-	if !f.contains("已更新到 1.2.9") {
+	if !f.contains("已更新到 " + versionString()) {
 		t.Fatalf("notice not sent: %v", f.bodies)
 	}
 	if !f.contains("📊 状态") {

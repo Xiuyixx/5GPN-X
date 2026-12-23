@@ -23,6 +23,7 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
 	"github.com/Xiuyixx/5GPN-X/internal/rules"
+	"github.com/Xiuyixx/5GPN-X/internal/version"
 )
 
 // TestRuntimeConfigFor pins the M12 runAll wiring: the durable
@@ -603,7 +604,7 @@ func TestNotifyUpdateCompleteReopensPanel(t *testing.T) {
 	h := &bot.Handler{Client: client, Admins: map[int64]bool{123: true}, Sync: true}
 
 	marker := filepath.Join(t.TempDir(), "update-notify.json")
-	if err := os.WriteFile(marker, []byte(`{"version":"1.2.8"}`), 0o600); err != nil {
+	if err := os.WriteFile(marker, []byte(`{"version":"`+version.Version+`"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	notifyUpdateComplete(context.Background(), h, marker)
@@ -615,7 +616,7 @@ func TestNotifyUpdateCompleteReopensPanel(t *testing.T) {
 		t.Fatal(err)
 	}
 	text, _ := body["text"].(string)
-	if !strings.Contains(text, "已更新到 1.2.8") {
+	if !strings.Contains(text, "已更新到 "+version.Version) {
 		t.Errorf("notice text = %q, want it to name the new version", text)
 	}
 	markup, ok := body["reply_markup"].(map[string]any)
@@ -634,5 +635,60 @@ func TestNotifyUpdateCompleteReopensPanel(t *testing.T) {
 	notifyUpdateComplete(context.Background(), h, filepath.Join(t.TempDir(), "absent.json"))
 	if len(bodies) != 1 {
 		t.Errorf("sent %d messages after the no-marker call, want still 1", len(bodies))
+	}
+}
+
+func TestUpdatePanelRetryOnlyFailedAdmin(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notice")
+	if err := savePendingNotice(path, updateNotice{Version: "v" + version.Version, ChatID: 2, MessageID: 30}); err != nil {
+		t.Fatal(err)
+	}
+	store := bot.NewStateStore(filepath.Join(dir, "state"), "")
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetConsole(2, 29); err != nil {
+		t.Fatal(err)
+	}
+	var one, two, deleted atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m struct {
+			Chat int64 `json:"chat_id"`
+			MID  int64 `json:"message_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
+			if m.Chat == 1 {
+				one.Add(1)
+			} else if two.Add(1) == 1 {
+				fmt.Fprint(w, `{"ok":false,"error_code":403,"description":"blocked"}`)
+				return
+			}
+		} else if strings.HasSuffix(r.URL.Path, "/deleteMessage") && m.Chat == 2 && (m.MID == 29 || m.MID == 30) {
+			deleted.Add(1)
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":40}}`)
+	}))
+	defer ts.Close()
+	client := bot.NewTelegramClient("test")
+	client.BaseURL = ts.URL
+	run := func() {
+		if err := store.Load(); err != nil {
+			t.Fatal(err)
+		}
+		notifyUpdateComplete(ctx, &bot.Handler{Client: client, Admins: map[int64]bool{1: true, 2: true}, Sync: true, State: store}, path)
+	}
+	run()
+	if store.Console()[2] != 29 || deleted.Load() != 0 {
+		t.Fatal("lost old panel on delivery failure")
+	}
+	run()
+	if one.Load() != 1 || two.Load() != 2 || deleted.Load() != 2 || store.Console()[2] != 40 {
+		t.Fatalf("delivery counts %d %d cleanup %d", one.Load(), two.Load(), deleted.Load())
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("unexpected pending marker")
 	}
 }

@@ -139,14 +139,10 @@ func TestFix11ExitDetailMenuLocalHasSwitch(t *testing.T) {
 	if !found {
 		t.Fatalf("ExitDetailMenu(local, node1) has no switch-to-local button: %+v", s.Rows)
 	}
-	// When local IS current there is nothing to switch to.
+	// A saved default may not have reached the gateway: offer reapply, not a switch.
 	s = ExitDetailMenu("local", "local")
-	for _, row := range s.Rows {
-		for _, b := range row {
-			if b.Data == "exit_set:local" {
-				t.Fatalf("ExitDetailMenu(local, local) must not offer switching to local: %+v", s.Rows)
-			}
-		}
+	if len(s.Rows) != 2 || len(s.Rows[0]) != 1 || s.Rows[0][0].Data != "exit_set:local" || s.Rows[0][0].Text != "重新应用默认出口" {
+		t.Fatalf("unexpected current local menu: %+v", s.Rows)
 	}
 	// A named exit keeps switch / test / rename / delete.
 	s = ExitDetailMenu("node1", "local")

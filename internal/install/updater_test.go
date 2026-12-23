@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/service"
+	"github.com/Xiuyixx/5GPN-X/internal/updatectx"
 )
 
 // fakeSystemctl records restarts and answers Status from a fixed
@@ -313,8 +314,13 @@ func TestUpdaterApplyBadChecksumRefuses(t *testing.T) {
 	srv := fakeGitHub(t, tarball, "deadbeef  "+name+"\n", name)
 	binDir, backupDir := testUpdaterEnv(t)
 	u, ctl, notified, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
-	if _, err := u.Apply(context.Background(), ""); err == nil {
+	var lastStage string
+	ctx := updatectx.With(context.Background(), 0, 0, func(stage string) { lastStage = stage })
+	if _, err := u.Apply(ctx, ""); err == nil {
 		t.Fatal("Apply with a bad checksum must fail")
+	}
+	if !strings.Contains(lastStage, "校验更新包") {
+		t.Fatalf("unexpected last stage on checksum failure: %q", lastStage)
 	}
 	if got := readFile(t, filepath.Join(binDir, "5gpn-go")); got != "old-go\n" {
 		t.Fatalf("5gpn-go = %q, must be untouched after a refused update", got)

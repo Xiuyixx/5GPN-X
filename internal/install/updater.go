@@ -29,6 +29,7 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
+	"github.com/Xiuyixx/5GPN-X/internal/updatectx"
 	"github.com/Xiuyixx/5GPN-X/internal/version"
 )
 
@@ -97,7 +98,7 @@ type UpdaterConfig struct {
 	// 30s.
 	HealthTimeout time.Duration
 	// UpdateNotifyPath is where Apply writes the update-complete
-	// marker ({"version": "1.2.3"}) after a successful update,
+	// marker (version and optional panel IDs) after a successful update,
 	// so the restarted Bot can tell the admins the new version.
 	// "" means /var/lib/5gpn/update-notify.json. The Bot reads
 	// and deletes it on startup; without it the Bot would die
@@ -455,6 +456,7 @@ func (u *Updater) upgradeSingBox(ctx context.Context) singBoxResult {
 			return singBoxResult{version: current, note: "sing-box 仍为 " + current + "（备份失败）", backup: backup}
 		}
 	}
+	updatectx.Report(ctx, "正在下载并安装 sing-box")
 	if err := process.InstallVersion(ctx, latest, runtime.GOARCH, dest, u.singBoxDownloader(), tarballURL); err != nil {
 		log.Printf("update: sing-box auto-upgrade to %s failed: %v", latest, err)
 		return singBoxResult{version: current, note: "sing-box 仍为 " + singBoxDisplayVersion(current) + "（自动升级失败）", backup: backup}
@@ -1057,6 +1059,7 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	defer release()
 	// A previous Apply killed mid-swap leaves a journal and a
 	// half-swapped pair; restore it before installing over it.
+	updatectx.Report(ctx, "正在检查更新环境")
 	recovered, err := u.recoverSwapJournal(ctx)
 	if err != nil {
 		return "", fmt.Errorf("recovering incomplete swap: %w", err)
@@ -1094,6 +1097,7 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(work)
+	updatectx.Report(ctx, "正在下载更新包和校验文件")
 	tarballPath, err := u.download(ctx, assetURL, work, tarballName)
 	if err != nil {
 		return "", err
@@ -1102,14 +1106,17 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	updatectx.Report(ctx, "正在校验更新包的 SHA-256")
 	if err := verifyChecksum(tarballPath, checksumsPath, tarballName); err != nil {
 		return "", err
 	}
+	updatectx.Report(ctx, "正在解压更新包")
 	newFiles, err := extractBinaries(tarballPath, work)
 	if err != nil {
 		return "", err
 	}
 	fromVer := u.cfg.CurrentVersion
+	updatectx.Report(ctx, "正在备份并安装新版本")
 	if err := u.swapBinaries(newFiles, fromVer, rel.TagName); err != nil {
 		return "", fmt.Errorf("install %s: %w", rel.TagName, err)
 	}
@@ -1117,6 +1124,7 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	// gateway restarts, so the restarted bridges run the new
 	// binary. Fail-soft: a failed upgrade never fails the
 	// 5GPN-X update; the outcome is reported in the message.
+	updatectx.Report(ctx, "正在检查 sing-box 版本")
 	sb := u.upgradeSingBox(ctx)
 	if sb.upgraded {
 		log.Printf("update: sing-box auto-upgraded to %s", sb.version)
@@ -1128,11 +1136,13 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 			u.cfg.Notify(msg)
 		}
 	}
+	updatectx.Report(ctx, "正在重启网关并检查健康状态")
 	updateErr := u.restartAndCheck(ctx)
 	if updateErr == nil {
 		// The gateway is up, but is it the new version? A
 		// health check alone cannot catch a mislabelled tag or
 		// a stale cached tarball.
+		updatectx.Report(ctx, "正在核对已安装版本")
 		updateErr = u.checkNewVersion(ctx, rel.TagName)
 	}
 	if updateErr != nil {
@@ -1141,6 +1151,7 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 		// binaries and restart again. A swapped sing-box is
 		// restored too, so a bad sing-box cannot strand the
 		// rolled-back gateway on a binary it never ran.
+		updatectx.Report(ctx, "更新检查失败，正在回退到原版本")
 		rbErr := u.restoreBinaries(fromVer)
 		if sb.upgraded && sb.backup != "" {
 			if rErr := u.restoreOne(sb.backup, filepath.Join(u.cfg.BinDir, "sing-box")); rErr != nil {
@@ -1172,15 +1183,16 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	// the admins the new version, then deletes it. Without the
 	// marker the Bot would die mid-update and the user would
 	// never see the result.
-	if err := u.writeUpdateNotify(rel.TagName); err != nil {
+	if err := u.writeUpdateNotify(ctx, rel.TagName); err != nil {
 		log.Printf("update: write notify marker: %v", err)
 	}
-	// Restart the Bot so it runs the new binary — this is what
-	// makes the NEXT update work from the Bot too. Best-effort:
-	// a failed restart leaves the old Bot running (it still
-	// serves the old binary), and the marker tells the next
-	// Bot start to report the update.
-	u.restartBot(ctx)
+	// Keep the marker on restart failure: the next Bot start can still
+	// confirm the installed version. The healthy gateway stays in place.
+	updatectx.Report(ctx, "网关检查通过，正在重启 Bot")
+	if err := u.systemctl().Restart(ctx, UnitTgBot); err != nil {
+		msg := fmt.Sprintf("网关已更新到 %s，但 Bot 重启失败，请手动重启 %s", rel.TagName, UnitTgBot)
+		return msg, fmt.Errorf("%s: %w", msg, err)
+	}
 	msg := fmt.Sprintf("已更新到 %s", rel.TagName)
 	if recovered {
 		msg += "（已恢复上次未完成的更新）"
@@ -1267,14 +1279,6 @@ func (u *Updater) pruneBackups(keep int) error {
 	return errors.Join(errs...)
 }
 
-// restartBot restarts the Telegram Bot service so it runs the
-// binaries now on disk. Best-effort and log-only on failure.
-func (u *Updater) restartBot(ctx context.Context) {
-	if err := u.systemctl().Restart(ctx, UnitTgBot); err != nil {
-		log.Printf("update: restart %s: %v", UnitTgBot, err)
-	}
-}
-
 // updateNotifyPath is where the update-complete marker lives.
 func (u *Updater) updateNotifyPath() string {
 	if u.cfg.UpdateNotifyPath != "" {
@@ -1288,16 +1292,21 @@ func (u *Updater) updateNotifyPath() string {
 // notification, never the update itself. The write is atomic
 // (temp file + rename) so a kill mid-write never leaves a torn
 // marker for the Bot to parse.
-func (u *Updater) writeUpdateNotify(tag string) error {
+func (u *Updater) writeUpdateNotify(ctx context.Context, tag string) error {
 	path := u.updateNotifyPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	data, err := json.Marshal(map[string]string{"version": tag})
+	chatID, messageID := updatectx.Panel(ctx)
+	data, err := json.Marshal(struct {
+		Version   string `json:"version"`
+		ChatID    int64  `json:"chat_id,omitempty"`
+		MessageID int64  `json:"message_id,omitempty"`
+	}{tag, chatID, messageID})
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, 0o644)
+	return writeFileAtomic(path, data, 0o600)
 }
 
 // UpdateNotifyPath returns the update-complete marker path (the
@@ -1338,12 +1347,12 @@ func (u *Updater) Rollback(ctx context.Context, tag string) (string, error) {
 	if got != ver {
 		return "", fmt.Errorf("rollback to %s: restored binary reports version %q", tag, got)
 	}
-	// The Bot was running the newer binary in memory; restart it
-	// to the restored binaries on disk (same reason as Apply).
-	u.restartBot(ctx)
-	// The "updated to" notice is no longer true: clear the
-	// marker so the next Bot start does not report it.
+	// Clear the stale notice before restarting the Bot on the restored binary.
 	_ = os.Remove(u.updateNotifyPath())
+	if err := u.systemctl().Restart(ctx, UnitTgBot); err != nil {
+		msg := fmt.Sprintf("网关已回退到 %s，但 Bot 重启失败，请手动重启 %s", tag, UnitTgBot)
+		return msg, fmt.Errorf("%s: %w", msg, err)
+	}
 	return fmt.Sprintf("已回退到 %s", tag), nil
 }
 

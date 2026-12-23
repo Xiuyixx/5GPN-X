@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,11 +129,12 @@ func ParseAdminIDsLenient(raw string) []int64 {
 // a self-update) leaves the stale "updating…" text and the previous
 // notification behind instead of replacing them.
 type stateFile struct {
-	Offset      int64           `json:"offset"`
-	Pending     map[int64]int   `json:"pending"`
-	TS          int64           `json:"ts"`
-	WelcomeSent bool            `json:"welcome_sent,omitempty"`
-	Console     map[int64]int64 `json:"console,omitempty"`
+	Offset      int64             `json:"offset"`
+	Pending     map[int64]int     `json:"pending"`
+	TS          int64             `json:"ts"`
+	WelcomeSent bool              `json:"welcome_sent,omitempty"`
+	Console     map[int64]int64   `json:"console,omitempty"`
+	Cleanup     map[int64][]int64 `json:"cleanup,omitempty"`
 }
 
 // StateStore persists the getUpdates offset and pending-update counts
@@ -147,6 +149,7 @@ type StateStore struct {
 	last        int64
 	pending     map[int64]int
 	console     map[int64]int64
+	cleanup     map[int64][]int64
 	loaded      bool
 	welcomeSent bool
 }
@@ -180,6 +183,7 @@ func (s *StateStore) loadLocked() error {
 			s.last = 0
 			s.pending = map[int64]int{}
 			s.console = map[int64]int64{}
+			s.cleanup = nil
 			if s.Offset != "" {
 				if n := LoadLegacyOffset(s.Offset); n > 0 {
 					s.last = n - 1
@@ -200,6 +204,7 @@ func (s *StateStore) loadLocked() error {
 		s.last = 0
 		s.pending = map[int64]int{}
 		s.console = map[int64]int64{}
+		s.cleanup = nil
 		if s.Offset != "" {
 			if n := LoadLegacyOffset(s.Offset); n > 0 {
 				s.last = n - 1
@@ -217,6 +222,14 @@ func (s *StateStore) loadLocked() error {
 	s.console = st.Console
 	if s.console == nil {
 		s.console = map[int64]int64{}
+	}
+	s.cleanup = st.Cleanup
+	for chatID, ids := range s.cleanup {
+		if ids = recentCleanup(ids); chatID != 0 && len(ids) > 0 {
+			s.cleanup[chatID] = ids
+		} else {
+			delete(s.cleanup, chatID)
+		}
 	}
 	s.welcomeSent = st.WelcomeSent
 	s.loaded = true
@@ -313,7 +326,7 @@ func (s *StateStore) Finish(updateID int64) {
 }
 
 func (s *StateStore) saveLocked() error {
-	st := stateFile{Offset: s.last, Pending: s.pending, TS: time.Now().Unix(), WelcomeSent: s.welcomeSent, Console: s.console}
+	st := stateFile{Offset: s.last, Pending: s.pending, TS: time.Now().Unix(), WelcomeSent: s.welcomeSent, Console: s.console, Cleanup: s.cleanup}
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -343,11 +356,88 @@ func (s *StateStore) SetConsole(chatID, mid int64) error {
 	if s.console == nil {
 		s.console = map[int64]int64{}
 	}
-	if s.console[chatID] == mid {
+	prev, ok := s.console[chatID]
+	if prev == mid {
 		return nil
 	}
 	s.console[chatID] = mid
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		if ok {
+			s.console[chatID] = prev
+		} else {
+			delete(s.console, chatID)
+		}
+		return err
+	}
+	return nil
+}
+
+// recentCleanup keeps the last occurrence of each valid message, oldest first.
+func recentCleanup(ids []int64) []int64 {
+	const limit = 20
+	out := make([]int64, 0, min(len(ids), limit))
+	for i := len(ids) - 1; i >= 0 && len(out) < limit; i-- {
+		if ids[i] > 0 && !slices.Contains(out, ids[i]) {
+			out = append(out, ids[i])
+		}
+	}
+	slices.Reverse(out)
+	return out
+}
+
+// QueueCleanup records a stale panel for deletion, retaining at most 20 per chat.
+func (s *StateStore) QueueCleanup(chatID, mid int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := s.cleanup[chatID]
+	if chatID == 0 || mid <= 0 || slices.Contains(ids, mid) {
+		return nil
+	}
+	if s.cleanup == nil {
+		s.cleanup = make(map[int64][]int64)
+	}
+	return s.setCleanupLocked(chatID, recentCleanup(append(ids, mid)))
+}
+
+// FinishCleanup removes a stale panel once deletion is confirmed.
+func (s *StateStore) FinishCleanup(chatID, mid int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := s.cleanup[chatID]
+	i := slices.Index(ids, mid)
+	if i < 0 {
+		return nil
+	}
+	return s.setCleanupLocked(chatID, slices.Delete(slices.Clone(ids), i, i+1))
+}
+
+func (s *StateStore) setCleanupLocked(chatID int64, ids []int64) error {
+	prev := s.cleanup[chatID]
+	if len(ids) == 0 {
+		delete(s.cleanup, chatID)
+	} else {
+		s.cleanup[chatID] = ids
+	}
+	if err := s.saveLocked(); err != nil {
+		if len(prev) == 0 {
+			delete(s.cleanup, chatID)
+		} else {
+			s.cleanup[chatID] = prev
+		}
+		return err
+	}
+	return nil
+}
+
+// PendingCleanup returns a snapshot independent of subsequent changes.
+func (s *StateStore) PendingCleanup() map[int64][]int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int64][]int64, len(s.cleanup))
+	for chatID, ids := range s.cleanup {
+		out[chatID] = slices.Clone(ids)
+	}
+	return out
 }
 
 // PopConsole removes and returns the console message id for a

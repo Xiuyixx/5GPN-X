@@ -635,18 +635,25 @@ func runBotContext(ctx context.Context, m *manage.Manager) error {
 	// without it a new process cannot replace the old console
 	// and a self-update leaves the stale "updating…" text and
 	// the previous notification behind.
-	loadErr := store.Load()
+	if err := store.Load(); err != nil {
+		return fmt.Errorf("load Bot state: %w", err)
+	}
 	h.State = store
+	h.ResumeCleanup(ctx)
+	notified := notifyUpdateComplete(ctx, h, install.UpdateNotifyPath())
 	// First run (fresh install): proactively push the control
 	// panel to every admin, so nobody has to find the Bot and
 	// type /menu first. The flag persists in the state file, so
 	// restarts never resend it; a state file from before this
 	// flag existed sends it once after upgrade. A send failure
 	// is logged, not fatal — the panel stays available via /menu.
-	if loadErr == nil && !store.WelcomeSent() {
+	if !notified && !store.WelcomeSent() {
 		sent := false
 		for id := range adminsMap {
-			if err := client.SendMessage(ctx, id, bot.MainMenuText(), bot.MainMenu()); err == nil {
+			if mid, err := client.SendMessageID(ctx, id, bot.MainMenuText(), bot.MainMenu()); err == nil && mid != 0 {
+				if err := store.SetConsole(id, mid); err != nil {
+					log.Printf("save welcome panel: %v", err)
+				}
 				sent = true
 			} else {
 				log.Printf("bot: welcome panel to admin %d failed: %v", id, err)
@@ -656,37 +663,84 @@ func runBotContext(ctx context.Context, m *manage.Manager) error {
 			_ = store.MarkWelcomeSent()
 		}
 	}
-	// Self-update completion: the Updater writes
-	// /var/lib/5gpn/update-notify.json after a successful
-	// update and restarts the Bot to the new binary. The new
-	// Bot reports the result here (the old Bot died
-	// mid-update and could not), then deletes the marker.
-	// Best-effort and log-only on failure — the update itself
-	// already succeeded.
-	notifyUpdateComplete(ctx, h, install.UpdateNotifyPath())
 	return bot.Run(ctx, client, store, h.Handle)
 }
 
-// notifyUpdateComplete reads the update-complete marker the
-// Updater wrote ({"version": "1.2.3"}) and, when present, has the
-// Handler send the completion notice to every admin — replacing
-// the stale console message (the old Bot died mid-update and left
-// its "updating…" text behind) so the chat keeps a single live
-// panel — then deletes the marker. No-op when absent.
-func notifyUpdateComplete(ctx context.Context, h *bot.Handler, markerPath string) {
+// Older releases wrote only version. Persist failures separately so restarting
+// never replays a successful notification to another administrator.
+type updateNotice struct {
+	Version   string  `json:"version"`
+	ChatID    int64   `json:"chat_id,omitempty"`
+	MessageID int64   `json:"message_id,omitempty"`
+	Pending   []int64 `json:"pending,omitempty"`
+}
+
+func notifyUpdateComplete(ctx context.Context, h *bot.Handler, markerPath string) bool {
 	data, err := os.ReadFile(markerPath)
 	if err != nil {
-		return
+		if !os.IsNotExist(err) {
+			log.Printf("read update notice: %v", err)
+		}
+		return false
 	}
-	var marker struct {
-		Version string `json:"version"`
-	}
+	var marker updateNotice
 	if err := json.Unmarshal(data, &marker); err != nil || marker.Version == "" {
-		_ = os.Remove(markerPath)
-		return
+		log.Print("invalid update notice")
+		return false
 	}
-	h.NotifyUpdateComplete(ctx, marker.Version)
-	_ = os.Remove(markerPath)
+	targets := marker.Pending
+	if len(targets) == 0 {
+		for id, enabled := range h.Admins {
+			if enabled {
+				targets = append(targets, id)
+			}
+		}
+	}
+	marker.Pending = nil
+	for _, id := range targets {
+		if !h.Authorized(id) {
+			continue
+		}
+		var source int64
+		if id == marker.ChatID && marker.MessageID > 0 {
+			source = marker.MessageID
+		}
+		if !h.RestoreUpdatePanel(ctx, id, source, marker.Version) {
+			marker.Pending = append(marker.Pending, id)
+		}
+	}
+	if len(marker.Pending) < len(targets) && h.State != nil && !h.State.WelcomeSent() {
+		if err := h.State.MarkWelcomeSent(); err != nil {
+			log.Printf("persist welcome flag: %v", err)
+		}
+	}
+	if len(marker.Pending) == 0 {
+		if err := os.Remove(markerPath); err != nil {
+			log.Printf("consume update notice: %v", err)
+		}
+		return true
+	}
+	if err := savePendingNotice(markerPath, marker); err != nil {
+		log.Printf("retain update notice: %v", err)
+	}
+	return true
+}
+
+func savePendingNotice(path string, m updateNotice) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".update-notify-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(m)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func runDNS(m *manage.Manager) error {

@@ -291,17 +291,14 @@ func ExitsRenameMenu(names []string) Screen {
 	return Screen{Rows: rows}
 }
 
-// ExitDetailMenu is tgbot.py exit_detail_menu. Local is a
-// first-class entry (fix11): it gets "设为默认出口" when it is
-// not the current default (the old code showed no buttons at
-// all for local, so the user could never switch back), but no
-// Test / Rename / Delete -- local has nothing to probe, rename
-// or remove.
+// ExitDetailMenu keeps the switch callback available even for the saved
+// default: SetExit can retry a reload if the gateway is still on another exit.
 func ExitDetailMenu(name, current string) Screen {
-	var rows [][]Button
-	if name != current {
-		rows = append(rows, []Button{{Text: "设为默认出口", Data: "exit_set:" + name}})
+	label := "设为默认出口"
+	if name == current {
+		label = "重新应用默认出口"
 	}
+	rows := [][]Button{{{Text: label, Data: "exit_set:" + name}}}
 	if name != "local" {
 		rows = append(rows, []Button{
 			{Text: "测试", Data: "exit_test:" + name},
