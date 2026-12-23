@@ -28,9 +28,8 @@ var ipEchoURLs = []string{"https://api.ipify.org", "https://ifconfig.me/ip", "ht
 //   - local: direct dial (the server IP is the egress IP).
 //   - named exit with a running bridge in this process
 //     (bridgeAddr, gateway/ctl): dial through that bridge.
-//   - named exit without a running bridge (Bot process): start a
-//     temporary bridge (the fix10 AddBridgeVerifier pattern),
-//     dial through it, tear it down.
+//   - Bot process: borrow the gateway listener read-only or create
+//     a private bridge when no matching listener is available.
 //
 // It returns "" (undetermined) plus an error when the egress IP
 // could not be determined. Callers must display "未确定" in that
@@ -51,7 +50,7 @@ func (m *Manager) ExitIP(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	addr, teardown, err := tempBridgeSOCKS(ctx, exit)
+	addr, teardown, err := probeBridgeSOCKS(ctx, exit)
 	if err != nil {
 		return "", err
 	}
@@ -122,27 +121,12 @@ func readIPBody(resp *http.Response) string {
 	return ""
 }
 
-// tempBridgeSOCKS starts a temporary sing-box bridge for exit and
-// returns its loopback SOCKS5 address plus a teardown function
-// (same pattern as fix10 AddBridgeVerifier, but returning the
-// address so the caller can dial through the bridge). The
-// manager's registration gate already proved real data flow, so a
-// returned address is a proven-working bridge. The caller must
-// call teardown; it is best-effort.
-func tempBridgeSOCKS(ctx context.Context, exit *egress.Exit) (addr string, teardown func(), err error) {
+// A borrowed production listener has a no-op cleanup, never Manager.Remove.
+func probeBridgeSOCKS(ctx context.Context, exit *egress.Exit) (addr string, teardown func(), err error) {
 	mapped, err := outbounds.FromExit(exit.Name, exit)
 	if err != nil {
 		return "", nil, fmt.Errorf("exit %q cannot be bridged (no bridge mapping): %w", exit.Name, err)
 	}
 	mgr := process.NewManager(process.Config{})
-	inst, err := mgr.Add(ctx, exit.Name, mapped)
-	if err != nil {
-		return "", nil, err
-	}
-	addr = inst.SocksAddr()
-	if addr == "" {
-		_ = mgr.Remove(ctx, exit.Name)
-		return "", nil, fmt.Errorf("temp bridge for %q has no SOCKS5 address", exit.Name)
-	}
-	return addr, func() { _ = mgr.Remove(ctx, exit.Name) }, nil
+	return mgr.ProbeBridge(ctx, exit.Name, mapped)
 }

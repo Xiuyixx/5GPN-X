@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
-	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
+
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/node"
 )
@@ -21,21 +21,13 @@ type fakeBridgeManager struct {
 	lastAdded string
 }
 
-func (f *fakeBridgeManager) Add(_ context.Context, _ string, mapped outbounds.Mapped) (*process.Instance, error) {
+func (f *fakeBridgeManager) ProbeBridge(_ context.Context, _ string, mapped outbounds.Mapped) (string, func(), error) {
 	f.added++
 	f.lastAdded = mapped.Tag()
 	if f.addErr != nil {
-		return nil, f.addErr
+		return "", nil, f.addErr
 	}
-	// A nil instance means "the gate passed" — Verify only
-	// checks the error, and the real gate is covered by the
-	// dataplane/process package's own tests.
-	return nil, nil
-}
-
-func (f *fakeBridgeManager) Remove(_ context.Context, name string) error {
-	f.removed++
-	return nil
+	return "127.0.0.1:7891", func() { f.removed++ }, nil
 }
 
 // fix10 (5gpn-next): the bridge verifier starts a temporary

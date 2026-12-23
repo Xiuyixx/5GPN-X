@@ -224,7 +224,7 @@ func (m *Manager) Add(ctx context.Context, name string, mapped outbounds.Mapped)
 	// the same exit would split traffic across two bridges
 	// (the acceptance run saw :7891 and :7892 for one exit).
 	// Adopt the live one instead of starting a new process.
-	inst, adopted, diskPort, err := m.tryAdopt(name, mapped)
+	inst, adopted, diskPort, err := m.tryAdopt(name, mapped, true)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +325,7 @@ func (m *Manager) Add(ctx context.Context, name string, mapped outbounds.Mapped)
 // Add killing a live bridge on every call. A mismatch now records
 // exactly which fields differ (via Logf) instead of
 // silently restarting.
-func (m *Manager) tryAdopt(name string, mapped outbounds.Mapped) (*Instance, bool, int, error) {
+func (m *Manager) tryAdopt(name string, mapped outbounds.Mapped, manage bool) (*Instance, bool, int, error) {
 	configPath := ConfigPathFor(m.ConfigDir(), name)
 	data, err := os.ReadFile(configPath)
 	if err != nil {
@@ -349,6 +349,9 @@ func (m *Manager) tryAdopt(name string, mapped outbounds.Mapped) (*Instance, boo
 	live := probeSOCKS5WithRetry(addr, 2*time.Second)
 	equivalent, diffs := bridgeConfigsEquivalent(want, data)
 	if !equivalent {
+		if !manage {
+			return nil, false, port, nil
+		}
 		note := fmt.Sprintf("existing bridge config differs: %s", strings.Join(diffs, "; "))
 		m.setAdoptNote(name, note)
 		m.logfLine("bridge %q: %s; stopping the old bridge", name, note)
@@ -407,7 +410,9 @@ func (m *Manager) tryAdopt(name string, mapped outbounds.Mapped) (*Instance, boo
 	// started. Without a watcher, an adopted bridge that dies
 	// is never noticed, never logged and never restarted (its
 	// state stays Running forever). Watch it.
-	go m.watchAdopted(name, inst)
+	if manage {
+		go m.watchAdopted(name, inst)
+	}
 	return inst, true, port, nil
 }
 
@@ -429,7 +434,7 @@ func (m *Manager) Adopt(ctx context.Context, name string, mapped outbounds.Mappe
 	if inst, ok := m.Get(name); ok {
 		return inst, false, nil
 	}
-	inst, adopted, _, err := m.tryAdopt(name, mapped)
+	inst, adopted, _, err := m.tryAdopt(name, mapped, false)
 	return inst, adopted, err
 }
 
