@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Xiuyixx/5GPN-X/internal/cert"
+	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
 
 // Uninstall ports lib/uninstall.sh do_uninstall: stop and disable
@@ -48,27 +49,11 @@ func (ins *Installer) Uninstall(ctx context.Context) error {
 		}
 	}
 
-	// Stop the per-exit bridge/mihomo units (best effort).
-	if entries, err := os.ReadDir(ins.Paths.ExitsDir); err == nil {
-		for _, e := range entries {
-			name := e.Name()
-			if !strings.HasSuffix(name, ".type") {
-				continue
-			}
-			exit := strings.TrimSuffix(name, ".type")
-			_, _ = ins.runCmd(ctx, "systemctl", "stop", SingBoxUnitName(exit))
-			_, _ = ins.runCmd(ctx, "systemctl", "stop", "5gpn-mihomo@"+exit+".service")
-		}
-	}
-
-	// Stop and disable the service set (best effort, including the
-	// legacy names the shell listed).
-	units := []string{
-		"mosdns", "dnsdist", "sniproxy", "wa-shim", "quic-proxy",
-		"china-dns-race-proxy", "5gpn-ios-profile.socket",
-		"5gpn-ios-profile", "5gpn-exit", "5gpn-tgbot", UnitGateway,
-	}
-	for _, unit := range units {
+	// Stop the controllers before the independent bridges so no new
+	// instances can start while the runtime tree is being removed.
+	units := []string{UnitTgBot, UnitGateway, UnitIOSSocket, service.UnitUpdateRulesTimer, service.UnitUpdateRulesService}
+	units = append(units, retiredGatewayUnits...)
+	for _, unit := range append(append([]string{}, units...), ins.bridgeUnits(false)...) {
 		_ = ins.Services.Stop(ctx, unit)
 		_ = ins.Services.Disable(ctx, unit, false)
 	}
@@ -79,38 +64,16 @@ func (ins *Installer) Uninstall(ctx context.Context) error {
 	// marker.
 	_ = ins.Host.CleanupOnUninstall(ctx)
 
-	// Unit files and drop-ins.
-	unitNames := []string{
-		"mosdns", "sniproxy", "wa-shim", "quic-proxy",
-		"china-dns-race-proxy", "5gpn-ios-profile",
-		"update-mosdns-rules", "5gpn-exit", "5gpn-tgbot", "5gpn-go",
+	// Never delete generic service files, third-party drop-ins, users,
+	// package binaries or an unrelated standalone Mihomo installation.
+	for _, unit := range append(units, service.UnitIOSService, UnitMihomoTemplate) {
+		_ = os.Remove(filepath.Join(ins.Paths.SystemdDir, unit))
 	}
-	for _, name := range unitNames {
-		for _, suffix := range []string{".service", ".socket", ".timer"} {
-			_ = os.Remove(filepath.Join(ins.Paths.SystemdDir, name+suffix))
-		}
-	}
-	_ = os.Remove(filepath.Join(ins.Paths.SystemdDir, "5gpn-ios-profile@.service"))
-	_ = os.Remove(filepath.Join(ins.Paths.SystemdDir, "5gpn-mihomo@.service"))
-	_ = os.Remove(filepath.Join(ins.Paths.SystemdDir, UnitSingBoxTemplate))
-	for _, dir := range []string{
-		"quic-proxy.service.d", "mosdns.service.d",
-		"dnsdist.service.d", "china-dns-race-proxy.service.d",
-	} {
-		_ = os.RemoveAll(filepath.Join(ins.Paths.SystemdDir, dir))
-	}
-	_, _ = ins.runCmd(ctx, "systemctl", "daemon-reload")
-
-	// Files and trees.
+	_ = ins.ServicesCtl().DaemonReload(ctx)
 	_ = os.RemoveAll(ins.Paths.BaseDir)
-	_ = os.Remove("/etc/sniproxy.conf")
-	_ = os.RemoveAll(ins.Paths.MosdnsDir)
-	_ = os.RemoveAll("/etc/dnsdist")
-	_ = os.Remove("/usr/local/bin/update-mosdns-rules.sh")
-	_ = os.Remove("/usr/local/bin/update-dnsdist-rules.sh")
-	_ = os.Remove("/usr/local/bin/mosdns")
-	_ = os.Remove("/usr/local/sbin/sniproxy")
-	_ = os.Remove("/usr/local/bin/5gpn-apply-exit.sh")
+	for _, name := range []string{".public_ip", ".cache_size", ".remote_dns", ".local_dns", ".overseas_dns", ".overseas_private_dns", ".overseas_public_dns"} {
+		_ = os.Remove(filepath.Join(ins.Paths.MosdnsDir, name))
+	}
 	if entries, err := os.ReadDir(ins.Paths.WireGuardDir); err == nil {
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), "pgw-") && strings.HasSuffix(e.Name(), ".conf") {
@@ -118,28 +81,22 @@ func (ins *Installer) Uninstall(ctx context.Context) error {
 			}
 		}
 	}
-	_ = os.RemoveAll("/etc/5gpn")
-	_ = os.Remove("/etc/letsencrypt/renewal-hooks/deploy/99-reload-mosdns.sh")
-	// P6/P7: the certbot pre/post hooks (5gpn.sh, which stop the
-	// gateway for the standalone issuance and restart it after)
-	// and the runtime state dir (/var/lib/5gpn, including the ACME
-	// webroot /var/lib/5gpn/acme and the Bot offset) were never
-	// cleaned up. The deploy hook above was already removed; the
-	// hooks live under the same RenewalHooksDir.
+	_ = os.Remove(ins.Paths.RulesFile)
+	_ = os.Remove(ins.Paths.RulesDefault)
+	_ = os.Remove(ins.Paths.QUICDNSFile)
+	_ = os.RemoveAll(ins.Paths.ExitsDir)
 	hooksDir := ins.ServiceConfig.RenewalHooksDir
 	if hooksDir == "" {
 		hooksDir = cert.DefaultRenewalHooksDir
 	}
+	_ = os.Remove(filepath.Join(hooksDir, "deploy", cert.DeployHookName))
 	_ = os.Remove(filepath.Join(hooksDir, "pre", cert.PreHookName))
 	_ = os.Remove(filepath.Join(hooksDir, "post", cert.PostHookName))
 	_ = os.RemoveAll(ins.Paths.StateDir)
 	_ = os.Remove(ins.Host.Config.SysctlFile)
-	_ = os.Remove("/etc/profile.d/go.sh")
 	if _, err := os.Stat("/etc/nftables.conf.pgw-backup"); err == nil {
 		ins.log().Warn("Pre-install firewall backup kept at /etc/nftables.conf.pgw-backup (restore manually if wanted).")
 	}
-	_, _ = ins.runCmd(ctx, "userdel", "pxout")
-	_, _ = ins.runCmd(ctx, "userdel", "mosdns")
 	ins.log().Warn("SSL certificates in /etc/letsencrypt/live/ are kept. Remove manually if needed.")
 	if _, err := os.Stat("/swapfile"); err == nil {
 		ins.log().Warn("Swapfile /swapfile is kept. To remove: swapoff /swapfile && rm -f /swapfile && sed -i '/^\\/swapfile /d' /etc/fstab")

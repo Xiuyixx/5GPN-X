@@ -14,8 +14,8 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
 
-// The installer downloads the Go toolchain (~70MB) and sing-box
-// (~30MB) on the host's link, which can be as slow as ~35KB/s —
+// The installer downloads the Go toolchain (~70MB) and mihomo
+// (~22MB) on the host's link, which can be as slow as ~35KB/s —
 // 70MB needs ~35 minutes there. The download timeout must be
 // generous enough to let a merely-slow download finish, not the
 // 120s default that would kill it after ~4MB.
@@ -49,7 +49,7 @@ func TestRunStreamingSucceedsSilently(t *testing.T) {
 // replaced, an equal or newer one trusted.
 func TestInstallProgressLinesHaveNoSlowLinkNag(t *testing.T) {
 	// The installer prints a short progress line before each long
-	// silent phase (apt, Go download, sing-box download) so a slow
+	// silent phase (apt, Go download, mihomo download) so a slow
 	// install does not look stuck — but it must NOT nag the user
 	// with "慢链路可能要等很久，请勿中断" (the user asked on
 	// 2026-12-08 to drop that reminder; the progress line alone is
@@ -63,7 +63,7 @@ func TestInstallProgressLinesHaveNoSlowLinkNag(t *testing.T) {
 		"正在安装系统包（apt-get update + install）…",
 		"正在下载 Go ",
 		"（约 70MB）…",
-		"正在下载 sing-box（约 30MB）…",
+		"正在下载 mihomo（约 22MB）…",
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("installer.go is missing progress line %q", want)
@@ -112,33 +112,12 @@ func TestGoToolchainVersionsAgree(t *testing.T) {
 	}
 }
 
-// snapshotProfileGo records /etc/profile.d/go.sh so a test that
-// triggers ensureGoToolchain's install path can restore it:
-// the installer writes that login-shell convenience file for real
-// (best effort), and tests must not leave it behind — or delete a
-// pre-existing one.
-func snapshotProfileGo(t *testing.T) (restore func()) {
-	t.Helper()
-	const path = "/etc/profile.d/go.sh"
-	before, err := os.ReadFile(path)
-	existed := err == nil
-	return func() {
-		if existed {
-			_ = os.WriteFile(path, before, 0o644)
-		} else {
-			_ = os.Remove(path)
-		}
-	}
-}
-
 // TestEnsureGoToolchainVersionCheck pins ensureGoToolchain (D29): a
 // go >= the lock is trusted (no download, so offline installs work),
 // while a stale go, a missing go, or an unparseable `go version`
 // all trigger the locked-toolchain install.
 func TestEnsureGoToolchainVersionCheck(t *testing.T) {
 	ctx := context.Background()
-	restore := snapshotProfileGo(t)
-	defer restore()
 
 	// A go >= the lock is trusted: no toolchain install.
 	fx := testInstaller(t)
@@ -197,8 +176,6 @@ func TestEnsureGoToolchainVersionCheck(t *testing.T) {
 // failed at `go build`.
 func TestEnsureGoToolchainKeepsInstalledToolchain(t *testing.T) {
 	ctx := context.Background()
-	restore := snapshotProfileGo(t)
-	defer restore()
 
 	fx := testInstaller(t)
 	// A working toolchain installed at GoToolchainDir, as the
@@ -263,8 +240,6 @@ func TestVerifyGoToolchainFailsClosed(t *testing.T) {
 // success and failing later at `go build`.
 func TestStageDependenciesFailsWhenGoVersionUnknown(t *testing.T) {
 	ctx := context.Background()
-	restore := snapshotProfileGo(t)
-	defer restore()
 
 	fx := testInstaller(t)
 	fx.ins.RunCmd = func(ctx context.Context, name string, args ...string) (string, error) {
@@ -288,7 +263,7 @@ func TestStageDependenciesFailsWhenGoVersionUnknown(t *testing.T) {
 }
 
 // TestInstallUnitsCreatesRuntimeDirs pins defect 1: installUnits
-// creates the Bot state dir and the sing-box log dir the gateway
+// creates the Bot state dir and the mihomo log dir the gateway
 // unit declares writable. Without them the unit fails with
 // status=226/NAMESPACE and restarts forever.
 func TestInstallUnitsCreatesRuntimeDirs(t *testing.T) {
@@ -297,7 +272,10 @@ func TestInstallUnitsCreatesRuntimeDirs(t *testing.T) {
 	if err := fx.ins.installUnits(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{fx.ins.Paths.StateDir, fx.ins.SingBox.LogDir} {
+	if info, err := os.Stat(fx.ins.mihomoConfigDir()); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("private Mihomo directory: %v %v", info, err)
+	}
+	for _, dir := range []string{fx.ins.Paths.StateDir, fx.ins.Mihomo.LogDir} {
 		info, err := os.Stat(dir)
 		if err != nil {
 			t.Fatalf("runtime dir %s missing after installUnits: %v", dir, err)

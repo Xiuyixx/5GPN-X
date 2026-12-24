@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | su
 curl -fsSL https://raw.githubusercontent.com/Xiuyixx/5GPN-X/main/install.sh | sudo DOMAIN=dns.example.com EMAIL=admin@example.com bash
 ```
 
-脚本固定安装 Release `v1.2.26`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
+脚本固定安装 Release `v1.2.27`（见 `install.sh` 顶部的 `VERSION` 与 `COMMIT`，发新版时一起改）。已安装的服务器上重复执行会拒绝并提示用 `sudo /opt/5gpn/bin/5gpn-ctl --upgrade` 升级；首次安装失败后重跑即可重试。
 
 手动安装（备选）：把仓库检出到源码目录（默认 `/opt/5gpn-source`），构建 Go 管理 CLI 后无参数运行即安装：
 
@@ -105,7 +105,7 @@ sudo systemctl status 5gpn-go 5gpn-tgbot --no-pager -l
 sudo journalctl -u 5gpn-go -u 5gpn-tgbot -n 100 --no-pager
 ```
 
-服务名称可能因出口配置带有 `5gpn-singbox@*` 实例；用 `systemctl list-units '5gpn-*'` 查看完整列表。
+服务名称可能因出口配置带有 `5gpn-mihomo@*` 实例；用 `systemctl list-units '5gpn-*'` 查看完整列表。
 
 ### 证书签发失败
 
@@ -125,7 +125,7 @@ dig +tls @dns.example.com -p 853 youtube.com
 
 安装会修改系统服务、路由和网络规则，建议在维护窗口操作并保留云厂商控制台。默认不清空主机防火墙；`FIREWALL_MODE=auto` 增量放行所需端口，`FIREWALL_MODE=managed` 才会接管 INPUT 防火墙，使用前请确认 SSH 端口。
 
-sing-box 使用锁定版本 `1.14.7` 及 SHA256 校验；mihomo 与 mosdns 已退役，不再下载或安装，旧版本号只出现在历史说明里。
+Mihomo 首次安装锁定 `1.19.35`，校验官方 gzip 包的 SHA256；后续内核升级要求官方资产摘要。
 
 安装意味着信任本仓库 GitHub `main`；固定 SHA 可以复现源码，但不是发布签名认证。首次安装涉及的系统包、网络规则和服务更改不支持跨阶段全量回滚；升级中的局部事务保护也不等于整台主机能原子恢复。
 
@@ -136,3 +136,28 @@ sing-box 使用锁定版本 `1.14.7` 及 SHA256 校验；mihomo 与 mosdns 已�
 升级后切换一次飞行模式，让 iOS 重建 DNS 和 APNs 连接，然后锁屏空闲 5–10 分钟，由另一设备发送消息验证。不要强制结束应用。若仍延迟，应检查实际 APNs DNS 响应、设备到 Apple 的路由及端口、iOS 通知权限/专注模式/定时摘要；只验证服务启动或 DNS 正常不能证明推送已恢复。
 
 历史性能档的 30 秒 TCP conntrack 超时会迁移到 86400 秒；essential 档和自定义超时不变。可只读核对：`sysctl net.netfilter.nf_conntrack_tcp_timeout_established`。不要清空 conntrack 或重装描述文件来诊断。
+
+### 首次迁移到 Mihomo
+
+1.2.26 及更早版本的 Bot 只替换 Go 二进制，不能独自安装 Mihomo 与模板。不要直接点击更新。先备份节点源文件、规则、配置及旧二进制；通过维护窗口取得新版本校验通过的 `5gpn-ctl`，在临时目录执行 `sudo ./5gpn-ctl --prepare-mihomo`。该命令只安装或检查核心、预检节点、写入模板并执行 daemon-reload，不切换现有网关。若发现冲突模板或不兼容节点，先停止迁移并检查提示。不要直接覆盖自定义模板。
+
+以下命令仅用于旧版 Go 部署，在可信终端核对下载来源后执行。它不会替换正在运行的网关：
+
+```bash
+(
+  set -eu
+  case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) exit 1;; esac
+  work=$(mktemp -d); cd "$work"
+  base=https://github.com/Xiuyixx/5GPN-X/releases/download/v1.2.27
+  pkg="5gpn-x-1.2.27-linux-$arch.tar.gz"
+  curl -fSL "$base/$pkg" -o "$pkg"
+  curl -fSL "$base/5gpn-x-1.2.27-checksums.txt" -o sums
+  awk -v p="$pkg" '$2==p {print $1 "  " p}' sums | sha256sum -c -
+  tar -xzf "$pkg" 5gpn-ctl
+  sudo ./5gpn-ctl --prepare-mihomo
+)
+```
+
+准备成功后再用旧 Bot 升级。旧更新器仍可能检查旧核心；新版网关不再使用它。旧二进制及旧配置保留用于回退。若旧系统还有独立运行的 `5gpn-singbox@` 实例，先由管理员检查其开机状态和端口占用，不要混用两套服务。切换后逐一验证 `systemctl list-units '5gpn-mihomo@*.service'`、实际 TCP/UDP、默认出口和应用指定出口；仅主服务 active 不是验证通过。回退旧版前需停止并禁用本次新增的节点服务，再恢复备份。新版完整安装器也支持 `--upgrade`，必须使用新版入口而非旧版安装器。
+
+每个已配置节点都有独立的服务、状态目录、回环 SOCKS 端口和资源预算。节点数量会影响总内存占用。删除节点会停用对应服务；默认出口切换不会停止其他节点。失效节点不自动回退 DIRECT。临时探测仅在私有目录运行，不能接管正式节点。

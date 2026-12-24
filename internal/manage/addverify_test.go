@@ -60,7 +60,7 @@ func TestAddBridgeVerifierSuccess(t *testing.T) {
 // verifier returns the error and does NOT call Remove — the
 // bridge manager already rolled the failed instance back.
 func TestAddBridgeVerifierFailureDoesNotRemove(t *testing.T) {
-	fake := &fakeBridgeManager{addErr: errors.New("sing-box failed to start")}
+	fake := &fakeBridgeManager{addErr: errors.New("mihomo failed to start")}
 	v := NewAddBridgeVerifier(nil)
 	v.mgr = fake
 	p, err := node.Parse(testSSURI)

@@ -12,25 +12,25 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 )
 
-// fakeSingBoxScript is the same shell-script stub the process
+// fakeMihomoScript is the same shell-script stub the process
 // package tests use (see internal/dataplane/process/stub_test.go):
 // version prints a version, check validates the config file, run
 // sleeps until SIGTERM. It never touches the network; the real
-// sing-box binary is only exercised on the server.
-const fakeSingBoxScript = `#!/bin/sh
+// mihomo binary is only exercised on the server.
+const fakeMihomoScript = `#!/bin/sh
 cfg=""
 case "$1" in
-  version)
-    echo "sing-box version ${FAKE_VERSION:-1.14.7}"
+  -v)
+    echo "Mihomo Meta v${FAKE_VERSION:-1.19.35} linux amd64"
     echo "Environment: go1.27.4 linux/amd64"
     echo "Tags: with_gvisor,with_quic,with_clash_api"
     exit 0
     ;;
-  check)
+  -t)
     shift
     while [ $# -gt 0 ]; do
       case "$1" in
-        -c) cfg="$2"; shift 2 ;;
+        -f) cfg="$2"; shift 2 ;;
         *) shift ;;
       esac
     done
@@ -44,15 +44,15 @@ case "$1" in
     fi
     exit 0
     ;;
-  run)
+  -d)
     shift
     while [ $# -gt 0 ]; do
       case "$1" in
-        -c) cfg="$2"; shift 2 ;;
+        -f) cfg="$2"; shift 2 ;;
         *) shift ;;
       esac
     done
-    echo "sing-box starting with config $cfg"
+    echo "mihomo starting with config $cfg"
     echo "INFO: socks inbound listening" >&2
     if [ -n "$cfg" ] && grep -q CRASH_ON_RUN "$cfg" 2>/dev/null; then
       echo "FATAL: outbound dial failed: connection refused" >&2
@@ -83,8 +83,8 @@ const testSSURI = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@10.0.0.1:8388#Tokyo"
 
 func writeStub(t *testing.T, dir string) string {
 	t.Helper()
-	path := filepath.Join(dir, "sing-box")
-	if err := os.WriteFile(path, []byte(fakeSingBoxScript), 0o755); err != nil {
+	path := filepath.Join(dir, "mihomo")
+	if err := os.WriteFile(path, []byte(fakeMihomoScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -102,12 +102,17 @@ func testBridgeManager(t *testing.T) *process.Manager {
 	}
 	mgr := process.NewManager(process.Config{
 		BinaryPath:  writeStub(t, binDir),
-		ConfigDir:   filepath.Join(dir, "sing-box"),
+		ConfigDir:   filepath.Join(dir, "mihomo"),
 		LogDir:      filepath.Join(dir, "log"),
 		StopTimeout: 2 * time.Second,
 		GracePeriod: 100 * time.Millisecond,
 	})
 	mgr.WithValidator(func(ctx context.Context, inst *process.Instance) error { return nil })
+	t.Cleanup(func() {
+		for _, inst := range mgr.List() {
+			_ = inst.Stop()
+		}
+	})
 	return mgr
 }
 
@@ -129,11 +134,11 @@ func testExitStore(t *testing.T) *manage.ExitStore {
 	return s
 }
 
-func TestSingBoxEngineUpRegistersDialerAndProber(t *testing.T) {
+func TestMihomoEngineUpRegistersDialerAndProber(t *testing.T) {
 	ctx := context.Background()
 	mgr := testBridgeManager(t)
 	registry := egress.NewRegistry()
-	engine := NewSingBoxEngine(mgr, registry)
+	engine := NewMihomoEngine(mgr, registry)
 	store := testExitStore(t)
 	exit, err := store.LoadExit("tokyo")
 	if err != nil {
@@ -150,7 +155,7 @@ func TestSingBoxEngineUpRegistersDialerAndProber(t *testing.T) {
 		t.Error("Up should register a SOCKS5 dialer in the registry")
 	}
 	// The bridge config was written to the configured ConfigDir.
-	if _, err := os.Stat(filepath.Join(mgr.ConfigDir(), "tokyo.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(mgr.ConfigDir(), "tokyo.yaml")); err != nil {
 		t.Errorf("bridge config missing: %v", err)
 	}
 	// Up is idempotent: a second Up re-registers the dialer without
@@ -169,7 +174,7 @@ func TestSingBoxEngineUpRegistersDialerAndProber(t *testing.T) {
 	if inst, ok := mgr.Get("tokyo"); !ok || inst.Running() {
 		t.Error("Down should stop the instance")
 	}
-	if _, err := os.Stat(filepath.Join(mgr.ConfigDir(), "tokyo.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(mgr.ConfigDir(), "tokyo.yaml")); err != nil {
 		t.Errorf("Down should keep the bridge config: %v", err)
 	}
 	// Up after Down restarts the same instance.
@@ -191,11 +196,11 @@ func TestSingBoxEngineUpRegistersDialerAndProber(t *testing.T) {
 // failed, the gateway kept FINAL=DIRECT while the files already
 // said WTT). Up now drops the stale registration and re-Adds,
 // regenerating the config.
-func TestSingBoxEngineUpRegeneratesMissingConfig(t *testing.T) {
+func TestMihomoEngineUpRegeneratesMissingConfig(t *testing.T) {
 	ctx := context.Background()
 	mgr := testBridgeManager(t)
 	registry := egress.NewRegistry()
-	engine := NewSingBoxEngine(mgr, registry)
+	engine := NewMihomoEngine(mgr, registry)
 	store := testExitStore(t)
 	exit, err := store.LoadExit("tokyo")
 	if err != nil {
@@ -206,7 +211,7 @@ func TestSingBoxEngineUpRegeneratesMissingConfig(t *testing.T) {
 	if err := engine.Up(ctx, exit); err != nil {
 		t.Fatalf("Up = %v", err)
 	}
-	configPath := filepath.Join(mgr.ConfigDir(), "tokyo.json")
+	configPath := filepath.Join(mgr.ConfigDir(), "tokyo.yaml")
 	if _, err := os.Stat(configPath); err != nil {
 		t.Fatalf("bridge config missing after Up: %v", err)
 	}
@@ -240,10 +245,10 @@ func TestSingBoxEngineUpRegeneratesMissingConfig(t *testing.T) {
 // M27: an adopted bridge that moves to a new port must have its
 // gateway dialer re-registered — otherwise the gateway keeps
 // dialing the old port.
-func TestSingBoxEngineOnSocksAddrChanged(t *testing.T) {
+func TestMihomoEngineOnSocksAddrChanged(t *testing.T) {
 	mgr := testBridgeManager(t)
 	registry := egress.NewRegistry()
-	engine := NewSingBoxEngine(mgr, registry)
+	engine := NewMihomoEngine(mgr, registry)
 	store := testExitStore(t)
 	exit, err := store.LoadExit("tokyo")
 	if err != nil {
@@ -278,13 +283,13 @@ func TestSingBoxEngineOnSocksAddrChanged(t *testing.T) {
 	if sd2, _ := registry.Get("tokyo"); sd2.(*egress.SOCKS5Dialer).Upstream() != newAddr {
 		t.Error("empty address must not re-register the dialer")
 	}
-	noReg := NewSingBoxEngine(testBridgeManager(t), nil)
+	noReg := NewMihomoEngine(testBridgeManager(t), nil)
 	noReg.OnSocksAddrChanged("tokyo", newAddr)
 }
 
-func TestSingBoxEngineApply(t *testing.T) {
+func TestMihomoEngineApply(t *testing.T) {
 	ctx := context.Background()
-	engine := NewSingBoxEngine(testBridgeManager(t), egress.NewRegistry())
+	engine := NewMihomoEngine(testBridgeManager(t), egress.NewRegistry())
 	// local / direct need no bridge and no loader.
 	for _, name := range []string{"", "local", "direct", "DIRECT"} {
 		if err := engine.Apply(ctx, name); err != nil {
@@ -312,7 +317,7 @@ func TestSingBoxEngineApply(t *testing.T) {
 	}
 }
 
-func TestSingBoxEngineApplyUnderStoreLock(t *testing.T) {
+func TestMihomoEngineApplyUnderStoreLock(t *testing.T) {
 	// Regression: the exit store calls engine.Apply while
 	// holding its own lock, so a LoadExit wired straight to the
 	// same store deadlocks every named exit switch. The
@@ -321,7 +326,7 @@ func TestSingBoxEngineApplyUnderStoreLock(t *testing.T) {
 	// proves a full switch completes through that wiring.
 	ctx := context.Background()
 	store := testExitStore(t) // pre-seeds a "tokyo" ss exit
-	engine := NewSingBoxEngine(testBridgeManager(t), egress.NewRegistry())
+	engine := NewMihomoEngine(testBridgeManager(t), egress.NewRegistry())
 	paths := store.Paths()
 	engine.LoadExit = func(ctx context.Context, name string) (*egress.Exit, error) {
 		return manage.NewExitStore(paths).LoadExit(name)
@@ -360,11 +365,11 @@ func TestSingBoxEngineApplyUnderStoreLock(t *testing.T) {
 	}
 }
 
-func TestSingBoxEngineRouterIsNoop(t *testing.T) {
-	engine := NewSingBoxEngine(testBridgeManager(t), egress.NewRegistry())
+func TestMihomoEngineRouterIsNoop(t *testing.T) {
+	engine := NewMihomoEngine(testBridgeManager(t), egress.NewRegistry())
 	// A legacy router-typed exit has no bridge instance: Up/Down
 	// are no-ops (the policy engine lives in the gateway, not in
-	// sing-box).
+	// mihomo).
 	if err := engine.Up(context.Background(), &egress.Exit{Name: "smart", Type: egress.TypeRouter}); err != nil {
 		t.Errorf("Up(router) = %v, want nil", err)
 	}
@@ -399,7 +404,7 @@ func (f *fakeProber) Probe(ctx context.Context, host string, port int) egress.Pr
 
 func TestBridgeProberDelegatesAndFallsBack(t *testing.T) {
 	ctx := context.Background()
-	engine := NewSingBoxEngine(testBridgeManager(t), egress.NewRegistry())
+	engine := NewMihomoEngine(testBridgeManager(t), egress.NewRegistry())
 	fallback := &fakeProber{state: egress.ProbeUP}
 	engine.Prober().WithFallback(fallback)
 	store := testExitStore(t)
@@ -438,7 +443,7 @@ func TestBridgeProberNilFallback(t *testing.T) {
 	}
 }
 
-func TestSingBoxEngineRemoveStopsAndDeletesConfig(t *testing.T) {
+func TestMihomoEngineRemoveStopsAndDeletesConfig(t *testing.T) {
 	// N2 (b): --del-exit must stop the bridge AND delete its
 	// bridge config, and drop the dialer/prober registrations,
 	// so a deleted exit leaves nothing behind. Down alone keeps
@@ -446,7 +451,7 @@ func TestSingBoxEngineRemoveStopsAndDeletesConfig(t *testing.T) {
 	ctx := context.Background()
 	mgr := testBridgeManager(t)
 	registry := egress.NewRegistry()
-	engine := NewSingBoxEngine(mgr, registry)
+	engine := NewMihomoEngine(mgr, registry)
 	store := testExitStore(t)
 	exit, err := store.LoadExit("tokyo")
 	if err != nil {
@@ -455,7 +460,7 @@ func TestSingBoxEngineRemoveStopsAndDeletesConfig(t *testing.T) {
 	if err := engine.Up(ctx, exit); err != nil {
 		t.Fatalf("Up = %v", err)
 	}
-	configPath := filepath.Join(mgr.ConfigDir(), "tokyo.json")
+	configPath := filepath.Join(mgr.ConfigDir(), "tokyo.yaml")
 	if _, err := os.Stat(configPath); err != nil {
 		t.Fatalf("bridge config missing before Remove: %v", err)
 	}

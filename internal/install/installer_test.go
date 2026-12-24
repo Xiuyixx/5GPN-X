@@ -224,6 +224,7 @@ func testInstaller(t *testing.T) *testInstallerFixture {
 		QUICDNSFile:    filepath.Join(root, "var", "lib", "5gpn-quic", "remote-dns"),
 		SystemdDir:     filepath.Join(root, "etc", "systemd", "system"),
 		GoToolchainDir: filepath.Join(root, "usr", "local", "go"),
+		GoProfileFile:  filepath.Join(root, "etc", "profile.d", "go.sh"),
 		StateDir:       filepath.Join(root, "var", "lib", "5gpn"),
 	}
 	env, err := FromEnv(envLookup(map[string]string{
@@ -311,9 +312,9 @@ func testInstaller(t *testing.T) *testInstallerFixture {
 	})
 	ins.Host.Exec = &fakeHostExecutor{}
 
-	// --- sing-box log dir under the temp root (ensureRuntimeDirs
+	// --- mihomo log dir under the temp root (ensureRuntimeDirs
 	// creates it; the production default is /var/log/5gpn) ---
-	ins.SingBox = process.Config{LogDir: filepath.Join(root, "var", "log", "5gpn")}
+	ins.Mihomo = process.Config{LogDir: filepath.Join(root, "var", "log", "5gpn")}
 
 	// --- seams ---
 	ins.CheckRoot = func() error { return nil }
@@ -364,9 +365,9 @@ func testInstaller(t *testing.T) *testInstallerFixture {
 		record("build:" + filepath.Base(dest))
 		return writeFileAtomic(dest, []byte("#!/bin/sh\necho stub "+filepath.Base(dest)+"\n"), 0o755)
 	}
-	ins.SingBoxInstall = func(ctx context.Context, arch, dest string, download service.Downloader) error {
-		record("singbox")
-		return writeFileAtomic(dest, []byte("#!/bin/sh\necho sing-box stub\n"), 0o755)
+	ins.MihomoInstall = func(ctx context.Context, arch, dest string, download service.Downloader) error {
+		record("mihomo")
+		return writeFileAtomic(dest, []byte("#!/bin/sh\necho mihomo stub\n"), 0o755)
 	}
 	ins.SwapSystem = &fakeSwapSystem{lines: 1, exists: false, freeMB: 100000}
 	ins.ApplyLowMem = func(lowMem bool) error {
@@ -403,16 +404,16 @@ func TestInstallerInstallFullFlow(t *testing.T) {
 	}
 	// Binaries (5gpn-ctl is the other subagent's CLI, but the
 	// installer must place it in the bin dir).
-	for _, name := range []string{"5gpn-ctl", "5gpn-go", "sing-box"} {
+	for _, name := range []string{"5gpn-ctl", "5gpn-go", "mihomo"} {
 		p := filepath.Join(ins.Paths.BinDir(), name)
 		if !isExecutable(p) {
 			t.Errorf("binary %s missing or not executable", p)
 		}
 	}
-	// Units: gateway + sing-box template + iOS + rules timer.
+	// Units: gateway + mihomo template + iOS + rules timer.
 	// No quic-proxy.service: the unit is retired (M12).
 	for _, unit := range []string{
-		UnitGateway, UnitSingBoxTemplate,
+		UnitGateway, UnitMihomoTemplate,
 		"5gpn-ios-profile.socket", "5gpn-ios-profile@.service",
 		"update-mosdns-rules.timer", "update-mosdns-rules.service",
 	} {
@@ -481,15 +482,15 @@ func TestInstallerInstallFullFlow(t *testing.T) {
 		t.Error("retired quic-proxy must not be enabled or restarted in finalize")
 	}
 	// Stage order through the seams: packages (deps) before the
-	// sing-box install and the Go builds (binaries step), ctl last
+	// mihomo install and the Go builds (binaries step), ctl last
 	// (services step).
 	ev := *fx.events
-	packages, singbox := eventIndex(ev, "packages:"), eventIndex(ev, "singbox")
+	packages, mihomo := eventIndex(ev, "packages:"), eventIndex(ev, "mihomo")
 	buildGo, buildCtl := eventIndex(ev, "build:5gpn-go"), eventIndex(ev, "build:5gpn-ctl")
-	if packages < 0 || singbox < 0 || buildGo < 0 || buildCtl < 0 {
+	if packages < 0 || mihomo < 0 || buildGo < 0 || buildCtl < 0 {
 		t.Fatalf("missing stage events: %v", ev)
 	}
-	if !(packages < singbox && singbox < buildGo && buildGo < buildCtl) {
+	if !(packages < mihomo && mihomo < buildGo && buildGo < buildCtl) {
 		t.Errorf("stage order wrong: %v", ev)
 	}
 	// N7: the install log must record more than the header line —
@@ -514,7 +515,7 @@ func TestInstallerInstallFullFlow(t *testing.T) {
 		"system packages: ",
 		"Go toolchain ready",
 		"certificate ready for dns.example.com",
-		"sing-box installed: ",
+		"mihomo installed: ",
 		"built 5gpn-go: ",
 		"built 5gpn-ctl: ",
 		"systemd units installed: ",
@@ -867,6 +868,12 @@ func TestInstallerUninstall(t *testing.T) {
 	writeFile(t, filepath.Join(hooksDir, "pre", "5gpn.sh"), "#!/bin/sh\n")
 	writeFile(t, filepath.Join(hooksDir, "post", "5gpn.sh"), "#!/bin/sh\n")
 	writeFile(t, filepath.Join(ins.Paths.StateDir, "acme", "challenge"), "x\n")
+	writeFile(t, filepath.Join(ins.mihomoConfigDir(), "tokyo.yaml"), "{}")
+	writeFile(t, filepath.Join(ins.mihomoConfigDir(), "*.yaml"), "{}")
+	unrelated := []string{"mihomo.service", "mihomo@.service", "5gpn-mihomo-other.service", "mosdns.service", "dnsdist.service", "sniproxy.service", "5gpn-singbox@.service"}
+	for _, unit := range unrelated {
+		writeFile(t, filepath.Join(ins.Paths.SystemdDir, unit), "untouched")
+	}
 	// Confirmed: the runtime tree and the units go away.
 	ins.Confirm = func() (bool, error) { return true, nil }
 	if err := ins.Uninstall(context.Background()); err != nil {
@@ -877,6 +884,17 @@ func TestInstallerUninstall(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ins.Paths.SystemdDir, UnitGateway)); !os.IsNotExist(err) {
 		t.Error("uninstall should remove the gateway unit")
+	}
+	if !fx.ctl.saw("stop", MihomoUnitName("tokyo")) || !fx.ctl.saw("disable", MihomoUnitName("tokyo")) || fx.ctl.saw("stop", MihomoUnitName("*")) {
+		t.Errorf("wrong bridge cleanup: %v", fx.ctl.calls)
+	}
+	if _, err := os.Stat(filepath.Join(ins.Paths.SystemdDir, UnitMihomoTemplate)); !os.IsNotExist(err) {
+		t.Error("Mihomo template left behind")
+	}
+	for _, unit := range unrelated {
+		if readFile(t, filepath.Join(ins.Paths.SystemdDir, unit)) != "untouched" || fx.ctl.saw("stop", unit) || fx.ctl.saw("disable", unit) {
+			t.Errorf("modified unrelated service %s", unit)
+		}
 	}
 	if _, err := os.Stat(ins.Host.Config.SysctlFile); !os.IsNotExist(err) {
 		t.Error("uninstall should remove the sysctl file")

@@ -19,7 +19,7 @@ type State string
 const (
 	// StateStopped: no process, terminal until Start is called.
 	StateStopped State = "stopped"
-	// StateRunning: the sing-box process is up.
+	// StateRunning: the mihomo process is up.
 	StateRunning State = "running"
 	// StateRestarting: the process exited unexpectedly and the
 	// supervisor is in backoff before the next restart attempt.
@@ -31,7 +31,7 @@ const (
 
 // RestartPolicy bounds crash restarts: MaxRestarts supervisor
 // restarts after unexpected exits, with exponential backoff from
-// InitialBackoff capped at MaxBackoff. A crashing sing-box must
+// InitialBackoff capped at MaxBackoff. A crashing mihomo must
 // never spin without limit (a tight restart loop would burn CPU
 // and fill the log on a 512MB host).
 type RestartPolicy struct {
@@ -70,23 +70,25 @@ func DefaultRestartPolicy() RestartPolicy {
 	return RestartPolicy{MaxRestarts: 5, InitialBackoff: time.Second, MaxBackoff: 30 * time.Second}
 }
 
-// Config is one sing-box bridge instance's settings. Empty fields
+// Config is one mihomo bridge instance's settings. Empty fields
 // are filled by WithDefaults.
 type Config struct {
+	// Systemd selects production supervision instead of a local child.
+	Systemd bool
 	// Name is the instance name (normally the exit name, or
 	// "smart" for the router bridge). It is the config file stem,
-	// the log file stem and the sing-box outbound tag.
+	// the log file stem and the basis for the mihomo proxy name.
 	Name string
-	// BinaryPath is the sing-box binary. Default DefaultBinaryPath.
+	// BinaryPath is the mihomo binary. Default DefaultBinaryPath.
 	BinaryPath string
 	// ConfigPath is the bridge config JSON. Default
-	// <ConfigDir>/<name>.json (ConfigDir defaults to
+	// <ConfigDir>/<name>.yaml (ConfigDir defaults to
 	// DefaultConfigDir).
 	ConfigPath string
 	// ConfigDir is used only to derive ConfigPath when ConfigPath
 	// is empty. Default DefaultConfigDir.
 	ConfigDir string
-	// LogDir holds sing-box-<name>.log. Default DefaultLogDir.
+	// LogDir holds mihomo-<name>.log. Default DefaultLogDir.
 	LogDir string
 	// SocksPort is this instance's SOCKS5 listen port on
 	// 127.0.0.1, allocated by PortAllocator (Manager.Add). 0
@@ -108,7 +110,7 @@ type Config struct {
 	// Restart is the crash-restart policy. Default
 	// DefaultRestartPolicy().
 	Restart RestartPolicy
-	// SkipCheck skips the `sing-box check` preflight in Start.
+	// SkipCheck skips the `mihomo -t` preflight in Start.
 	// Only for emergencies / tests; ApplyConfig always checks.
 	SkipCheck bool
 	// LowMemWarnBytes, when > 0, marks a memory sample whose RSS
@@ -168,7 +170,7 @@ func (c Config) validate() error {
 		return err
 	}
 	if c.BinaryPath == "" {
-		return fmt.Errorf("instance %q: sing-box binary path is required", c.Name)
+		return fmt.Errorf("instance %q: mihomo binary path is required", c.Name)
 	}
 	if c.ConfigPath == "" {
 		return fmt.Errorf("instance %q: config path is required", c.Name)
@@ -203,7 +205,7 @@ type Status struct {
 	PeakRSS    int64
 }
 
-// Instance is one sing-box SOCKS5 bridge subprocess. It is safe for
+// Instance is one mihomo SOCKS5 bridge subprocess. It is safe for
 // concurrent use. The zero value is not usable; use NewInstance.
 type Instance struct {
 	cfg Config
@@ -421,12 +423,12 @@ func (in *Instance) LastOutput() string {
 	return tail.String()
 }
 
-// Start runs the `sing-box check` preflight (unless SkipCheck),
-// then starts `sing-box run -c <config>` with stdout/stderr
+// Start runs the `mihomo -t` preflight (unless SkipCheck),
+// then starts `mihomo -d <dir> -f <config>` with stdout/stderr
 // captured to the instance log. It returns as soon as the process
 // is started; crashes after that are the supervisor's job (see
 // State/Restarts/LastExit). A start failure returns an error that
-// includes sing-box's own output.
+// includes mihomo's own output.
 func (in *Instance) Start(ctx context.Context) error {
 	in.startMu.Lock()
 	defer in.startMu.Unlock()
@@ -437,16 +439,16 @@ func (in *Instance) Start(ctx context.Context) error {
 		return err
 	}
 	if info, err := os.Stat(in.cfg.BinaryPath); err != nil {
-		return fmt.Errorf("start sing-box %q: binary %s: %w", in.cfg.Name, in.cfg.BinaryPath, err)
+		return fmt.Errorf("start mihomo %q: binary %s: %w", in.cfg.Name, in.cfg.BinaryPath, err)
 	} else if info.IsDir() || info.Mode()&0o111 == 0 {
-		return fmt.Errorf("start sing-box %q: %s is not executable", in.cfg.Name, in.cfg.BinaryPath)
+		return fmt.Errorf("start mihomo %q: %s is not executable", in.cfg.Name, in.cfg.BinaryPath)
 	}
 	if _, err := os.Stat(in.cfg.ConfigPath); err != nil {
-		return fmt.Errorf("start sing-box %q: config %s: %w", in.cfg.Name, in.cfg.ConfigPath, err)
+		return fmt.Errorf("start mihomo %q: config %s: %w", in.cfg.Name, in.cfg.ConfigPath, err)
 	}
 	if !in.cfg.SkipCheck {
 		if err := CheckConfig(ctx, in.cfg.BinaryPath, in.cfg.ConfigPath); err != nil {
-			return fmt.Errorf("start sing-box %q: %w", in.cfg.Name, err)
+			return fmt.Errorf("start mihomo %q: %w", in.cfg.Name, err)
 		}
 	}
 
@@ -455,7 +457,7 @@ func (in *Instance) Start(ctx context.Context) error {
 	in.mu.Unlock()
 	if runningState {
 		if in.Running() {
-			return fmt.Errorf("sing-box %q is already running", in.cfg.Name)
+			return fmt.Errorf("mihomo %q is already running", in.cfg.Name)
 		}
 		// Stale: the state says running but no process answers
 		// (N2-2 — an adopted bridge ctl restarted on a new port,
@@ -469,7 +471,7 @@ func (in *Instance) Start(ctx context.Context) error {
 		owned := in.cmd != nil || in.pid != 0 || in.state == StateRestarting
 		in.mu.Unlock()
 		if owned {
-			return fmt.Errorf("sing-box %q is already running", in.cfg.Name)
+			return fmt.Errorf("mihomo %q is already running", in.cfg.Name)
 		}
 		// The on-disk config may name a new port since adoption.
 		// Re-read it, and refuse to start a second bridge when
@@ -478,7 +480,7 @@ func (in *Instance) Start(ctx context.Context) error {
 		if diskBridgePort(in.cfg.ConfigPath) > 0 {
 			in.SyncSocksPortFromDisk()
 			if addr := in.SocksAddr(); addr != "" && probeSOCKS5(addr) {
-				return fmt.Errorf("sing-box %q is already running on %s (foreign bridge)", in.cfg.Name, addr)
+				return fmt.Errorf("mihomo %q is already running on %s (foreign bridge)", in.cfg.Name, addr)
 			}
 		}
 		// Fall through: the reset block below re-initialises
@@ -505,7 +507,7 @@ func (in *Instance) Start(ctx context.Context) error {
 	in.mu.Unlock()
 
 	if err := in.openLog(); err != nil {
-		return fmt.Errorf("start sing-box %q: open log: %w", in.cfg.Name, err)
+		return fmt.Errorf("start mihomo %q: open log: %w", in.cfg.Name, err)
 	}
 	cmd, err := in.startProcessLocked()
 	if err != nil {
@@ -530,15 +532,15 @@ func (in *Instance) startProcessLocked() (*exec.Cmd, error) {
 	tail := in.tail
 	in.mu.Unlock()
 	if tail == nil {
-		return nil, fmt.Errorf("sing-box %q: log is not open", in.cfg.Name)
+		return nil, fmt.Errorf("mihomo %q: log is not open", in.cfg.Name)
 	}
-	cmd := in.cfg.command(in.cfg.BinaryPath, "run", "-c", in.cfg.ConfigPath)
+	cmd := in.cfg.command(in.cfg.BinaryPath, "-d", filepath.Dir(in.cfg.ConfigPath), "-f", in.cfg.ConfigPath)
 	cmd.Stdout = tail
 	cmd.Stderr = tail
 	// No stdin: a bridge never reads from the terminal.
 	cmd.Stdin = nil
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start sing-box %q: %w; output: %s", in.cfg.Name, err, truncateOutput(tail.String(), 2048))
+		return nil, fmt.Errorf("start mihomo %q: %w; output: %s", in.cfg.Name, err, truncateOutput(tail.String(), 2048))
 	}
 	return cmd, nil
 }
@@ -569,9 +571,9 @@ func (in *Instance) monitor(cmd *exec.Cmd, pendingErr *error) {
 			// A `run` process exiting 0 on its own is still an
 			// unexpected exit: a bridge is supposed to run
 			// until stopped.
-			in.lastExit = fmt.Errorf("sing-box exited with status 0 (unexpected)")
+			in.lastExit = fmt.Errorf("mihomo exited with status 0 (unexpected)")
 		} else {
-			in.lastExit = fmt.Errorf("sing-box exited: %w; output: %s", err, truncateOutput(in.tailStringLocked(), 2048))
+			in.lastExit = fmt.Errorf("mihomo exited: %w; output: %s", err, truncateOutput(in.tailStringLocked(), 2048))
 		}
 		// M25: a bridge that ran healthily for a whole
 		// CrashResetWindow earns its failure budget back: a
@@ -586,7 +588,7 @@ func (in *Instance) monitor(cmd *exec.Cmd, pendingErr *error) {
 		// nothing wires) — a bridge that died mid-connection
 		// left no trace of why. The line carries the wait
 		// error (exit code / signal), the PID and the failure
-		// count; the sing-box output itself is already in this
+		// count; the mihomo output itself is already in this
 		// file above it.
 		if tail := in.tail; tail != nil {
 			_, _ = tail.Write([]byte(fmt.Sprintf("[crash] bridge %q pid %d exited unexpectedly: %v (failures=%d restarts=%d)\n",
@@ -751,7 +753,7 @@ func (in *Instance) Stop() error {
 		case <-time.After(5 * time.Second):
 		}
 	}
-	return fmt.Errorf("stop sing-box %q: process did not exit after SIGKILL", in.cfg.Name)
+	return fmt.Errorf("stop mihomo %q: process did not exit after SIGKILL", in.cfg.Name)
 }
 
 // Restart is Stop followed by Start.
@@ -769,7 +771,7 @@ func (in *Instance) Wait() error {
 	done := in.done
 	in.mu.Unlock()
 	if done == nil {
-		return fmt.Errorf("sing-box %q has never been started", in.cfg.Name)
+		return fmt.Errorf("mihomo %q has never been started", in.cfg.Name)
 	}
 	<-done
 	return in.LastExit()
@@ -796,7 +798,7 @@ func (in *Instance) openLog() error {
 	return nil
 }
 
-// rotateLog shifts sing-box-<name>.log to .1 (and .1 -> .2 ...)
+// rotateLog shifts mihomo-<name>.log to .1 (and .1 -> .2 ...)
 // when it exceeds MaxLogBytes. It keeps MaxLogFiles rotations.
 func (in *Instance) rotateLog(path string) error {
 	info, err := os.Stat(path)

@@ -20,7 +20,7 @@ import (
 )
 
 // newStubBridgeManager builds a process.Manager whose instances are
-// long-lived `sleep` processes (never a real sing-box binary): the
+// long-lived `sleep` processes (never a real mihomo binary): the
 // bridge "runs" and owns a SOCKS port, but nothing listens on it, so
 // an end-to-end probe through it must report DOWN. Registration-gate
 // validation is skipped for the same reason.
@@ -29,7 +29,7 @@ func newStubBridgeManager(t *testing.T) *process.Manager {
 	dir := t.TempDir()
 	mgr := process.NewManager(process.Config{
 		BinaryPath: "/bin/sleep",
-		ConfigDir:  filepath.Join(dir, "sing-box"),
+		ConfigDir:  filepath.Join(dir, "mihomo"),
 		LogDir:     filepath.Join(dir, "log"),
 		SkipCheck:  true,
 		Command: func(name string, args ...string) *exec.Cmd {
@@ -392,17 +392,17 @@ func TestCheckExitsFormat(t *testing.T) {
 	}
 }
 
-// TestSingBoxEngineUpDown replaces the old TestDataplaneEngineUpDown
+// TestMihomoEngineUpDown replaces the old TestDataplaneEngineUpDown
 // (the temporary dataplaneEngine is gone; exit lifecycle now goes
-// through install.SingBoxEngine). It also proves --check-exits still
+// through install.MihomoEngine). It also proves --check-exits still
 // probes end to end through the instance SOCKS5 inbound: the exit's
 // endpoint is a live loopback listener, so a direct probe would say
 // UP — only a probe routed through the (SOCKS-deaf) stub bridge
 // says DOWN.
-func TestSingBoxEngineUpDown(t *testing.T) {
+func TestMihomoEngineUpDown(t *testing.T) {
 	e := newTestEnv(t)
 	dp := newStubBridgeManager(t)
-	engine := install.NewSingBoxEngine(dp, egress.NewRegistry())
+	engine := install.NewMihomoEngine(dp, egress.NewRegistry())
 	// Mirror the production wiring (deps.go): Apply loads through
 	// a fresh store over the same paths, never through the
 	// manager itself — the store calls Apply while holding its

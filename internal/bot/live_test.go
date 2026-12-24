@@ -231,8 +231,8 @@ func TestLiveOpsStatusNewArchitecture(t *testing.T) {
 			t.Fatalf("Status still lists retired %q:\n%s", retired, got)
 		}
 	}
-	// Current exit is "local" here, so no sing-box row appears.
-	if strings.Contains(got, "sing-box") {
+	// Current exit is "local" here, so no mihomo row appears.
+	if strings.Contains(got, "Mihomo") {
 		t.Fatalf("Status shows a bridge row for local:\n%s", got)
 	}
 }

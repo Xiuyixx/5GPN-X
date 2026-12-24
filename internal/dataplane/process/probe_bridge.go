@@ -57,6 +57,7 @@ func (m *Manager) ProbeBridge(ctx context.Context, name string, mapped outbounds
 		return "", nil, err
 	}
 	cfg := m.base
+	cfg.Systemd = false
 	cfg.ConfigDir = dir
 	cfg.ConfigPath = ""
 	cfg.LogDir = dir

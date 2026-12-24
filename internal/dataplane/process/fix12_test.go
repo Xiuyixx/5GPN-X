@@ -44,19 +44,19 @@ func startFakeSOCKS5(t *testing.T) int {
 func writeBridgeConfig(t *testing.T, dir, name string, port int) {
 	t.Helper()
 	data, err := json.Marshal(map[string]any{
-		"inbounds": []map[string]any{{"listen_port": port}},
+		"socks-port": port,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, name+".json"), data, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name+".yaml"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestFix12BridgeLive(t *testing.T) {
 	m, dir := testManager(t)
-	cfgDir := filepath.Join(dir, "sing-box")
+	cfgDir := filepath.Join(dir, "mihomo")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +88,8 @@ func TestFix12BridgeLive(t *testing.T) {
 		t.Fatalf("dead bridge: live=%v known=%v, want false,true", live, known)
 	}
 
-	// A config file that is not a bridge config (no inbounds
-	// port): not live, known.
-	if err := os.WriteFile(filepath.Join(cfgDir, "node3.json"), []byte(`{"log":{}}`), 0o600); err != nil {
+	// A config file that is not a bridge config (no socks-port): not live, known.
+	if err := os.WriteFile(filepath.Join(cfgDir, "node3.yaml"), []byte(`{"log-level":"info"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if live, known := m.BridgeLive("node3"); live || !known {

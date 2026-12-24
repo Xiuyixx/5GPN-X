@@ -14,6 +14,7 @@ import (
 
 	"github.com/Xiuyixx/5GPN-X/internal/apps"
 	"github.com/Xiuyixx/5GPN-X/internal/config"
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/version"
 )
@@ -31,7 +32,7 @@ type Screen struct {
 // retired mosdns, sniproxy, wa-shim and quic-proxy units. Those four
 // are gone: DNS, SNI/QUIC ingress and the WhatsApp hint handling all
 // live inside 5gpn-go.service now, and each exit's traffic goes
-// through one 5gpn-singbox@<exit>.service bridge instance. The
+// through one 5gpn-mihomo@<exit>.service bridge instance. The
 // verbatim port of the Python lists therefore ends here; the lists
 // below are built for the new architecture instead.
 //
@@ -42,20 +43,18 @@ type Screen struct {
 //     (:8111; the socket unit is 5gpn-ios-profile.socket).
 //   - 5gpn-tgbot — this Bot itself.
 //
-// Dynamic units: one 5gpn-singbox@<exit>.service per exit with a
-// bridge. Instance names are never hard-coded: SingBoxServiceName
+// Dynamic units: one 5gpn-mihomo@<exit>.service per exit with a
+// bridge. Instance names are never hard-coded: MihomoServiceName
 // derives the unit name from the exit name, using the same naming
-// rule as install.SingBoxUnitName (mirrored here so internal/bot
+// rule as install.MihomoUnitName (mirrored here so internal/bot
 // does not import internal/install). "local" has no
 // bridge (direct egress); every named exit does. There is no
 // "smart" router bridge anymore: the single policy engine lives in
-// the gateway, not in sing-box.
+// the gateway, not in mihomo.
 //
 // Display split (all three derive from the same enumeration):
-//   - Status card: the gateway, the *current* exit's bridge only
-//     (StatusItems) — every other bridge is stopped by design when
-//     it is not current, so listing all of them would report ❌ for
-//     healthy, merely inactive bridges.
+//   - Status card: the gateway, the current exit's bridge (if any),
+//     the iOS socket and the Bot. Other rule exits may be active too.
 //   - Restart: the gateway, the current exit's bridge and the iOS
 //     socket (RestartServiceUnits). The Bot never restarts itself
 //     (no 5gpn-tgbot here), for the same reason tgbot.py kept it out
@@ -73,32 +72,23 @@ const (
 	IOSProfileSocket = "5gpn-ios-profile.socket"
 )
 
-// SingBoxServiceName returns the instantiated bridge unit for one
-// exit — the same rule as install.SingBoxUnitName.
-func SingBoxServiceName(exit string) string {
-	return "5gpn-singbox@" + exit + ".service"
+// MihomoServiceName returns the instantiated bridge unit for one
+// exit — the same rule as install.MihomoUnitName.
+func MihomoServiceName(exit string) string {
+	return "5gpn-mihomo@" + process.InstanceID(exit) + ".service"
 }
 
-// IsBridgeExit reports whether an exit has a sing-box bridge
+// IsBridgeExit reports whether an exit has a mihomo bridge
 // instance: every named exit does; "local" (direct egress) does not.
 func IsBridgeExit(name string) bool { return name != "" && name != "local" }
 
-// StatusItems is the status-card service list: the gateway, the iOS
-// profile socket and the Bot itself.
-//
-// NOTE (1.3.0): bridges are child processes of 5gpn-go (dataplane
-// process manager), NOT 5gpn-singbox@<exit>.service units. The
-// systemd template exists but 5gpn-go spawns the bridge itself, so
-// the unit is always inactive and listing it here reports a false
-// ❌. Bridge health is shown by the exit-health probe instead (see
-// LiveOps exit health), which checks the live data path. Do NOT add
-// SingBoxServiceName here.
+// StatusItems includes the independent systemd bridge for a named exit.
 func StatusItems(current string) [][2]string {
-	return [][2]string{
-		{GatewayService, "5gpn-go"},
-		{IOSProfileSocket, "iOS 描述文件"},
-		{TgBotService, "Telegram Bot"},
+	items := [][2]string{{GatewayService, "5gpn-go"}}
+	if IsBridgeExit(current) {
+		items = append(items, [2]string{MihomoServiceName(current), "Mihomo"})
 	}
+	return append(items, [2]string{IOSProfileSocket, "iOS 描述文件"}, [2]string{TgBotService, "Telegram Bot"})
 }
 
 // RestartServiceUnits is the restart list for the current exit: the
@@ -107,7 +97,7 @@ func StatusItems(current string) [][2]string {
 func RestartServiceUnits(current string) []string {
 	units := []string{GatewayService}
 	if IsBridgeExit(current) {
-		units = append(units, SingBoxServiceName(current))
+		units = append(units, MihomoServiceName(current))
 	}
 	return append(units, IOSProfileSocket)
 }

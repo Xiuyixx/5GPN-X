@@ -1280,6 +1280,19 @@ func (s *ExitStore) RenameExit(ctx context.Context, oldName, newName string) err
 			return fail(fmt.Errorf("renamed exit but failed to activate %q; previous exit restored: %w", newName, err))
 		}
 	}
+	// A managed node has its own unit even when it is not the current exit.
+	if mover, ok := s.engine.(interface {
+		RenameNode(context.Context, string, *egress.Exit) error
+	}); ok {
+		exit, err := s.loadExitLocked(newName)
+		if err != nil {
+			return fail(err)
+		}
+		if err := mover.RenameNode(ctx, oldName, exit); err != nil {
+			return fail(err)
+		}
+	}
+
 	return nil
 }
 

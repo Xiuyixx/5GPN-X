@@ -3,6 +3,8 @@ package install
 import (
 	"strings"
 	"testing"
+
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 )
 
 func envLookup(m map[string]string) func(string) (string, bool) {
@@ -144,5 +146,11 @@ func TestFromEnvIgnoresRetiredMihomoVars(t *testing.T) {
 	})
 	if err := env.Validate(); err != nil {
 		t.Errorf("Validate() = %v", err)
+	}
+}
+
+func TestMihomoVersionLock(t *testing.T) {
+	if MihomoVersion != process.MihomoVersion {
+		t.Fatalf("Mihomo version mismatch: installer %q, process %q", MihomoVersion, process.MihomoVersion)
 	}
 }

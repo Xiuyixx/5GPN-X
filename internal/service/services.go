@@ -66,13 +66,13 @@ func Replacements() []Replacement {
 		},
 		{
 			Old:   "mihomo / 5gpn-mihomo@.service (incl. smart instance)",
-			New:   "5gpn-singbox@.service",
+			New:   "5gpn-mihomo@.service",
 			Owner: "M13 internal/dataplane (NOT this package)",
-			Note:  "mihomo is not downloaded, run or configured by this package; the data plane is sing-box (plan §3, scheme A). This package must not manage sing-box/mihomo processes.",
+			Note:  "Mihomo now runs in independent per-node units installed by internal/install.",
 		},
 		{
 			Old:   "5gpn-exit.service",
-			New:   "5gpn-singbox@.service lifecycle (exit switching)",
+			New:   "5gpn-mihomo@.service lifecycle (exit switching)",
 			Owner: "M13 internal/dataplane",
 			Note:  "Exit switching moves with the data plane; not managed here.",
 		},
@@ -118,7 +118,6 @@ func RemovedUnits() []string {
 		"sniproxy.service",
 		"wa-shim.service",
 		"5gpn-ios-profile.service",
-		"5gpn-mihomo@.service",
 		"5gpn-exit.service",
 	}
 }

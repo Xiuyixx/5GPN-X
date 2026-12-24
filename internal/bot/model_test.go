@@ -126,19 +126,17 @@ func TestExitsMenuGolden(t *testing.T) {
 	})
 }
 
-// TestStatusItemsGolden: the status card shows the gateway, the iOS
-// socket and the Bot. Bridges are child processes of 5gpn-go in
-// 1.3.0 (not 5gpn-singbox@<exit>.service units), so no bridge row
-// is listed — bridge health is shown by the exit-health probe.
-// (Updated: the old golden listed the bridge unit, which is always
-// inactive under the child-process design and reported a false ❌.)
 func TestStatusItemsGolden(t *testing.T) {
-	want := [][2]string{
+	base := [][2]string{
 		{"5gpn-go.service", "5gpn-go"},
 		{"5gpn-ios-profile.socket", "iOS 描述文件"},
 		{"5gpn-tgbot.service", "Telegram Bot"},
 	}
 	for _, current := range []string{"us", "local"} {
+		want := base
+		if current == "us" {
+			want = append([][2]string{base[0], {"5gpn-mihomo@us.service", "Mihomo"}}, base[1:]...)
+		}
 		got := StatusItems(current)
 		if len(got) != len(want) {
 			t.Fatalf("StatusItems(%q) = %v, want %v", current, got, want)
@@ -154,7 +152,7 @@ func TestStatusItemsGolden(t *testing.T) {
 // TestRestartServiceUnitsGolden (M14 D26): gateway + current bridge +
 // iOS socket; the Bot never restarts itself.
 func TestRestartServiceUnitsGolden(t *testing.T) {
-	want := []string{"5gpn-go.service", "5gpn-singbox@us.service", "5gpn-ios-profile.socket"}
+	want := []string{"5gpn-go.service", "5gpn-mihomo@us.service", "5gpn-ios-profile.socket"}
 	if got := RestartServiceUnits("us"); len(got) != len(want) {
 		t.Fatalf("RestartServiceUnits(us) = %v, want %v", got, want)
 	} else {

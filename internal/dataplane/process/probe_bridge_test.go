@@ -58,8 +58,15 @@ func TestProbeBridgePreservesGateway(t *testing.T) {
 		t.Fatal("adopted mismatched gateway", err)
 	}
 	check()
+	bot.base.Systemd = true
 	var path string
-	bot.WithValidator(func(ctx context.Context, i *Instance) error { path = i.ConfigPath(); return nil })
+	bot.WithValidator(func(ctx context.Context, i *Instance) error {
+		if i.cfg.Systemd {
+			return errors.New("temporary probe must not use systemd")
+		}
+		path = i.ConfigPath()
+		return nil
+	})
 	addr, cleanup, err := bot.ProbeBridge(ctx, "jp", other)
 	if err != nil {
 		t.Fatal(err)

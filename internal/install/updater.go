@@ -55,8 +55,8 @@ import (
 // notifies exactly once — the operator never has to notice the
 // failure themselves, and never gets the same failure twice.
 //
-// The backend never touches the configuration: only the two
-// binaries move. Backups live in BackupDir as
+// The backend reads but never changes node configurations. Gateway
+// backups live in BackupDir as
 // 5gpn-go.<version> / 5gpn-ctl.<version> (version without the
 // leading v); Versions lists them newest first.
 type UpdaterConfig struct {
@@ -70,6 +70,8 @@ type UpdaterConfig struct {
 	CurrentVersion string
 	// BinDir holds 5gpn-go and 5gpn-ctl. Default /opt/5gpn/bin.
 	BinDir string
+	// MihomoConfigDir defaults to ../etc/mihomo relative to BinDir.
+	MihomoConfigDir string
 	// BackupDir holds the per-version binary backups. Default
 	// /var/backups/5gpn.
 	BackupDir string
@@ -132,6 +134,9 @@ func NewUpdater(cfg UpdaterConfig) *Updater {
 	}
 	if cfg.BinDir == "" {
 		cfg.BinDir = "/opt/5gpn/bin"
+	}
+	if cfg.MihomoConfigDir == "" {
+		cfg.MihomoConfigDir = filepath.Join(filepath.Dir(cfg.BinDir), "etc", "mihomo")
 	}
 	if cfg.BackupDir == "" {
 		cfg.BackupDir = "/var/backups/5gpn"
@@ -241,21 +246,7 @@ const downloadAttempts = 3
 // downloadBackoff is the pause between download attempts.
 const downloadBackoff = 2 * time.Second
 
-// singBoxRepo is the upstream sing-box repository whose latest
-// release the Bot's self-update auto-upgrades to on every update
-// click (1.2.17; user decision 2026-12-05). Fresh installs keep
-// the pinned version (process.Version) — only updates auto-upgrade.
-const singBoxRepo = "SagerNet/sing-box"
-
-// singBoxDownloadTimeout bounds one sing-box tarball download.
-// The tarball is ~30 MB; on the server's slow uplink (~34 KB/s)
-// that takes ~15 minutes, so the 10-minute asset timeout would
-// cut it off. 30 minutes covers the worst case with headroom.
-// The download is a single attempt (no retries): each attempt
-// restarts from zero, so retrying a timed-out 30 MB download
-// would only burn more time. A failure is fail-soft — the
-// 5GPN-X update still succeeds and the next update retries.
-const singBoxDownloadTimeout = 30 * time.Minute
+const mihomoRepo = "MetaCubeX/mihomo"
 
 func (u *Updater) systemctl() service.Systemctl {
 	if u.cfg.Systemctl != nil {
@@ -310,16 +301,21 @@ type githubRelease struct {
 	Assets  []struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
+		Digest             string `json:"digest"`
 	} `json:"assets"`
 }
 
 func (u *Updater) fetchRelease(ctx context.Context, tag string) (*githubRelease, error) {
+	return u.fetchRepoRelease(ctx, u.cfg.Repo, tag)
+}
+
+func (u *Updater) fetchRepoRelease(ctx context.Context, repo, tag string) (*githubRelease, error) {
 	if tag != "" && !releaseTagRe.MatchString(tag) {
 		return nil, fmt.Errorf("invalid release tag %q (want vX.Y.Z)", tag)
 	}
-	url := u.cfg.APIBase + "/repos/" + u.cfg.Repo + "/releases/latest"
+	url := u.cfg.APIBase + "/repos/" + repo + "/releases/latest"
 	if tag != "" {
-		url = u.cfg.APIBase + "/repos/" + u.cfg.Repo + "/releases/tags/" + tag
+		url = u.cfg.APIBase + "/repos/" + repo + "/releases/tags/" + tag
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -345,123 +341,215 @@ func (u *Updater) fetchRelease(ctx context.Context, tag string) (*githubRelease,
 	return &rel, nil
 }
 
-// fetchSingBoxLatest asks GitHub for the latest sing-box release
-// and returns its version (without the leading "v") and the
-// browser download URL of the tarball for this host's arch. The
-// URL comes from the release's own asset list, so a test server
-// can serve the tarball from anywhere.
-func (u *Updater) fetchSingBoxLatest(ctx context.Context) (string, string, error) {
-	url := u.cfg.APIBase + "/repos/" + singBoxRepo + "/releases/latest"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+type mihomoRelease struct{ version, url, digest string }
+
+func selectMihomoRelease(rel *githubRelease, arch string) (mihomoRelease, error) {
+	ver, ok := strings.CutPrefix(rel.TagName, "v")
+	cmp, err := compareVersions(ver, process.MihomoVersion)
+	if !ok || !releaseTagRe.MatchString(rel.TagName) || err != nil || cmp < 0 {
+		return mihomoRelease{}, fmt.Errorf("unsupported mihomo release %q (minimum v%s)", rel.TagName, process.MihomoVersion)
+	}
+	spec, err := process.SpecFor(arch)
 	if err != nil {
-		return "", "", err
+		return mihomoRelease{}, err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "5gpn-x-updater")
-	resp, err := u.httpClient().Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("GitHub sing-box releases API: %s", resp.Status)
-	}
-	var rel githubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return "", "", err
-	}
-	ver := strings.TrimPrefix(rel.TagName, "v")
-	if _, err := parseVersion(ver); err != nil {
-		return "", "", fmt.Errorf("sing-box latest tag %q is not a version: %w", rel.TagName, err)
-	}
-	want := "sing-box-" + ver + "-linux-" + runtime.GOARCH + ".tar.gz"
+	url := strings.ReplaceAll(spec.URL, "v"+process.MihomoVersion, rel.TagName)
 	for _, a := range rel.Assets {
-		if a.Name == want {
-			return ver, a.BrowserDownloadURL, nil
+		if a.Name != filepath.Base(url) {
+			continue
+		}
+		digest, ok := strings.CutPrefix(a.Digest, "sha256:")
+		sum, err := hex.DecodeString(digest)
+		if a.BrowserDownloadURL != url || !ok || err != nil || len(sum) != sha256.Size {
+			return mihomoRelease{}, fmt.Errorf("invalid mihomo asset URL or SHA256 digest for %s", a.Name)
+		}
+		return mihomoRelease{ver, url, a.Digest}, nil
+	}
+	return mihomoRelease{}, fmt.Errorf("mihomo %s has no %s asset", rel.TagName, filepath.Base(url))
+}
+
+type mihomoNode struct{ unit, addr string }
+
+// The managed .yaml files are generated in the JSON subset of YAML. Snapshot
+// only active instances, after downloading, so rollback uses the same set.
+func (u *Updater) activeMihomoNodes(ctx context.Context) ([]mihomoNode, error) {
+	entries, err := os.ReadDir(u.cfg.MihomoConfigDir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var nodes []mihomoNode
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".yaml")
+		name, valid := process.InstanceName(name)
+		if !ok || entry.IsDir() || !valid {
+			continue
+		}
+		unit := MihomoUnitName(name)
+		if !service.IsActive(ctx, u.systemctl(), unit) {
+			continue
+		}
+		data, err := os.ReadFile(process.ConfigPathFor(u.cfg.MihomoConfigDir, name))
+		if err != nil {
+			return nil, err
+		}
+		var conf struct {
+			Port uint16 `json:"socks-port"`
+		}
+		if json.Unmarshal(data, &conf) != nil || conf.Port == 0 {
+			return nil, fmt.Errorf("invalid socks-port for %s", unit)
+		}
+		nodes = append(nodes, mihomoNode{unit, fmt.Sprintf("127.0.0.1:%d", conf.Port)})
+	}
+	return nodes, ctx.Err()
+}
+
+func mihomoGreeting(ctx context.Context, addr string) bool {
+	d := net.Dialer{Timeout: 500 * time.Millisecond}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	if conn.SetDeadline(deadline) != nil {
+		return false
+	}
+	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+		return false
+	}
+	var reply [2]byte
+	_, err = io.ReadFull(conn, reply[:])
+	return err == nil && reply == [2]byte{5, 0}
+}
+
+func (u *Updater) restartMihomoNode(ctx context.Context, n mihomoNode) error {
+	ctx, cancel := context.WithTimeout(ctx, u.cfg.HealthTimeout)
+	defer cancel()
+	ctl := u.systemctl()
+	if err := ctl.Restart(ctx, n.unit); err != nil {
+		return fmt.Errorf("restart %s: %w", n.unit, err)
+	}
+	for {
+		if mihomoGreeting(ctx, n.addr) && service.IsActive(ctx, ctl, n.unit) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s not active or SOCKS5 handshake failed at %s: %w", n.unit, n.addr, ctx.Err())
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return "", "", fmt.Errorf("sing-box release %s has no %s asset", rel.TagName, want)
 }
 
-// singBoxResult is the outcome of one sing-box auto-upgrade
-// attempt. Upgraded is false when the installed version is
-// already the latest, or when the upgrade failed (fail-soft).
-// Backup is the pre-upgrade binary's backup path, "" when
-// nothing was swapped — Apply restores it if the post-update
-// health check fails. Note is the one-line summary for the
-// update message; the full error goes to the log, not the note.
-type singBoxResult struct {
-	upgraded bool
-	version  string // installed version after the attempt ("" if none)
-	note     string
-	backup   string
+type mihomoChange struct {
+	note, backup string
+	nodes        []mihomoNode
+	changed      bool
 }
 
-func singBoxDisplayVersion(v string) string {
-	if v == "" {
-		return "未安装"
+// Before the atomic rename, failures leave the live kernel untouched and
+// need not block an independent gateway release. After it, any failed node
+// check must roll back the entire transaction.
+func (u *Updater) upgradeMihomo(ctx context.Context) (mihomoChange, error) {
+	dest := filepath.Join(u.cfg.BinDir, "mihomo")
+	var change mihomoChange
+	var current string
+	if _, err := os.Lstat(dest); err == nil {
+		current, err = process.InstalledVersion(ctx, dest)
+		if err != nil {
+			return change, err
+		}
+	} else if !os.IsNotExist(err) {
+		return change, err
 	}
-	return v
-}
-
-// singBoxDownloader downloads a sing-box tarball in a single
-// attempt with the long sing-box timeout. It adapts downloadTo
-// to the process.Downloader shape (ctx, url, dest).
-func (u *Updater) singBoxDownloader() process.Downloader {
+	updatectx.Report(ctx, "正在检查 mihomo 版本")
+	rel, err := u.fetchRepoRelease(ctx, mihomoRepo, "")
+	if err != nil {
+		return change, err
+	}
+	latest, err := selectMihomoRelease(rel, runtime.GOARCH)
+	if err != nil {
+		return change, err
+	}
+	if current != "" {
+		cmp, err := compareVersions(latest.version, current)
+		if err != nil {
+			return change, err
+		}
+		if cmp <= 0 {
+			change.note = "mihomo 已是最新 " + current
+			return change, nil
+		}
+	}
+	updatectx.Report(ctx, "正在下载并校验 mihomo")
+	dir, err := os.MkdirTemp(u.cfg.BinDir, ".mihomo-update-*")
+	if err != nil {
+		return change, err
+	}
+	defer os.RemoveAll(dir)
+	staged := filepath.Join(dir, "mihomo")
 	client := *u.httpClient()
-	client.Timeout = singBoxDownloadTimeout
-	return func(ctx context.Context, url, dest string) error {
+	client.Timeout = 30 * time.Minute
+	download := func(ctx context.Context, url, dest string) error {
 		err, _ := downloadTo(ctx, url, dest, &client)
 		return err
 	}
+	if err := process.InstallVersionVerified(ctx, latest.version, runtime.GOARCH, staged, download, latest.url, latest.digest); err != nil {
+		return change, err
+	}
+	if current != "" {
+		change.backup = u.backupPath("mihomo", current)
+		if err := u.backupBinary(dest, change.backup); err != nil {
+			return change, err
+		}
+	}
+	change.nodes, err = u.activeMihomoNodes(ctx)
+	if err != nil {
+		return change, err
+	}
+	if current == "" && len(change.nodes) > 0 {
+		return change, fmt.Errorf("no rollback binary for active mihomo nodes")
+	}
+	if err := ctx.Err(); err != nil {
+		return change, err
+	}
+	if err := rename(staged, dest); err != nil {
+		return change, err
+	}
+	change.changed = true
+	for _, node := range change.nodes {
+		if err := u.restartMihomoNode(ctx, node); err != nil {
+			return change, err
+		}
+	}
+	change.note = "mihomo 已升到 " + latest.version
+	return change, nil
 }
 
-// upgradeSingBox upgrades the sing-box binary to the latest
-// upstream release, if one is newer than the installed binary.
-// It never fails the update: any failure is logged and reported
-// in the result, and the caller proceeds with the installed
-// sing-box. The swap happens before the gateway restart, so the
-// restarted gateway's bridges run the new binary.
-func (u *Updater) upgradeSingBox(ctx context.Context) singBoxResult {
-	dest := filepath.Join(u.cfg.BinDir, "sing-box")
-	current, err := process.InstalledVersion(ctx, dest)
-	if err != nil {
-		// No readable binary (missing or broken): install the
-		// latest from scratch instead of skipping.
-		log.Printf("update: sing-box version check failed (%v); installing latest", err)
-		current = ""
+func (u *Updater) restoreMihomo(ctx context.Context, change mihomoChange) error {
+	if !change.changed {
+		return nil
 	}
-	latest, tarballURL, err := u.fetchSingBoxLatest(ctx)
-	if err != nil {
-		log.Printf("update: sing-box latest check failed: %v", err)
-		return singBoxResult{version: current, note: "sing-box 仍为 " + singBoxDisplayVersion(current) + "（最新版查询失败）"}
+	dest := filepath.Join(u.cfg.BinDir, "mihomo")
+	if change.backup == "" {
+		return os.Remove(dest)
 	}
-	if current != "" {
-		cmp, err := compareVersions(latest, current)
-		if err != nil {
-			log.Printf("update: sing-box version compare failed (%s vs %s): %v", latest, current, err)
-			return singBoxResult{version: current, note: "sing-box 仍为 " + current + "（版本比较失败）"}
-		}
-		if cmp <= 0 {
-			return singBoxResult{version: current, note: "sing-box 已是最新 " + current}
+	if err := u.restoreOne(change.backup, dest); err != nil {
+		return fmt.Errorf("restore mihomo: %w", err)
+	}
+	var errs []error
+	for _, node := range change.nodes {
+		if err := u.restartMihomoNode(ctx, node); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	// Back up the running binary first: if the post-update health
-	// check fails, Apply restores it along with the 5GPN-X pair.
-	var backup string
-	if current != "" {
-		backup = u.backupPath("sing-box", current)
-		if err := u.backupBinary(dest, backup); err != nil {
-			log.Printf("update: sing-box backup failed: %v", err)
-			return singBoxResult{version: current, note: "sing-box 仍为 " + current + "（备份失败）", backup: backup}
-		}
-	}
-	updatectx.Report(ctx, "正在下载并安装 sing-box")
-	if err := process.InstallVersion(ctx, latest, runtime.GOARCH, dest, u.singBoxDownloader(), tarballURL); err != nil {
-		log.Printf("update: sing-box auto-upgrade to %s failed: %v", latest, err)
-		return singBoxResult{version: current, note: "sing-box 仍为 " + singBoxDisplayVersion(current) + "（自动升级失败）", backup: backup}
-	}
-	return singBoxResult{upgraded: true, version: latest, note: "sing-box 已升到 " + latest, backup: backup}
+	return errors.Join(errs...)
 }
 
 // compareVersions compares two "v1.2.3" / "1.2.3" versions
@@ -581,7 +669,7 @@ func (u *Updater) downloadOnce(ctx context.Context, url, dir, name string) (stri
 // retrying. A 4xx response, an oversize body, a local file error,
 // or a cancelled context is not retryable. Shared by downloadOnce
 // (the 5GPN-X asset path, 10-minute client, retried) and the
-// sing-box auto-upgrade (single attempt, 30-minute client).
+// mihomo auto-upgrade (single attempt, 30-minute client).
 func downloadTo(ctx context.Context, url, dest string, client *http.Client) (error, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -608,7 +696,7 @@ func downloadTo(ctx context.Context, url, dest string, client *http.Client) (err
 	}
 	// Cap the download: a response larger than maxDownloadBytes
 	// aborts instead of filling the disk (the release tarball is
-	// ~8 MB, the sing-box tarball ~30 MB; the checksums file is a
+	// ~8 MB, the mihomo gzip ~23 MB; the checksums file is a
 	// few hundred bytes).
 	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if err != nil {
@@ -1120,24 +1208,21 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	if err := u.swapBinaries(newFiles, fromVer, rel.TagName); err != nil {
 		return "", fmt.Errorf("install %s: %w", rel.TagName, err)
 	}
-	// Auto-upgrade sing-box to the latest release before the
-	// gateway restarts, so the restarted bridges run the new
-	// binary. Fail-soft: a failed upgrade never fails the
-	// 5GPN-X update; the outcome is reported in the message.
-	updatectx.Report(ctx, "正在检查 sing-box 版本")
-	sb := u.upgradeSingBox(ctx)
-	if sb.upgraded {
-		log.Printf("update: sing-box auto-upgraded to %s", sb.version)
-	} else {
-		log.Printf("update: sing-box not upgraded: %s", sb.note)
+	mh, updateErr := u.upgradeMihomo(ctx)
+	if updateErr != nil && !mh.changed {
+		log.Printf("update: mihomo not upgraded: %v", updateErr)
+		mh.note = "mihomo 未更新（检查或安装失败）"
+		updateErr = nil
 	}
 	notifyOnce := func(msg string) {
 		if u.cfg.Notify != nil {
 			u.cfg.Notify(msg)
 		}
 	}
-	updatectx.Report(ctx, "正在重启网关并检查健康状态")
-	updateErr := u.restartAndCheck(ctx)
+	if updateErr == nil {
+		updatectx.Report(ctx, "正在重启网关并检查健康状态")
+		updateErr = u.restartAndCheck(ctx)
+	}
 	if updateErr == nil {
 		// The gateway is up, but is it the new version? A
 		// health check alone cannot catch a mislabelled tag or
@@ -1148,19 +1233,19 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	if updateErr != nil {
 		// The new binaries did not come up healthy, or did not
 		// report the target version: roll back to the backed-up
-		// binaries and restart again. A swapped sing-box is
-		// restored too, so a bad sing-box cannot strand the
-		// rolled-back gateway on a binary it never ran.
+		// binaries and restart each affected service even if another fails.
 		updatectx.Report(ctx, "更新检查失败，正在回退到原版本")
-		rbErr := u.restoreBinaries(fromVer)
-		if sb.upgraded && sb.backup != "" {
-			if rErr := u.restoreOne(sb.backup, filepath.Join(u.cfg.BinDir, "sing-box")); rErr != nil {
-				rbErr = errors.Join(rbErr, fmt.Errorf("restore sing-box: %w", rErr))
-			}
-		}
+		rollbackCtx := context.WithoutCancel(ctx)
+		appErr := u.restoreBinaries(fromVer)
+		rbErr := errors.Join(appErr, u.restoreMihomo(rollbackCtx, mh))
 		var reErr error
-		if rbErr == nil {
-			reErr = u.restartAndCheck(ctx)
+		if appErr == nil {
+			gatewayCtx, cancel := context.WithTimeout(rollbackCtx, u.cfg.HealthTimeout)
+			defer cancel()
+			reErr = u.restartAndCheck(gatewayCtx)
+			if rbErr != nil {
+				rbErr = errors.Join(rbErr, reErr)
+			}
 		}
 		msg := fmt.Sprintf("自更新到 %s 失败（%v），已回退到 %s", rel.TagName, updateErr, fromVer)
 		if rbErr != nil {
@@ -1197,66 +1282,36 @@ func (u *Updater) Apply(ctx context.Context, tag string) (string, error) {
 	if recovered {
 		msg += "（已恢复上次未完成的更新）"
 	}
-	msg += "，" + sb.note
+	msg += "，" + mh.note
 	return msg, nil
 }
 
-// UpgradeSingBox upgrades only the sing-box binary to the latest
-// upstream release, for when 5GPN-X itself is already current.
-// sing-box ships on its own cadence: before this, the auto-upgrade
-// ran only inside Apply, so a sing-box release with no matching
-// 5GPN-X release could never be installed from the Bot — tapping
-// 检查更新 just said 已是最新版本. The upgrade takes the same update
-// lock as Apply, swaps the binary (backing the old one up first),
-// restarts the gateway so the bridges run the new binary, and
-// health-checks; a failed check restores the old sing-box and
-// restarts again. The Bot binary does not change, so the Bot is
-// not restarted and no update-notify marker is written. A check
-// that finds sing-box already latest (or cannot reach GitHub)
-// changes nothing and restarts nothing.
-func (u *Updater) UpgradeSingBox(ctx context.Context) (string, error) {
+// UpgradeMihomo changes only the kernel and its originally active units.
+func (u *Updater) UpgradeMihomo(ctx context.Context) (string, error) {
 	release, err := acquireUpdateLock(u.lockPath())
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	// A previous Apply killed mid-swap leaves a journal and a
-	// half-swapped pair; restore it before touching binaries.
 	if _, err := u.recoverSwapJournal(ctx); err != nil {
 		return "", fmt.Errorf("recovering incomplete swap: %w", err)
 	}
-	sb := u.upgradeSingBox(ctx)
-	if !sb.upgraded {
-		// Already latest, or the upgrade failed soft: nothing
-		// was swapped, so nothing restarts.
-		log.Printf("update: sing-box not upgraded: %s", sb.note)
-		return sb.note, nil
+	mh, err := u.upgradeMihomo(ctx)
+	if err == nil {
+		return mh.note, nil
 	}
-	log.Printf("update: sing-box auto-upgraded to %s", sb.version)
-	if err := u.restartAndCheck(ctx); err != nil {
-		// The new sing-box did not come up healthy: restore the
-		// backed-up binary and restart again, so a bad sing-box
-		// cannot strand the gateway.
-		var rbErr error
-		if sb.backup != "" {
-			rbErr = u.restoreOne(sb.backup, filepath.Join(u.cfg.BinDir, "sing-box"))
-		}
-		var reErr error
-		if rbErr == nil {
-			reErr = u.restartAndCheck(ctx)
-		}
-		msg := fmt.Sprintf("sing-box 升到 %s 后健康检查失败（%v），已回退旧版", sb.version, err)
-		if rbErr != nil {
-			msg = fmt.Sprintf("sing-box 升到 %s 后健康检查失败（%v），回退也失败（%v），请手动处理", sb.version, err, rbErr)
-		} else if reErr != nil {
-			msg = fmt.Sprintf("sing-box 升到 %s 后健康检查失败（%v），已回退旧版，但重启后健康检查仍失败（%v），请手动处理", sb.version, err, reErr)
-		}
-		if u.cfg.Notify != nil {
-			u.cfg.Notify(msg)
-		}
-		return msg, fmt.Errorf("sing-box upgrade to %s failed; %s", sb.version, strings.ToLower(msg))
+	if !mh.changed {
+		return "mihomo 未更新", fmt.Errorf("mihomo upgrade: %w", err)
 	}
-	return sb.note, nil
+	msg := fmt.Sprintf("mihomo 升级失败（%v），已回退旧版", err)
+	if rbErr := u.restoreMihomo(context.WithoutCancel(ctx), mh); rbErr != nil {
+		msg = fmt.Sprintf("mihomo 升级失败（%v），回退也失败（%v），请手动处理", err, rbErr)
+		err = errors.Join(err, rbErr)
+	}
+	if u.cfg.Notify != nil {
+		u.cfg.Notify(msg)
+	}
+	return msg, fmt.Errorf("%s: %w", msg, err)
 }
 
 // pruneBackups removes backup pairs for all but the newest keep

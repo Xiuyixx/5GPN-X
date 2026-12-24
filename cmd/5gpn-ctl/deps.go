@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/Xiuyixx/5GPN-X/internal/cert"
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
@@ -51,14 +52,19 @@ func NewProductionCLI() (*CLI, error) {
 		WithVersionFunc(func(ctx context.Context) (string, error) { return "5gpn-go " + version.Version, nil })
 	certMgr := cert.New(cert.Config{Email: os.Getenv("EMAIL")})
 
-	// Data plane (route (ii)): one sing-box SOCKS5 bridge per exit.
+	// Data plane (route (ii)): one mihomo SOCKS5 bridge per exit.
 	// A missing binary only fails operations that start an instance;
 	// listing/checking file state still works.
-	dpMgr := process.NewManager(process.Config{})
+	dpCfg := process.Config{Systemd: true}
+	if configPath != "/opt/5gpn/etc/5gpn-go.json" {
+		dpCfg.ConfigDir = filepath.Join(filepath.Dir(configPath), "mihomo")
+		dpCfg.BinaryPath = filepath.Join(filepath.Dir(configPath), "..", "bin", "mihomo")
+	}
+	dpMgr := process.NewManager(dpCfg)
 	_ = dpMgr.ResyncPorts() // best effort: never fail CLI startup
 
 	// The bridge engine owns exit lifecycle and the bridge-backed
-	// prober (M12 wiring): Up/Down go through SingBoxEngine, and
+	// prober (M12 wiring): Up/Down go through MihomoEngine, and
 	// --check-exits probes through the registered bridges via the
 	// engine's BridgeProber (falling back to the direct endpoint
 	// probe for exits with no bridge). The registry keeps the
@@ -66,7 +72,7 @@ func NewProductionCLI() (*CLI, error) {
 	// dials through it, but the engine needs one to own.
 	registry := egress.NewRegistry()
 	_ = registry.Register(egress.Direct, egress.NewDirectDialer())
-	engine := install.NewSingBoxEngine(dpMgr, registry)
+	engine := install.NewMihomoEngine(dpMgr, registry)
 
 	// The installer backend (M12 wiring): no-argument install and
 	// --upgrade run internal/install. FromEnv only fails on a
@@ -94,7 +100,7 @@ func NewProductionCLI() (*CLI, error) {
 		}
 		// Wire the data plane into exit lifecycle (M12/M13
 		// production registration): ExitUp/Down/Apply go through
-		// the sing-box bridge engine, check-exits probes through
+		// the mihomo bridge engine, check-exits probes through
 		// its BridgeProber. Rule changes rebuild the single
 		// engine via the rules store below (no mode switch:
 		// the engine always runs). Apply resolves names through
@@ -114,7 +120,8 @@ func NewProductionCLI() (*CLI, error) {
 		// temporary bridge before the add lands, and rolls it
 		// back on failure. Reuses this CLI's bridge manager so
 		// the temp bridge shares the engine's port allocation.
-		m.SetAddVerifier(manage.NewAddBridgeVerifier(dpMgr).Verify)
+		m.SetAddVerifier(engine.VerifyAndStart)
+		m.SetSwitchVerifier(manage.NewAddBridgeVerifier(dpMgr).Verify)
 		// D21/D16: rule changes made through this CLI refresh the
 		// manager's decision table in-process (Store.Apply); the
 		// running gateway picks the new table up via the N6 hot

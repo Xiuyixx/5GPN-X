@@ -2,19 +2,18 @@ package install
 
 import (
 	"fmt"
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
+	"os"
 	"path/filepath"
 	"strings"
 )
 
-// systemd unit names. 5gpn-go.service is the main gateway service
-// (the Go runtime, `5gpn-go run`); 5gpn-singbox@.service is the
-// per-exit sing-box bridge template, replacing 5gpn-mihomo@.service
-// one-for-one (see internal/service Replacements).
+// Systemd unit names for the gateway and its per-exit bridges.
 const (
 	// UnitGateway is the main gateway runtime service.
 	UnitGateway = "5gpn-go.service"
-	// UnitSingBoxTemplate is the per-exit sing-box bridge template.
-	UnitSingBoxTemplate = "5gpn-singbox@.service"
+	// UnitMihomoTemplate is the per-exit mihomo bridge template.
+	UnitMihomoTemplate = "5gpn-mihomo@.service"
 	// UnitQUICProxy is the retired QUIC SNI proxy service (unit
 	// text owned by internal/service; named here so the upgrade can
 	// detect and retire a leftover unit, and so the upgrade
@@ -27,13 +26,9 @@ const (
 	UnitIOSSocket = "5gpn-ios-profile.socket"
 )
 
-// SingBoxUnitName returns the instantiated template unit for one
-// exit (systemd-escape --template=5gpn-singbox@.service <name> in
-// exits.sh, simplified: exit names are already validated to
-// [A-Za-z0-9_-] plus CJK, none of which need escaping except that
-// systemd instance names must not contain "/").
-func SingBoxUnitName(exit string) string {
-	return "5gpn-singbox@" + exit + ".service"
+// MihomoUnitName returns the unit for a validated bridge instance.
+func MihomoUnitName(exit string) string {
+	return "5gpn-mihomo@" + process.InstanceID(exit) + ".service"
 }
 
 // GatewayUnitConfig configures the main gateway service unit.
@@ -82,16 +77,16 @@ var DefaultGatewayReadWritePaths = []string{
 // heap. 384M covers that with room for the kernel socket-buffer /
 // slab charged to the unit's cgroup (5gpn-next saw ~123 MB slab at
 // full load on its box), while staying well under the server's
-// 948 MB: gateway 384M + sing-box 192M leaves ~370 MB for the OS.
+// 948 MB: gateway 384M + mihomo 192M leaves ~370 MB for the OS.
 // 512M (5gpn-next's mihomo value, for a different process on a
 // different box) was not copied.
 const GatewayMemoryMax = "384M"
 
-// SingBoxMemoryMax is the 5gpn-singbox@.service MemoryMax (P7):
+// MihomoMemoryMax is the 5gpn-mihomo@.service MemoryMax (P7):
 // the 5gpn-next mihomo value (192M), kept — a SOCKS5 bridge holds
 // one relay per exit with the Go heap already capped by
 // GOMEMLIMIT=128MiB below, so 192M bounds it with headroom.
-const SingBoxMemoryMax = "192M"
+const MihomoMemoryMax = "192M"
 
 // GatewayUnit renders the 5gpn-go.service unit text. It is the M12
 // successor to service.Unit (which scripts/install-go-runtime.sh
@@ -151,78 +146,74 @@ WantedBy=multi-user.target
 `, cfg.User, cfg.Binary, cfg.ConfigPath, cfg.OffsetPath, GatewayMemoryMax, strings.Join(paths, " "))
 }
 
-// SingBoxUnitConfig configures one 5gpn-singbox@.service template
-// instance. ConfigDir / LogDir must match the process.Config the
-// bridge manager actually uses (process.DefaultConfigDir /
-// DefaultLogDir unless overridden): the unit lists exactly those
-// directories in ReadWritePaths, so a ConfigDir under /etc (or
-// anywhere else) keeps working under ProtectSystem=full instead of
-// failing the first runtime write with EROFS.
-type SingBoxUnitConfig struct {
-	// Binary is the sing-box binary. Default /opt/5gpn/bin/sing-box.
-	Binary string
-	// ConfigDir holds one <name>.json bridge config per exit.
-	// Default /opt/5gpn/etc/sing-box.
+// MihomoUnitConfig specifies the binary and read-only configuration tree.
+type MihomoUnitConfig struct {
+	Binary    string
 	ConfigDir string
-	// LogDir holds one sing-box-<name>.log per instance. Default
-	// /var/log/5gpn.
-	LogDir string
-	// User runs the bridge. Default pxout (the exit user): a bridge
-	// only binds its loopback SOCKS port, so it needs no bind
-	// capability and no root.
-	User string
 }
 
-// SingBoxUnit renders the 5gpn-singbox@.service template unit text.
-// It mirrors the old 5gpn-mihomo@.service shape (Type=simple,
-// Restart=on-failure, RestartSec=5, LimitNOFILE=65535) with the
-// route (ii) changes: `sing-box run -c <ConfigDir>/%i.json` instead
-// of `mihomo -d ... -f ...yaml`, User=pxout instead of root (a SOCKS
-// bridge needs no privilege), GOGC/GOMEMLIMIT kept as the low-memory
-// guard the mihomo unit had, and ProtectSystem=full with
-// ReadWritePaths=<ConfigDir> <LogDir> so the bridge's own runtime
-// writes (and the manager's config publishes, when the manager runs
-// under this unit's filesystem view) never hit EROFS. %i is the
-// systemd instance name (the exit name).
-func SingBoxUnit(cfg SingBoxUnitConfig) string {
+// MihomoUnit runs independently of the gateway. The gateway publishes
+// root-only JSON-compatible YAML, so the unit needs read access but no
+// capabilities. Only its private per-instance state needs to be writable.
+func MihomoUnit(cfg MihomoUnitConfig) string {
 	if cfg.Binary == "" {
-		cfg.Binary = "/opt/5gpn/bin/sing-box"
+		cfg.Binary = "/opt/5gpn/bin/mihomo"
 	}
 	if cfg.ConfigDir == "" {
-		cfg.ConfigDir = "/opt/5gpn/etc/sing-box"
+		cfg.ConfigDir = "/opt/5gpn/etc/mihomo"
 	}
-	if cfg.LogDir == "" {
-		cfg.LogDir = "/var/log/5gpn"
-	}
-	if cfg.User == "" {
-		cfg.User = "pxout"
-	}
-	configPath := filepath.Join(cfg.ConfigDir, "%i.json")
 	return fmt.Sprintf(`[Unit]
-Description=Proxy Gateway sing-box exit (%%i)
+Description=5GPN-X Mihomo exit (%%i)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60
-StartLimitBurst=5
+StartLimitBurst=10
 
 [Service]
 Type=simple
-ExecStart=%s run -c %s
+ExecStart=%s -d /var/lib/5gpn/mihomo/%%i -f %s
+StateDirectory=5gpn/mihomo/%%i
+StateDirectoryMode=0700
+UMask=0077
 Restart=on-failure
-RestartSec=5
-User=%s
+RestartSec=3s
 LimitNOFILE=65535
 Environment=GOGC=50
 Environment=GOMEMLIMIT=128MiB
 MemoryMax=%s
 NoNewPrivileges=true
-ProtectSystem=full
+CapabilityBoundingSet=
+ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
-ReadWritePaths=%s %s
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target
-`, cfg.Binary, configPath, cfg.User, SingBoxMemoryMax, cfg.ConfigDir, cfg.LogDir)
+`, cfg.Binary, filepath.Join(cfg.ConfigDir, "%i.yaml"), MihomoMemoryMax)
+}
+
+// Older Bot updaters only swap Go binaries. Refuse an incomplete migration
+// before opening DoT so their health gate can roll back the old pair.
+func CheckMihomoLayout(binary, template string) error {
+	info, err := os.Stat(binary)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return fmt.Errorf("Mihomo binary missing; migrate using the new 5gpn-ctl --upgrade")
+	}
+	data, err := os.ReadFile(template)
+	if err != nil || !strings.Contains(string(data), "ExecStart="+binary+" -d /var/lib/5gpn/mihomo/%i -f "+process.DefaultConfigDir+"/%i.yaml") {
+		return fmt.Errorf("Mihomo unit missing or incompatible; migrate using the new 5gpn-ctl --upgrade")
+	}
+	return nil
 }

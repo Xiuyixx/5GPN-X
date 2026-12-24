@@ -1,7 +1,11 @@
 package process
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,295 +13,179 @@ import (
 )
 
 func TestSpecForPinsVersionAndHashes(t *testing.T) {
-	amd64, err := SpecFor("amd64")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if amd64.Version != "1.14.7" {
-		t.Fatalf("version = %q, want 1.14.7", amd64.Version)
-	}
-	if amd64.SHA256 != "f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a" {
-		t.Fatalf("amd64 SHA256 mismatch: %s", amd64.SHA256)
-	}
-	if amd64.Size != 32006206 {
-		t.Fatalf("amd64 size = %d, want 32006206", amd64.Size)
-	}
-	if amd64.URL != "https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64.tar.gz" {
-		t.Fatalf("amd64 URL = %s", amd64.URL)
-	}
-	arm64, err := SpecFor("arm64")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if arm64.SHA256 != "281d1ac13395622b14c79db146403fdae6d16b1eb7ac421dfbc29e55a6e0d54a" {
-		t.Fatalf("arm64 SHA256 mismatch: %s", arm64.SHA256)
-	}
-	if arm64.Size != 29416390 {
-		t.Fatalf("arm64 size = %d, want 29416390", arm64.Size)
+	for _, tc := range []struct {
+		arch, asset, digest string
+		size                int64
+	}{
+		{"amd64", "mihomo-linux-amd64-compatible-v1.19.35.gz", "798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f", 22782316},
+		{"arm64", "mihomo-linux-arm64-v1.19.35.gz", "c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94", 20698645},
+	} {
+		s, err := SpecFor(tc.arch)
+		if err != nil || s.Version != "1.19.35" || s.Arch != tc.arch || s.URL != "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/"+tc.asset || s.FileName() != tc.asset || s.SHA256 != tc.digest || s.Size != tc.size {
+			t.Fatalf("SpecFor(%s) = %+v, %v", tc.arch, s, err)
+		}
 	}
 	if _, err := SpecFor("riscv64"); err == nil {
-		t.Fatalf("unpinned arch should fail closed")
-	}
-	if _, err := SpecFor("1.14.4"); err == nil {
-		t.Fatalf("unknown arch/version should fail closed")
+		t.Fatal("unsupported architecture accepted")
 	}
 }
 
-func TestVerifyVersion(t *testing.T) {
-	dir := t.TempDir()
-	stub := writeStub(t, dir)
-	if v, err := VerifyVersion(context.Background(), stub); err != nil || v != "1.14.7" {
-		t.Fatalf("VerifyVersion = %q, %v", v, err)
+const mihomoCLI = `#!/bin/sh
+if [ "$#" = 1 ] && [ "$1" = -v ]; then
+ echo "Mihomo Meta v${FAKE_MIHOMO_VERSION:-1.19.35} linux amd64 with go1.26.12"
+ exit 0
+fi
+if [ "$#" = 3 ] && [ "$1" = -t ] && [ "$2" = -f ]; then
+ [ "$3" = 'valid config.yaml' ] && exit 0
+ echo 'invalid config' >&2
+fi
+exit 1
+`
+
+func TestMihomoCLI(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mihomo")
+	if err := os.WriteFile(path, []byte(mihomoCLI), 0755); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("FAKE_VERSION", "1.14.4")
-	if _, err := VerifyVersion(context.Background(), stub); err == nil || !strings.Contains(err.Error(), "version mismatch") {
-		t.Fatalf("wrong version should fail with mismatch, got %v", err)
+	if v, err := VerifyVersion(nil, path); err != nil || v != "1.19.35" {
+		t.Fatal(v, err)
 	}
-	if _, err := VerifyVersion(context.Background(), filepath.Join(dir, "missing")); err == nil {
-		t.Fatalf("missing binary should fail")
+	t.Setenv("FAKE_MIHOMO_VERSION", "1.19.36")
+	if v, err := InstalledVersion(nil, path); err != nil || v != "1.19.36" {
+		t.Fatal(v, err)
+	}
+	if _, err := VerifyVersion(nil, path); err == nil {
+		t.Fatal("version mismatch accepted")
+	}
+	t.Setenv("FAKE_MIHOMO_VERSION", "1.19.35-beta")
+	if _, err := InstalledVersion(nil, path); err == nil {
+		t.Fatal("prerelease accepted as stable")
+	}
+	if err := CheckConfig(nil, path, "valid config.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckConfig(nil, path, "bad.yaml"); err == nil || !strings.Contains(err.Error(), "invalid config") {
+		t.Fatal(err)
 	}
 }
 
-func TestCheckConfig(t *testing.T) {
-	dir := t.TempDir()
-	stub := writeStub(t, dir)
-	good := writeConfig(t, dir, "good.json", validConfig)
-	if err := CheckConfig(context.Background(), stub, good); err != nil {
-		t.Fatalf("good config should pass check: %v", err)
+func mihomoGzip(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	gz := gzip.NewWriter(&b)
+	if _, err := gz.Write([]byte(mihomoCLI)); err != nil {
+		t.Fatal(err)
 	}
-	bad := writeConfig(t, dir, "bad.json", `{"BAD_CONFIG": true}`)
-	err := CheckConfig(context.Background(), stub, bad)
-	if err == nil || !strings.Contains(err.Error(), "invalid config") {
-		t.Fatalf("bad config should fail carrying sing-box output, got %v", err)
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if err := CheckConfig(context.Background(), stub, filepath.Join(dir, "nope.json")); err == nil {
-		t.Fatalf("missing config should fail check")
+	return b.Bytes()
+}
+func fakeDownloader(data []byte) Downloader {
+	return func(_ context.Context, _, dest string) error { return os.WriteFile(dest, data, 0600) }
+}
+func sha256Hex(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+func TestMihomoPinnedInstall(t *testing.T) {
+	data := mihomoGzip(t)
+	spec, _ := SpecFor("amd64")
+	t.Cleanup(func() { SHA256["amd64"], GzipSize["amd64"] = spec.SHA256, spec.Size })
+	SHA256["amd64"], GzipSize["amd64"] = sha256Hex(data), int64(len(data))
+	dest := filepath.Join(t.TempDir(), "bin", "mihomo")
+	if err := Install(nil, "amd64", dest, fakeDownloader(data)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(dest); err != nil || st.Mode().Perm() != 0755 {
+		t.Fatal(st, err)
+	}
+	if err := InstallVersion(nil, "1.19.35", "amd64", dest, fakeDownloader(data), spec.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install(nil, "amd64", dest, fakeDownloader(data[:10])); err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatal(err)
+	}
+	data[0] ^= 1
+	if err := Install(nil, "amd64", dest, fakeDownloader(data)); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatal(err)
+	}
+	if _, err := VerifyVersion(nil, dest); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func fakeDownloader(content []byte, err error) Downloader {
-	return func(ctx context.Context, url, dest string) error {
-		if err != nil {
-			return err
+const nextURL = "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-compatible-v1.19.36.gz"
+
+func TestMihomoRejectsUntrustedMetadata(t *testing.T) {
+	never := func(context.Context, string, string) error {
+		t.Fatal("downloaded before validating metadata")
+		return nil
+	}
+	dest := filepath.Join(t.TempDir(), "mihomo")
+	hash := strings.Repeat("a", 64)
+	if err := InstallVersion(nil, "1.19.36", "amd64", dest, never, nextURL); err == nil {
+		t.Fatal("unpinned legacy install accepted")
+	}
+	for _, tc := range []struct{ version, arch, url, digest string }{
+		{"1.19.36", "amd64", nextURL, ""}, {"1.19.36", "amd64", nextURL, "sha256:xyz"}, {"1.19.36", "arm64", nextURL, hash}, {"1.19.36", "amd64", nextURL + "?x=.gz", hash}, {"1.19.36", "amd64", strings.Replace(nextURL, "MetaCubeX", "wrong", 1), hash}, {"1.19.37", "amd64", nextURL, hash}, {"../1.19.36", "amd64", nextURL, hash}, {"1.19.35", "amd64", ReleaseBase + "/" + MihomoAMD64Asset, hash},
+	} {
+		if err := InstallVersionVerified(nil, tc.version, tc.arch, dest, never, tc.url, tc.digest); err == nil {
+			t.Errorf("accepted %+v", tc)
 		}
-		return os.WriteFile(dest, content, 0o600)
 	}
 }
 
-func TestInstallSuccess(t *testing.T) {
+func TestMihomoVerifiedUpgrade(t *testing.T) {
 	dir := t.TempDir()
-	stubBytes := []byte(fakeSingBoxScript)
-	archive := makeTarball(t, map[string]struct {
-		content []byte
-		mode    int64
-	}{
-		"sing-box":     {content: stubBytes, mode: 0o755},
-		"libcronet.so": {content: []byte("fake lib"), mode: 0o644},
-		"LICENSE":      {content: []byte("GPL-3.0"), mode: 0o644},
-	})
-	// The test tarball is not the real release: override the pinned
-	// size/hash for this arch so Install's guards are exercised
-	// with the tarball's own values instead of the release ones.
-	arch := "amd64"
-	origSize := TarballSize[arch]
-	origSHA := SHA256[arch]
-	TarballSize[arch] = int64(len(archive))
-	SHA256[arch] = sha256Hex(archive)
-	t.Cleanup(func() { TarballSize[arch] = origSize; SHA256[arch] = origSHA })
+	dest := filepath.Join(dir, "mihomo")
+	if err := os.WriteFile(dest, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	data := mihomoGzip(t)
+	truncated := data[:len(data)-1]
+	digest := "sha256:" + sha256Hex(data)
+	for _, tc := range []struct {
+		data           []byte
+		digest, reason string
+	}{{data, strings.Repeat("0", 64), "checksum mismatch"}, {truncated, sha256Hex(truncated), "unexpected EOF"}, {data, digest, "version mismatch"}} {
+		if err := InstallVersionVerified(nil, "1.19.36", "amd64", dest, fakeDownloader(tc.data), nextURL, tc.digest); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Fatal(tc.reason, err)
+		}
+		if b, err := os.ReadFile(dest); err != nil || string(b) != "old" {
+			t.Fatal("old binary damaged", err)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+			t.Fatal("staging files leaked", entries, err)
+		}
+	}
+	t.Setenv("FAKE_MIHOMO_VERSION", "1.19.36")
+	if err := InstallVersionVerified(nil, "1.19.36", "amd64", dest, fakeDownloader(data), nextURL, digest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyVersionFor(nil, dest, "1.19.36"); err != nil {
+		t.Fatal(err)
+	}
+}
 
-	dest := filepath.Join(dir, "bin", "sing-box")
-	if err := Install(context.Background(), arch, dest, fakeDownloader(archive, nil)); err != nil {
-		t.Fatalf("Install: %v", err)
+func TestMihomoLocalRelease(t *testing.T) {
+	archive := os.Getenv("MIHOMO_TEST_GZIP")
+	if archive == "" {
+		t.Skip("set MIHOMO_TEST_GZIP to the native official .gz asset")
 	}
-	if v, err := VerifyVersion(context.Background(), dest); err != nil || v != "1.14.7" {
-		t.Fatalf("installed binary version = %q, %v", v, err)
-	}
-	// U6: libcronet.so ships in the tarball but is NOT installed —
-	// the CGO-disabled sing-box binary never loads it, so it must
-	// not be left on the host.
-	if _, err := os.Stat(filepath.Join(dir, "bin", "libcronet.so")); !os.IsNotExist(err) {
-		t.Fatalf("companion libcronet.so must not be installed: %v", err)
-	}
-	info, err := os.Stat(dest)
+	data, err := os.ReadFile(archive)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o755 {
-		t.Fatalf("installed mode = %o, want 0755", info.Mode().Perm())
-	}
-}
-
-func TestInstallChecksumMismatchKeepsOldBinary(t *testing.T) {
 	dir := t.TempDir()
-	archive := makeTarball(t, map[string]struct {
-		content []byte
-		mode    int64
-	}{"sing-box": {content: []byte(fakeSingBoxScript), mode: 0o755}})
-	arch := "amd64"
-	origSize := TarballSize[arch]
-	origSHA := SHA256[arch]
-	TarballSize[arch] = int64(len(archive))
-	SHA256[arch] = sha256Hex([]byte("genuine"))
-	t.Cleanup(func() { TarballSize[arch] = origSize; SHA256[arch] = origSHA })
-
-	dest := filepath.Join(dir, "bin", "sing-box")
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	t.Setenv("HOME", dir)
+	dest := filepath.Join(dir, "mihomo")
+	config := filepath.Join(dir, "config.yaml")
+	if err := Install(nil, "", dest, fakeDownloader(data)); err != nil {
 		t.Fatal(err)
 	}
-	old := []byte("previous good binary")
-	if err := os.WriteFile(dest, old, 0o755); err != nil {
+	if err := os.WriteFile(config, []byte("rules:\n  - MATCH,DIRECT\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err := Install(context.Background(), arch, dest, fakeDownloader(archive, nil))
-	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
-		t.Fatalf("expected checksum mismatch, got %v", err)
-	}
-	got, err := os.ReadFile(dest)
-	if err != nil {
+	if err := CheckConfig(nil, dest, config); err != nil {
 		t.Fatal(err)
-	}
-	if string(got) != string(old) {
-		t.Fatalf("checksum failure clobbered the installed binary")
-	}
-}
-
-func TestInstallSizeMismatch(t *testing.T) {
-	dir := t.TempDir()
-	archive := makeTarball(t, map[string]struct {
-		content []byte
-		mode    int64
-	}{"sing-box": {content: []byte(fakeSingBoxScript), mode: 0o755}})
-	arch := "amd64"
-	origSize := TarballSize[arch]
-	origSHA := SHA256[arch]
-	TarballSize[arch] = int64(len(archive)) + 1
-	SHA256[arch] = sha256Hex(archive)
-	t.Cleanup(func() { TarballSize[arch] = origSize; SHA256[arch] = origSHA })
-
-	err := Install(context.Background(), arch, filepath.Join(dir, "sing-box"), fakeDownloader(archive, nil))
-	if err == nil || !strings.Contains(err.Error(), "size mismatch") {
-		t.Fatalf("expected size mismatch, got %v", err)
-	}
-}
-
-func TestInstallDownloadFailureCreatesNothing(t *testing.T) {
-	dir := t.TempDir()
-	dest := filepath.Join(dir, "sing-box")
-	err := Install(context.Background(), "amd64", dest, fakeDownloader(nil, errTestNetworkDown))
-	if err == nil || !strings.Contains(err.Error(), "download") {
-		t.Fatalf("expected download failure, got %v", err)
-	}
-	if _, err := os.Stat(dest); !os.IsNotExist(err) {
-		t.Fatalf("failed download left a destination file")
-	}
-}
-
-var errTestNetworkDown = errString("network down")
-
-type errString string
-
-func (e errString) Error() string { return string(e) }
-
-// InstalledVersion reports whatever version the binary has — no
-// lock check. The Bot's sing-box auto-upgrade reads it to decide
-// whether the latest release is newer.
-func TestInstalledVersion(t *testing.T) {
-	dir := t.TempDir()
-	stub := writeStub(t, dir)
-	if v, err := InstalledVersion(context.Background(), stub); err != nil || v != "1.14.7" {
-		t.Fatalf("InstalledVersion = %q, %v", v, err)
-	}
-	t.Setenv("FAKE_VERSION", "1.14.8")
-	if v, err := InstalledVersion(context.Background(), stub); err != nil || v != "1.14.8" {
-		t.Fatalf("InstalledVersion with FAKE_VERSION=1.14.8 = %q, %v", v, err)
-	}
-	if _, err := InstalledVersion(context.Background(), filepath.Join(dir, "missing")); err == nil {
-		t.Fatalf("missing binary should fail")
-	}
-}
-
-func TestVerifyVersionFor(t *testing.T) {
-	dir := t.TempDir()
-	stub := writeStub(t, dir)
-	if v, err := VerifyVersionFor(context.Background(), stub, "1.14.7"); err != nil || v != "1.14.7" {
-		t.Fatalf("VerifyVersionFor 1.14.7 = %q, %v", v, err)
-	}
-	if _, err := VerifyVersionFor(context.Background(), stub, "1.14.8"); err == nil || !strings.Contains(err.Error(), "version mismatch") {
-		t.Fatalf("wrong wanted version should fail with mismatch, got %v", err)
-	}
-}
-
-// InstallVersion installs an arbitrary (unpinned) sing-box version:
-// the Bot's auto-upgrade path. The tarball comes from the official
-// GitHub release URL and the staged binary must report the
-// requested version.
-func TestInstallVersionSuccess(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("FAKE_VERSION", "1.14.8")
-	archive := makeTarball(t, map[string]struct {
-		content []byte
-		mode    int64
-	}{"sing-box": {content: []byte(fakeSingBoxScript), mode: 0o755}})
-	var gotURL string
-	dl := func(ctx context.Context, url, dest string) error {
-		gotURL = url
-		return os.WriteFile(dest, archive, 0o600)
-	}
-	dest := filepath.Join(dir, "bin", "sing-box")
-	wantURL := "https://github.com/SagerNet/sing-box/releases/download/v1.14.8/sing-box-1.14.8-linux-amd64.tar.gz"
-	if err := InstallVersion(context.Background(), "1.14.8", "amd64", dest, dl, wantURL); err != nil {
-		t.Fatalf("InstallVersion: %v", err)
-	}
-	if gotURL != wantURL {
-		t.Fatalf("download URL = %q, want %q", gotURL, wantURL)
-	}
-	if v, err := InstalledVersion(context.Background(), dest); err != nil || v != "1.14.8" {
-		t.Fatalf("installed binary version = %q, %v", v, err)
-	}
-}
-
-func TestInstallVersionMismatchKeepsOldBinary(t *testing.T) {
-	dir := t.TempDir()
-	// The tarball's stub reports 1.14.7, but 1.14.8 was requested.
-	archive := makeTarball(t, map[string]struct {
-		content []byte
-		mode    int64
-	}{"sing-box": {content: []byte(fakeSingBoxScript), mode: 0o755}})
-	dest := filepath.Join(dir, "bin", "sing-box")
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	old := []byte("previous good binary")
-	if err := os.WriteFile(dest, old, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	err := InstallVersion(context.Background(), "1.14.8", "amd64", dest, fakeDownloader(archive, nil), "https://example.com/sing-box-1.14.8.tar.gz")
-	if err == nil || !strings.Contains(err.Error(), "version verification") {
-		t.Fatalf("expected version verification failure, got %v", err)
-	}
-	got, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(old) {
-		t.Fatalf("version failure clobbered the installed binary")
-	}
-}
-
-func TestInstallVersionBadVersion(t *testing.T) {
-	dir := t.TempDir()
-	for _, bad := range []string{"v1.14.8", "1.14", "latest", "1.14.8/../../etc", ""} {
-		called := false
-		dl := func(ctx context.Context, url, dest string) error {
-			called = true
-			return nil
-		}
-		err := InstallVersion(context.Background(), bad, "amd64", filepath.Join(dir, "sing-box"), dl, "https://example.com/sing-box.tar.gz")
-		if err == nil || !strings.Contains(err.Error(), "invalid sing-box version") {
-			t.Fatalf("InstallVersion(%q) = %v, want invalid-version error", bad, err)
-		}
-		if called {
-			t.Fatalf("InstallVersion(%q) downloaded before validating the version", bad)
-		}
 	}
 }

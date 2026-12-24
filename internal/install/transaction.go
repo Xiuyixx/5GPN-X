@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/Xiuyixx/5GPN-X/internal/cert"
 	"github.com/Xiuyixx/5GPN-X/internal/logx"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
@@ -64,7 +65,7 @@ func (t *UpgradeTransaction) Dir() string { return t.dir }
 
 // SetStage records the current upgrade_stage label (dns-preflight,
 // snapshot, sysctl-migration, deploy-code, offline-dns, renew-hook,
-// quic-build, singbox-binary, retire-quic-proxy, restart-<unit>). It is
+// quic-build, mihomo-binary, retire-quic-proxy, restart-<unit>). It is
 // what failure messages name, exactly as the shell's upgrade_stage
 // variable did.
 func (t *UpgradeTransaction) SetStage(stage string) { t.stage = stage }
@@ -255,12 +256,20 @@ func renameFile(src, dst string) error {
 	return nil
 }
 
-// UpgradeSnapshotPaths returns the paths an upgrade snapshots,
-// mirroring upgrade_code's paths list with the Go replacements
-// applied: the sing-box template unit instead of 5gpn-mihomo@, the
-// gateway unit instead of mosdns/sniproxy units, no mihomo config
-// dirs, and the rendered DNS config instead of the mosdns template.
+// UpgradeSnapshotPaths includes the Mihomo template and both old and new
+// bridge configurations (under ConfDir), preserving legacy data on rollback.
 func UpgradeSnapshotPaths(p Paths, sysctlFile string) []string {
+	return upgradeSnapshotPaths(p, sysctlFile, cert.DefaultRenewalDir, cert.DefaultRenewalHooksDir)
+}
+
+func upgradeSnapshotPaths(p Paths, sysctlFile, renewalDir, hooksDir string) []string {
+	p = p.WithDefaults()
+	if renewalDir == "" {
+		renewalDir = cert.DefaultRenewalDir
+	}
+	if hooksDir == "" {
+		hooksDir = cert.DefaultRenewalHooksDir
+	}
 	paths := []string{
 		filepath.Join(p.BaseDir, "bin"),
 		p.ConfDir(),
@@ -271,13 +280,13 @@ func UpgradeSnapshotPaths(p Paths, sysctlFile string) []string {
 		// out of it (manage.LegacyExitsDir), so a rollback to an
 		// old binary — which still reads it — must restore it
 		// too, or the migrated exits would be lost.
-		"/etc/5gpn/exits",
+		filepath.Join(filepath.Dir(p.RulesFile), "exits"),
 		p.WireGuardDir,
 		p.MosdnsDir,
 		p.QUICDNSFile,
 		filepath.Join(p.SystemdDir, UnitGateway),
 		filepath.Join(p.SystemdDir, UnitQUICProxy),
-		filepath.Join(p.SystemdDir, UnitSingBoxTemplate),
+		filepath.Join(p.SystemdDir, UnitMihomoTemplate),
 		filepath.Join(p.SystemdDir, UnitTgBot),
 		filepath.Join(p.SystemdDir, UnitIOSSocket),
 		// SetupSchedules (upgrade "schedules" stage) rewrites the
@@ -290,9 +299,8 @@ func UpgradeSnapshotPaths(p Paths, sysctlFile string) []string {
 		// /etc/letsencrypt/renewal/<domain>.conf (standalone ->
 		// webroot); snapshot the whole renewal dir so the lineage
 		// config is restored on rollback, whatever the domain.
-		"/etc/letsencrypt/renewal",
-		"/usr/local/bin/update-mosdns-rules.sh",
-		"/etc/letsencrypt/renewal-hooks/deploy/99-reload-mosdns.sh",
+		renewalDir,
+		filepath.Join(hooksDir, "deploy", cert.DeployHookName),
 	}
 	// ApplyLowMem writes <service>.service.d/lowmem.conf drop-ins
 	// for the Go services; snapshot those dirs so a failed upgrade
@@ -311,10 +319,10 @@ func UpgradeSnapshotPaths(p Paths, sysctlFile string) []string {
 	if sysctlFile != "" {
 		paths = append(paths, sysctlFile)
 	}
-	// U5: RemoveLegacyUnits deletes the replaced units during the
+	// U5: removeLegacyUnits deletes the replaced units during the
 	// upgrade; snapshot them so a failed upgrade rolls them back
 	// instead of leaving them deleted.
-	for _, unit := range service.RemovedUnits() {
+	for _, unit := range retiredGatewayUnits {
 		paths = append(paths, filepath.Join(p.SystemdDir, unit))
 	}
 	// De-duplicate while preserving order (ConfDir may equal

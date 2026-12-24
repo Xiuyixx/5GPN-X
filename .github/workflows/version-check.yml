@@ -1,13 +1,10 @@
 name: Upstream version check
 
-# internal/install/env.go holds the locked sing-box version
-# (SingBoxVersion). This workflow runs monthly, compares the pinned
+# internal/install/env.go holds the locked mihomo version
+# (MihomoVersion). This workflow runs monthly, compares the pinned
 # default against the latest upstream release, and opens (or
 # updates) a single tracking issue when it drifts. It never bumps
-# versions automatically. The old mihomo/mosdns locks were removed
-# with the components themselves (U6): the Go installer never
-# downloads them, so there is nothing to drift-check there any
-# more — sing-box is the only downloaded binary left.
+# versions automatically.
 
 on:
   schedule:
@@ -35,14 +32,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          pinned_singbox="$(sed -nE 's/^[[:space:]]*SingBoxVersion = "([^"]+)"/\1/p' internal/install/env.go)"
+          pinned_mihomo="$(sed -nE 's/^[[:space:]]*MihomoVersion[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' internal/install/env.go)"
 
-          latest_singbox="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name | sed 's/^v//')"
+          latest_mihomo="$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -er .tag_name | sed 's/^v//')"
 
-          echo "sing-box: pinned=${pinned_singbox} latest=${latest_singbox}"
+          [[ -n "$pinned_mihomo" && -n "$latest_mihomo" ]]
+          echo "mihomo: pinned=${pinned_mihomo} latest=${latest_mihomo}"
 
           drift=()
-          [[ "$pinned_singbox" == "$latest_singbox" ]] || drift+=("sing-box")
+          [[ "$pinned_mihomo" == "$latest_mihomo" ]] || drift+=("mihomo")
 
           if [[ ${#drift[@]} -eq 0 ]]; then
             echo "All pinned versions are up to date."
@@ -56,9 +54,9 @@ jobs:
             echo
             echo "| 组件 | 当前锁定 | 最新 release |"
             echo "|---|---|---|"
-            [[ "$pinned_singbox" == "$latest_singbox" ]] || echo "| sing-box | v${pinned_singbox} | v${latest_singbox} |"
+            [[ "$pinned_mihomo" == "$latest_mihomo" ]] || echo "| mihomo | v${pinned_mihomo} | v${latest_mihomo} |"
             echo
-            echo "升级步骤：改 \`SingBoxVersion\`（\`internal/install/env.go\`），并同步 \`internal/dataplane/process\` 里的 SHA256 / 大小锁定值。"
+            echo "升级步骤：改 \`MihomoVersion\`（\`internal/install/env.go\`），并同步 \`internal/dataplane/process\` 里的 SHA256 / 大小锁定值。"
             echo
             echo "_此 issue 由 version-check 工作流自动创建；同标题存在 open issue 时不会重复创建。_"
           } > "$body_file"

@@ -18,13 +18,8 @@
 //	  call the Go replacements instead: the native Go DNS pipeline
 //	  (internal/dns), the Gateway ingress (internal/ingress, route
 //	  (ii)), the in-process QUIC server (internal/quic), the
-//	  sing-box SOCKS5 bridge (internal/dataplane/process) and the Go
-//	  Bot (internal/bot). mosdns, sniproxy, wa-shim and mihomo are
-//	  NOT downloaded, run or configured by this package (plan §1.4:
-//	  the Go rewrite deletes mihomo; REWRITE_PLAN §11 retires the
-//	  whatsapp Shim). Their old version locks were removed with them (U6); the
-//	  only live lock is the sing-box version (SingBoxVersion in
-//	  env.go).
+//	  mihomo SOCKS5 bridge (internal/dataplane/process) and the Go
+//	  Bot (internal/bot). MihomoVersion pins the bridge release.
 //	Installation entrypoint: cmd/5gpn-ctl (no arguments installs,
 //	  --upgrade upgrades) drives this package directly. The old
 //	  shell entrypoints (install.sh, go-install.sh, scripts/*) were
@@ -36,28 +31,18 @@
 // log /var/log/5gpn-install.log, markers .installed-commit /
 // .install-attempt / .upgrade-attempt, 5gpn-ctl at
 // /opt/5gpn/bin/5gpn-ctl, the Go runtime at /opt/5gpn/bin/5gpn-go,
-// quic-proxy at /opt/5gpn/bin/quic-proxy, sing-box at
-// /opt/5gpn/bin/sing-box with bridge configs in
-// /opt/5gpn/etc/sing-box/, and the systemd units 5gpn-go.service
-// (the main gateway service) and 5gpn-singbox@.service (one template
+// quic-proxy at /opt/5gpn/bin/quic-proxy, mihomo at
+// /opt/5gpn/bin/mihomo with bridge configs in
+// /opt/5gpn/etc/mihomo/, and the systemd units 5gpn-go.service
+// (the main gateway service) and 5gpn-mihomo@.service (one template
 // instance per exit).
 //
 // # systemd hardening vs. runtime writes
 //
-// Both units generated here use ProtectSystem=full, which mounts
-// /etc read-only. That is safe only because every directory the
-// service writes at runtime is listed in ReadWritePaths, aligned
-// with the configurable paths the code actually uses:
-//   - the gateway (5gpn-go.service) writes /opt/5gpn (config),
-//     /etc/5gpn (exits/rules), /etc/mosdns (DNS sets/state),
-//     /var/lib/5gpn (Bot offset) and /var/log/5gpn;
-//   - a sing-box bridge writes its bridge config under
-//     process.ConfigDir (default /opt/5gpn/etc/sing-box — note this
-//     is under /opt, not /etc) and its logs under process.LogDir
-//     (default /var/log/5gpn). The unit takes both directories as
-//     parameters and lists them, so a caller that points ConfigDir
-//     somewhere under /etc (or anywhere else) still gets a working
-//     unit instead of a runtime EROFS.
+// The gateway uses ProtectSystem=full with explicit ReadWritePaths.
+// Each independent Mihomo unit reads its root-only <instance>.yaml
+// (JSON-compatible YAML) under ProtectSystem=strict. systemd creates a
+// private StateDirectory at /var/lib/5gpn/mihomo/<instance> for writes.
 //
 // The installer also creates the state/log directories the gateway
 // unit declares (/var/lib/5gpn, /var/log/5gpn) when it installs the
@@ -80,7 +65,7 @@
 //
 // Runtime assembles the pieces the installer deploys and runs them
 // in one process: one shared hint.Store handed to the DNS pipeline's
-// OnRewrite, the Gateway and the QUIC server; the sing-box bridge
+// OnRewrite, the Gateway and the QUIC server; the mihomo bridge
 // registered as manage.ExitEngine with a bridge-backed
 // manage.ExitStore prober; one shared ingress.ACMEChallenges handed
 // to the Gateway and to cert.Manager (RegisterChallenge). It starts

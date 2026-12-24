@@ -73,21 +73,27 @@ func TestPortAllocatorSkipsBookedPorts(t *testing.T) {
 
 func TestScanConfigDir(t *testing.T) {
 	dir := t.TempDir()
-	bridge := `{"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 7901}], "outbounds": []}`
-	if err := os.WriteFile(filepath.Join(dir, "jp.json"), []byte(bridge), 0o600); err != nil {
+	bridge := `{"socks-port":7901,"allow-lan":false}`
+	if err := os.WriteFile(filepath.Join(dir, "jp.yaml"), []byte(bridge), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "notjson.json"), []byte(`{oops`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "notjson.yaml"), []byte(`{oops`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("ignore me"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	for name, data := range map[string]string{
+		"zero.yaml": `{"socks-port":0}`, "high.yaml": `{"socks-port":65536}`,
+		"wrong-type.yaml": `{"socks-port":"7891"}`, "backup.yaml.bak": bridge, "ignored.json": bridge,
+	} {
+		writeConfig(t, dir, name, data)
+	}
 	ports, err := ScanConfigDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ports["jp"] != 7901 {
+	if len(ports) != 1 || ports["jp"] != 7901 {
 		t.Fatalf("ports = %v, want jp=7901", ports)
 	}
 	if _, ok := ports["notjson"]; ok {

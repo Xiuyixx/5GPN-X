@@ -18,7 +18,9 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/bot"
 	"github.com/Xiuyixx/5GPN-X/internal/cert"
 	"github.com/Xiuyixx/5GPN-X/internal/config"
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	gdns "github.com/Xiuyixx/5GPN-X/internal/dns"
+	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/host"
 	"github.com/Xiuyixx/5GPN-X/internal/ingress"
 	"github.com/Xiuyixx/5GPN-X/internal/install"
@@ -150,6 +152,11 @@ func run(cmd string, args []string, configPath string) error {
 	// never touches the network from a test.
 	m.SetFetchRuleSet(ruleset.NewFetcher(ruleset.CacheDir("")).Fetch)
 	if cmd == "run" {
+		if configPath == defaultConfig {
+			if err := install.CheckMihomoLayout(process.DefaultBinaryPath, filepath.Join(service.DefaultSystemdDir, install.UnitMihomoTemplate)); err != nil {
+				return err
+			}
+		}
 		return runAll(m)
 	}
 	if cmd == "run-bot" {
@@ -485,6 +492,7 @@ func defaultProxyTarget(cfg config.Config, m *manage.Manager) string {
 // manager the runtime's legacy sing-box stopper needs.
 func runtimeConfigFor(m *manage.Manager, cfg config.Config) install.RuntimeConfig {
 	rc := install.RuntimeConfig{
+		Mihomo:  process.Config{Systemd: true},
 		Manager: m,
 		Gateway: ingress.GatewayConfig{
 			HTTPListen: cfg.Gateway.HTTPListen,
@@ -588,21 +596,16 @@ func runBotContext(ctx context.Context, m *manage.Manager) error {
 	// check in Manager.Apps, so a list the refresher (or a SetApp
 	// pre-fetch) downloads later shows up on the next render.
 	logBuiltinSetsLoaded(loadBuiltinSetsFromCache(m, cfg))
-	// Add-time verification (fix10, 5gpn-next AddEgress): the Bot
-	// process has no engine and no bridge address (the gateway
-	// owns all bridges), so the verifier builds its own temporary
-	// sing-box bridge per add (nil manager = production
-	// defaults). A failed check rolls the exit back; the user
-	// sees the real reason via the fix9 error surfacing.
-	// Switch/test-time verification (fix11) shares the same
-	// temporary-bridge verifier: without it the Bot's switch
-	// Gate 2 is skipped (no bridgeAddr in this process) and a
-	// dead node can become default -- that is how HKBN-WTT
-	// became default while link=down. One verifier instance is
-	// shared so both hooks use the same port allocator.
-	addVerifier := manage.NewAddBridgeVerifier(nil)
-	m.SetAddVerifier(addVerifier.Verify)
-	m.SetSwitchVerifier(addVerifier.Verify)
+	// Bot and CLI manage the same independent systemd units. Probes are read-only.
+	dp := process.NewManager(process.Config{Systemd: true})
+	engine := install.NewMihomoEngine(dp, egress.NewRegistry())
+	paths := m.ExitStore().Paths()
+	engine.LoadExit = func(_ context.Context, name string) (*egress.Exit, error) {
+		return manage.NewExitStore(paths).LoadExit(name)
+	}
+	m.SetExitEngine(engine)
+	m.SetAddVerifier(engine.VerifyAndStart)
+	m.SetSwitchVerifier(manage.NewAddBridgeVerifier(dp).Verify)
 	adminsMap := bot.AdminMap(admins)
 	client := bot.NewTelegramClient(token)
 	h := &bot.Handler{Client: client, Manager: m, Admins: adminsMap}

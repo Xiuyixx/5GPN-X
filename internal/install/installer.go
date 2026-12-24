@@ -60,6 +60,8 @@ type Paths struct {
 	SystemdDir string
 	// GoToolchainDir is the Go install (/usr/local/go).
 	GoToolchainDir string
+	// GoProfileFile is the login shell PATH snippet.
+	GoProfileFile string
 	// StateDir is the runtime state dir (/var/lib/5gpn: the Bot
 	// offset and state files the gateway unit declares writable).
 	StateDir string
@@ -102,6 +104,9 @@ func (p Paths) WithDefaults() Paths {
 	}
 	if p.GoToolchainDir == "" {
 		p.GoToolchainDir = "/usr/local/go"
+	}
+	if p.GoProfileFile == "" {
+		p.GoProfileFile = "/etc/profile.d/go.sh"
 	}
 	if p.StateDir == "" {
 		p.StateDir = DefaultStateDir
@@ -155,9 +160,9 @@ type Installer struct {
 	Cert *cert.Manager
 	// Host manages sysctl / nftables / firewall.
 	Host *host.Manager
-	// SingBox is the base config for the bridge manager (binary /
+	// Mihomo is the base config for the bridge manager (binary /
 	// config / log dirs). Zero means the process defaults.
-	SingBox process.Config
+	Mihomo process.Config
 
 	// Logger receives info/warn/error messages. Nil means
 	// logx.Default().
@@ -180,9 +185,9 @@ type Installer struct {
 	// copy instead of building from source ("" = build).
 	CtlSource string
 	GoBinary  string
-	// SingBoxInstall installs the sing-box binary. Nil means
+	// MihomoInstall installs the mihomo binary. Nil means
 	// process.Install (pinned SHA256, spike §5).
-	SingBoxInstall func(ctx context.Context, arch, dest string, download service.Downloader) error
+	MihomoInstall func(ctx context.Context, arch, dest string, download service.Downloader) error
 	// ConfigureDNS renders the DNS upstreams into the state files.
 	// Nil means dns.ConfigureUpstreams.
 	ConfigureDNS func(opts dns.UpstreamOptions) (dns.UpstreamResult, error)
@@ -254,7 +259,7 @@ func (ins *Installer) stdout() io.Writer {
 }
 
 // installDownloadTimeout bounds one installer download (Go toolchain
-// ~70MB, sing-box ~30MB). The default 120s is far too short on a slow
+// ~70MB, mihomo ~22MB). The default 120s is far too short on a slow
 // link — 70MB needs ~35 minutes at ~35KB/s — so the installer uses a
 // generous timeout instead of failing a download that is merely slow.
 const installDownloadTimeout = 60 * time.Minute
@@ -861,9 +866,9 @@ func (ins *Installer) ensureGoToolchain(ctx context.Context) error {
 		return err
 	}
 	// Login-shell convenience, as in install_deps (best effort).
-	if err := writeFileAtomic("/etc/profile.d/go.sh",
+	if err := writeFileAtomic(ins.Paths.GoProfileFile,
 		[]byte("export PATH=$PATH:/usr/local/go/bin\n"), 0o644); err != nil {
-		ins.log().Warn(fmt.Sprintf("write /etc/profile.d/go.sh: %v", err))
+		ins.log().Warn(fmt.Sprintf("write %s: %v", ins.Paths.GoProfileFile, err))
 	}
 	return nil
 }
@@ -990,15 +995,15 @@ func (ins *Installer) dnsLookupEnv(name string) string {
 	}
 }
 
-// installBinaries is install step 3 (5gpn-next §2): the sing-box
+// installBinaries is install step 3 (5gpn-next §2): the mihomo
 // bridge (SHA256-pinned) and the 5gpn-go runtime binary. The 5gpn-ctl
 // entrypoint is installed with the service step (StageFinalize):
 // it is only needed once the units exist.
 func (ins *Installer) installBinaries(ctx context.Context, w io.Writer) error {
-	if err := ins.installSingBox(ctx); err != nil {
+	if err := ins.installMihomo(ctx); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "sing-box installed: %s\n", filepath.Join(ins.Paths.BinDir(), "sing-box"))
+	fmt.Fprintf(w, "mihomo installed: %s\n", filepath.Join(ins.Paths.BinDir(), "mihomo"))
 	if err := ins.InstallGoRuntimeBinary(ctx); err != nil {
 		return err
 	}
@@ -1073,7 +1078,7 @@ func (ins *Installer) ensurePublicGatewayIP() error {
 func (ins *Installer) installExitsAndProfile(ctx context.Context) error {
 	exits := manage.NewExitStore(manage.ExitPaths{
 		ExitsDir:       ins.Paths.ExitsDir,
-		LegacyExitsDir: manage.LegacyExitsDir,
+		LegacyExitsDir: filepath.Join(filepath.Dir(ins.Paths.RulesFile), "exits"),
 		WireGuardDir:   ins.Paths.WireGuardDir,
 		ConfDir:        ins.Paths.ConfDir(),
 		RulesFile:      ins.Paths.RulesFile,
@@ -1116,6 +1121,25 @@ func (ins *Installer) applyFirewallAndTuning(ctx context.Context) error {
 	return applyLowMem(ins.state.LowMem)
 }
 
+// Retire only 5GPN-owned names. Historical replacement lists also name
+// generic third-party services and may include the live Mihomo template.
+var retiredGatewayUnits = []string{"5gpn-ios-profile.service", "5gpn-exit.service"}
+
+func (ins *Installer) removeLegacyUnits(ctx context.Context) error {
+	for _, name := range retiredGatewayUnits {
+		if !ins.ServicesCtl().UnitFileExists(ctx, name) {
+			continue
+		}
+		if err := ins.Services.Disable(ctx, name, true); err != nil {
+			return err
+		}
+		if err := ins.Services.RemoveUnit(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // startServices is install step 7 (5gpn-next §7–§8): install the
 // units, drop legacy units, run the finalize step (5gpn-ctl,
 // enable, restart, schedules, Bot) and self-check that the
@@ -1124,8 +1148,8 @@ func (ins *Installer) startServices(ctx context.Context, w io.Writer) error {
 	if err := ins.installUnits(ctx); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "systemd units installed: %s, %s\n", UnitGateway, UnitSingBoxTemplate)
-	if err := ins.Services.RemoveLegacyUnits(ctx); err != nil {
+	fmt.Fprintf(w, "systemd units installed: %s, %s\n", UnitGateway, UnitMihomoTemplate)
+	if err := ins.removeLegacyUnits(ctx); err != nil {
 		return err
 	}
 	if err := ins.StageFinalize(ctx, w); err != nil {
@@ -1141,18 +1165,18 @@ func (ins *Installer) startServices(ctx context.Context, w io.Writer) error {
 	return nil
 }
 
-func (ins *Installer) installSingBox(ctx context.Context) error {
-	install := ins.SingBoxInstall
+func (ins *Installer) installMihomo(ctx context.Context) error {
+	install := ins.MihomoInstall
 	if install == nil {
 		install = func(ctx context.Context, arch, dest string, download service.Downloader) error {
 			return process.Install(ctx, arch, dest, download)
 		}
 	}
 	// Say this is starting before the silent download: the
-	// sing-box tarball is ~30MB, and on a slow link it takes a
+	// mihomo archive is ~22MB, and on a slow link it takes a
 	// while with no other output.
-	fmt.Fprintln(os.Stdout, "  正在下载 sing-box（约 30MB）…")
-	return install(ctx, runtime.GOARCH, filepath.Join(ins.Paths.BinDir(), "sing-box"), ins.download())
+	fmt.Fprintln(os.Stdout, "  正在下载 mihomo（约 22MB）…")
+	return install(ctx, runtime.GOARCH, filepath.Join(ins.Paths.BinDir(), "mihomo"), ins.download())
 }
 
 // writeDNSState writes the DNS state files install_mosdns wrote
@@ -1236,15 +1260,36 @@ func (ins *Installer) installIOSProfile(ctx context.Context) error {
 	return writeFileAtomic(filepath.Join(ins.Paths.WWWDir(), "ios-dot.mobileconfig"), profileBytes, 0o644)
 }
 
+func (ins *Installer) mihomoConfigDir() string {
+	if ins.Mihomo.ConfigDir != "" {
+		return ins.Mihomo.ConfigDir
+	}
+	return filepath.Join(ins.Paths.ConfDir(), "mihomo")
+}
+
 // ensureRuntimeDirs creates the runtime directories the gateway
 // unit declares writable (DefaultGatewayReadWritePaths): the Bot
-// state dir and the sing-box log dir. ProtectSystem=full mounts
+// state dir and the mihomo log dir. ProtectSystem=full mounts
 // the filesystem read-only except for ReadWritePaths, and a
 // ReadWritePaths entry that does not exist makes the unit fail
 // with status=226/NAMESPACE and restart forever — so the
 // installer must create them; the unit alone cannot.
 func (ins *Installer) ensureRuntimeDirs() error {
-	logDir := ins.SingBox.LogDir
+	dir := ins.mihomoConfigDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("not a Mihomo config directory: %s", dir)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return err
+	}
+	logDir := ins.Mihomo.LogDir
 	if logDir == "" {
 		logDir = process.DefaultLogDir
 	}
@@ -1257,7 +1302,7 @@ func (ins *Installer) ensureRuntimeDirs() error {
 }
 
 // installUnits installs the two M12 units: the main gateway service
-// and the per-exit sing-box template. The gateway unit is the M12
+// and the per-exit mihomo template. The gateway unit is the M12
 // successor to service.Unit — it is NOT installed through
 // InstallGoRuntimeUnit, which would overwrite it with the older,
 // unhardened text.
@@ -1274,20 +1319,8 @@ func (ins *Installer) installUnits(ctx context.Context) error {
 	if err := ins.Services.InstallUnit(ctx, UnitGateway, GatewayUnit(gwCfg)); err != nil {
 		return err
 	}
-	configDir := ins.SingBox.ConfigDir
-	if configDir == "" {
-		configDir = process.DefaultConfigDir
-	}
-	logDir := ins.SingBox.LogDir
-	if logDir == "" {
-		logDir = process.DefaultLogDir
-	}
-	sbCfg := SingBoxUnitConfig{
-		Binary:    filepath.Join(ins.Paths.BinDir(), "sing-box"),
-		ConfigDir: configDir,
-		LogDir:    logDir,
-	}
-	return ins.Services.InstallUnit(ctx, UnitSingBoxTemplate, SingBoxUnit(sbCfg))
+	cfg := MihomoUnitConfig{Binary: filepath.Join(ins.Paths.BinDir(), "mihomo"), ConfigDir: ins.mihomoConfigDir()}
+	return ins.Services.InstallUnit(ctx, UnitMihomoTemplate, MihomoUnit(cfg))
 }
 
 // StageFinalize ports install_stage_finalize: the 5gpn-ctl

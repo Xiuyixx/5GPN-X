@@ -103,11 +103,11 @@ sudo /opt/5gpn/bin/5gpn-ctl --setup-tgbot
 | 路径 | 说明 |
 | --- | --- |
 | `/opt/5gpn-source` | 默认固定提交源码目录（与运行数据分离） |
-| `/opt/5gpn` | 运行时主目录（`bin/5gpn-ctl`、`bin/5gpn-go`、`bin/sing-box` 等） |
+| `/opt/5gpn` | 运行时主目录（`bin/5gpn-ctl`、`bin/5gpn-go`、`bin/mihomo` 等） |
 | `/opt/5gpn/etc/5gpn-go.json` | Go 统一配置（`PGW_GO_CONFIG` 可覆盖） |
 | `/opt/5gpn/etc/current-exit` | 当前出口 |
 | `/opt/5gpn/etc/tgbot.env` | Bot Token 和管理员 ID（权限 600） |
-| `/opt/5gpn/etc/sing-box/` | 每出口一个 sing-box 桥配置 |
+| `/opt/5gpn/etc/mihomo/` | 每出口一个 Mihomo 桥配置 |
 | `/opt/5gpn/www/` | iOS 描述文件静态文件 |
 | `/etc/5gpn/rules.conf` | 智能分流规则（`FINAL` 必须最后一行） |
 | `/etc/5gpn/rulesets/` | 规则集缓存（sha256 内容寻址命名） |
@@ -128,9 +128,9 @@ sudo /opt/5gpn/bin/5gpn-ctl --setup-tgbot
 | `5gpn-ios-profile.socket` + `5gpn-ios-profile@.service` | iOS 描述文件 HTTP（`:8111`，socket 激活） |
 | `update-mosdns-rules.timer` + `update-mosdns-rules.service` | 每周日 03:00 更新内置规则集 |
 | `certbot.timer` | 证书续期 |
-| `5gpn-singbox@.service` | 每出口一个 sing-box SOCKS5 桥实例（`1.14.7`） |
+| `5gpn-mihomo@.service` | 每出口一个 Mihomo SOCKS5 桥实例（`1.19.35`） |
 
-已退役，不再安装或运行：`mosdns`、`sniproxy`、`wa-shim`、`quic-proxy.service`（UDP `:443` 改由 `5gpn-go.service` 进程内提供，没有独立的 QUIC 二进制）、`5gpn-mihomo@.service`、`5gpn-exit.service`。
+已退役，不再安装或运行：`mosdns`、`sniproxy`、`wa-shim`、`quic-proxy.service`（UDP `:443` 改由 `5gpn-go.service` 进程内提供，没有独立的 QUIC 二进制）、`5gpn-singbox@.service`、`5gpn-exit.service`。
 
 ### 端口
 
@@ -198,14 +198,14 @@ sudo /opt/5gpn/bin/5gpn-ctl --update-rules
 
 **服务、证书或 DoT 出问题？** 先看 [安装与排障指南](INSTALL.md#5-失败排查)。
 
-**从旧版本升级？** 旧 sing-box 出口的迁移限制：旧 sing-box 服务和二进制会被移除，旧配置备份到 `/var/lib/5gpn/exits/singbox-backup/`。URI 出口需用原节点链接重新 `--add-exit`；`rules.conf` 保留，出口补齐后重新 `--set-rules` / `--set-exit`。当前 WireGuard 出口不受影响。
+**从旧版本升级？** 请阅读[迁移说明](INSTALL.md#首次迁移到-mihomo)。每个节点使用独立的 `5gpn-mihomo@<ID>.service`，配置由节点源数据生成；中文名称使用 `u.` 加 UTF-8 十六进制编码。切换默认出口不停止其他节点。用 `systemctl list-units '5gpn-mihomo@*.service'` 检查实例。
 
 ## 运行原理
 
 - `172.22.0.0/16` 客户端把 DNS/DoT 指向网关。
 - Go DNS 管线：国内域名走国内 DNS 返回真实地址直连；其余域名返回网关地址，流量进入 TCP/QUIC 代理；所有来源的 AAAA 查询返回 NOERROR/NODATA。
 - 网关接管 `:80`/`:443` TCP 与 `:443` UDP QUIC，peek SNI/Host 还原目标后按单一策略引擎重新拨号；出站由当前出口控制，出口切换基于 `ip rule fwmark` + 独立路由表，只影响代理进程出站，不影响 SSH、DNS、证书续期。
-- URI 类出口由锁定版 sing-box 桥接（SOCKS5）提供，网关按单一策略引擎分流，无 TUN。
+- URI 类出口由锁定版 Mihomo 桥接（SOCKS5）提供，网关按单一策略引擎分流，无 TUN。
 - `push.apple.com` 及其子域默认返回真实地址，避免 APNs 的 TCP/5223 连接被送到不支持该端口的网关；`push.apple.com` 与 `dns.google` 等内置例外不可被自定义规则或显式 `--proxy-domain` 覆盖。
 - Gmail/Googlemail、iCloud 和 Outlook 常用收发服务器默认返回真实 IPv4，由设备直接连接，不经代理节点。
   - 精确匹配 `imap`、`smtp`、`pop` 下的 `gmail.com` / `googlemail.com` 邮件主机（如 `imap.gmail.com`），以及 `imap.mail.me.com`、`smtp.mail.me.com`、`outlook.office365.com`、`smtp-mail.outlook.com`、`smtp.office365.com`。

@@ -8,11 +8,9 @@ import (
 	"time"
 )
 
-// Memory sampling: the LOWMEM (<=1GB host) measurement hook
-// (spike §8 item 7, plan §3.4.4). The sing-box official binary is
-// 76MB on disk; what it costs resident on a <=1GB host must be
-// measured on the server — this package only wires the collection
-// and reporting so the server run can record it. Nothing here
+// Memory sampling: the LOWMEM (<=1GB host) measurement hook.
+// The resident cost of mihomo must be measured on the server;
+// this package only wires collection and reporting. Nothing here
 // guesses at a limit: SampleRSS reads the live process, Record
 // keeps the samples, and the caller (the management plane / a
 // periodic ticker) decides what LOWMEM policy, if any, the numbers

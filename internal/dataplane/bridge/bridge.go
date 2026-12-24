@@ -1,61 +1,26 @@
-// Package bridge renders one minimal sing-box bridge configuration
-// per exit, from the mapped objects in internal/dataplane/outbounds.
-//
-// One exit = one sing-box process = one configuration:
-//
-//	{
-//	  "log": {"level": "warn"},
-//	  "inbounds": [
-//	    {"type": "socks", "tag": "socks-in",
-//	     "listen": "127.0.0.1", "listen_port": <socksPort>}
-//	  ],
-//	  "outbounds": [<the exit's outbound>],
-//	  "route": {"final": "<exit tag>"}
-//	}
-//
-// The Go side dials 127.0.0.1:<socksPort> with a SOCKS5 CONNECT for
-// the target domain (TCP) or a UDP ASSOCIATE (UDP); sing-box only
-// speaks the exit protocol. There is deliberately no TUN inbound,
-// no sniff rule, no route.rules and no rule-set in this config —
-// takeover, sniffing and routing all live in Go (M13 route (ii);
-// see NEXT_ALIGNMENT.md §1.6).
-//
-// "route.final" is the default destination for the socks inbound,
-// not a routing rule: no rules are ever emitted. It is present on
-// every bridge config, not only WireGuard ones, so the inbound's
-// destination is explicit and does not depend on sing-box's
-// "first outbound" default. For a WireGuard exit it is also the
-// only way to name a destination at all: a WireGuard exit has no
-// outbound, only an endpoint, so without a final the socks inbound
-// would have nowhere to send traffic. (Whether sing-box accepts
-// an endpoint tag as route.final at runtime still needs a live run
-// on the server; `sing-box check` accepts it — see TestSingBoxCheck.)
-//
-// Port allocation is the caller's job (the process-management
-// module owns the per-exit port); this package only validates the
-// port it is given.
+// Package bridge renders one loopback-only Mihomo SOCKS bridge per exit.
+// JSON is a YAML subset and also supports the manager's JSON validation.
 package bridge
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
 	"github.com/Xiuyixx/5GPN-X/internal/migrate"
 )
 
-// SocksInboundTag is the tag of the SOCKS inbound in every bridge config.
+// SocksInboundTag remains for callers; socks-port has no inbound tag.
 const SocksInboundTag = "socks-in"
 
 // BridgeListen is the only address a bridge SOCKS inbound listens
 // on: loopback. The bridge is never exposed beyond the host.
 const BridgeListen = "127.0.0.1"
 
-// Config renders the minimal bridge configuration for one exit.
-// tag is the sing-box tag for the exit's outbound/endpoint (normally
-// the exit name); socksPort is the loopback port the SOCKS inbound
-// listens on, allocated by the caller.
+// Config renders one TCP/UDP SOCKS listener, no control API or TUN.
 func Config(tag string, m outbounds.Mapped, socksPort int) ([]byte, error) {
 	if err := validateBridgeArgs(tag, socksPort); err != nil {
 		return nil, err
@@ -66,36 +31,32 @@ func Config(tag string, m outbounds.Mapped, socksPort int) ([]byte, error) {
 	if m.Outbound != nil && m.Endpoint != nil {
 		return nil, fmt.Errorf("bridge config for %q: both outbound and endpoint mapped", tag)
 	}
-	cfg := map[string]any{
-		// warn, not info: info logs every inbound/outbound
-		// connection, which grew the bridge log to gigabytes
-		// under scanner traffic; warn keeps errors visible
-		// while the per-connection lines stay out.
-		"log": map[string]any{"level": "warn"},
-		"inbounds": []any{
-			map[string]any{
-				"type":        "socks",
-				"tag":         SocksInboundTag,
-				"listen":      BridgeListen,
-				"listen_port": socksPort,
-			},
-		},
-		// Default destination for the socks inbound (see file header).
-		"route": map[string]any{"final": tag},
+	if m.Tag() != tag {
+		return nil, fmt.Errorf("bridge tag %q does not match proxy name %q", tag, m.Tag())
 	}
-	switch {
-	case m.Outbound != nil:
-		cfg["outbounds"] = []any{m.Outbound}
-	case m.Endpoint != nil:
-		cfg["endpoints"] = []any{m.Endpoint}
+	proxy := map[string]any(m.Outbound)
+	if proxy == nil {
+		proxy = m.Endpoint
+	}
+	// Rule targets use a comma-delimited grammar with reserved built-ins.
+	// Encode untrusted exit names, preserving identity for config adoption.
+	proxy = maps.Clone(proxy)
+	name := "exit-" + base64.RawURLEncoding.EncodeToString([]byte(tag))
+	proxy["name"] = name
+	cfg := map[string]any{
+		"socks-port": socksPort, "mixed-port": 0, "allow-lan": false, "bind-address": BridgeListen,
+		"mode": "rule", "log-level": "warning", "ipv6": true,
+		"profile": map[string]bool{"store-selected": false, "store-fake-ip": false},
+		"dns":     map[string]any{"enable": false, "fallback-filter": map[string]bool{"geoip": false}},
+		"proxies": []any{proxy},
+		// Mihomo skips a match on a TCP-only proxy for UDP, then defaults
+		// to DIRECT if no rule remains. Never let that bypass the exit.
+		"rules": []string{"MATCH," + name, "MATCH,REJECT"},
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }
 
-// ConfigForURI parses raw (a proxy share URI) and renders the bridge
-// configuration for it. Warnings from the mapping (socks5h remote
-// DNS, dropped quic/httpupgrade transport) are returned alongside
-// the config; the caller should surface them.
+// ConfigForURI also returns any warnings about URI semantics.
 func ConfigForURI(tag, raw string, socksPort int) ([]byte, []string, error) {
 	m, err := outbounds.FromURI(tag, raw)
 	if err != nil {
@@ -123,7 +84,7 @@ func ConfigForExit(tag string, e *egress.Exit, socksPort int) ([]byte, []string,
 }
 
 // ConfigForWireGuard renders the bridge configuration for one
-// WireGuard exit (endpoint form; see file header).
+// WireGuard exit.
 func ConfigForWireGuard(tag string, wg migrate.WireGuardExit, socksPort int) ([]byte, error) {
 	m, err := outbounds.FromWireGuard(tag, wg)
 	if err != nil {

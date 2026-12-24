@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,7 +118,12 @@ func (u *uninstaller) run(ctx context.Context) error {
 				continue
 			}
 			name := strings.TrimSuffix(e.Name(), ".type")
-			_ = u.stopUnit(ctx, "5gpn-mihomo@"+name+".service")
+			if process.ValidateInstanceName(name) != nil {
+				continue
+			}
+			unit := "5gpn-mihomo@" + process.InstanceID(name) + ".service"
+			_ = u.stopUnit(ctx, unit)
+			_ = u.disableUnit(ctx, unit)
 			_ = u.stopUnit(ctx, "5gpn-singbox@"+name+".service")
 		}
 	}

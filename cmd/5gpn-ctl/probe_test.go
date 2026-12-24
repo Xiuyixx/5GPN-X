@@ -101,11 +101,11 @@ func probeTestEnv(t *testing.T, rules string, bridgePort int) *testEnv {
 	if err != nil {
 		t.Fatalf("BridgeConfig: %v", err)
 	}
-	cfgDir := filepath.Join(e.dir, "sing-box")
+	cfgDir := filepath.Join(e.dir, "mihomo")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "testn2.json"), cfgBytes, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, "testn2.yaml"), cfgBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	e.cli.Dataplane = process.NewManager(process.Config{
@@ -170,7 +170,7 @@ func TestProbeLayer3ReportsDeadBridgeMissing(t *testing.T) {
 func TestProbeAdoptIsReadOnly(t *testing.T) {
 	// N2-4: probing must not start a bridge. The config dir
 	// still holds only the staged config afterwards, and no
-	// sing-box process was started (the dataplane manager has
+	// mihomo process was started (the dataplane manager has
 	// no instance beyond the adopted one — and with a dead
 	// bridge, none at all).
 	ln := startSocksGreetingServer(t)
@@ -183,11 +183,11 @@ func TestProbeAdoptIsReadOnly(t *testing.T) {
 	if got := dp.UsedPorts(); len(got) != 0 {
 		t.Fatalf("probe allocated ports %v, want none (adopt-only)", got)
 	}
-	entries, err := os.ReadDir(filepath.Join(e.dir, "sing-box"))
+	entries, err := os.ReadDir(filepath.Join(e.dir, "mihomo"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "testn2.json" {
-		t.Fatalf("config dir = %v, want only the staged testn2.json", entries)
+	if len(entries) != 1 || entries[0].Name() != "testn2.yaml" {
+		t.Fatalf("config dir = %v, want only the staged testn2.yaml", entries)
 	}
 }

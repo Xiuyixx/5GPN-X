@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+func TestMihomoDefaultPaths(t *testing.T) {
+	if DefaultBinaryPath != "/opt/5gpn/bin/mihomo" || ConfigPathFor("", "jp") != "/opt/5gpn/etc/mihomo/jp.yaml" || LogPathFor("", "jp") != "/var/log/5gpn/mihomo-jp.log" {
+		t.Fatalf("unexpected mihomo paths: %s %s %s", DefaultBinaryPath, ConfigPathFor("", "jp"), LogPathFor("", "jp"))
+	}
+}
+
 func TestStartStopLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	inst := testInstance(t, dir, nil)
@@ -43,14 +49,14 @@ func TestStartStopLifecycle(t *testing.T) {
 	}
 }
 
-func TestStartFailsOnBadConfigWithSingBoxOutput(t *testing.T) {
+func TestStartFailsOnBadConfigWithMihomoOutput(t *testing.T) {
 	dir := t.TempDir()
 	inst := testInstance(t, dir, func(c *Config) {
-		c.ConfigPath = writeConfig(t, dir, "bad.json", `{"BAD_CONFIG": true}`)
+		c.ConfigPath = writeConfig(t, dir, "bad.yaml", `{"BAD_CONFIG": true}`)
 	})
 	err := inst.Start(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "invalid config") {
-		t.Fatalf("start with bad config should carry sing-box output, got %v", err)
+		t.Fatalf("start with bad config should carry mihomo output, got %v", err)
 	}
 	if inst.Running() {
 		t.Fatalf("bad config must not leave a process running")
@@ -99,7 +105,7 @@ func TestLogCaptureAndRotation(t *testing.T) {
 	// Give the stub a moment to print its startup lines.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if strings.Contains(inst.LastOutput(), "sing-box starting") {
+		if strings.Contains(inst.LastOutput(), "mihomo starting") {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -114,7 +120,7 @@ func TestLogCaptureAndRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "sing-box starting") {
+	if !strings.Contains(string(data), "mihomo starting") {
 		t.Fatalf("new log should contain startup lines, got %q", string(data))
 	}
 }
@@ -197,12 +203,12 @@ func TestStopDuringBackoffDoesNotRestart(t *testing.T) {
 }
 
 func TestValidateInstanceName(t *testing.T) {
-	for _, bad := range []string{"", "has space", "a/b", "a.b", "ünicode"} {
+	for _, bad := range []string{"", "has space", "a/b", "a.b", "bad@name"} {
 		if err := ValidateInstanceName(bad); err == nil {
 			t.Fatalf("name %q should be rejected", bad)
 		}
 	}
-	for _, good := range []string{"smart", "jp-1", "node_2"} {
+	for _, good := range []string{"smart", "jp-1", "node_2", "香港"} {
 		if err := ValidateInstanceName(good); err != nil {
 			t.Fatalf("name %q should be accepted: %v", good, err)
 		}
@@ -238,11 +244,11 @@ func TestCrashBudgetResetsAfterHealthyRun(t *testing.T) {
 			CrashResetWindow: 10 * time.Millisecond,
 		}
 		// The stub exits too fast to outlast any window
-		// reliably, so the "run" invocation is a 50ms sleeper
+		// reliably, so the "-d" invocation is a 50ms sleeper
 		// that then crashes: every run is a healthy 50ms run,
 		// five times the window. (check still runs the stub.)
 		c.Command = func(name string, args ...string) *exec.Cmd {
-			if len(args) > 0 && args[0] == "run" {
+			if len(args) > 0 && args[0] == "-d" {
 				return exec.Command("sh", "-c", "sleep 0.05; exit 3")
 			}
 			return exec.Command(name, args...)

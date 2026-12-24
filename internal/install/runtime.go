@@ -47,10 +47,10 @@ type RuntimeConfig struct {
 	// Domain is the DoT domain (the Gateway's self-connect guard
 	// host). "" means no host guard.
 	Domain string
-	// SingBox is the base config for the per-exit bridge manager.
+	// Mihomo is the base config for the per-exit bridge manager.
 	// Zero means the process defaults (binary
-	// /opt/5gpn/bin/sing-box, configs /opt/5gpn/etc/sing-box).
-	SingBox process.Config
+	// /opt/5gpn/bin/mihomo, configs /opt/5gpn/etc/mihomo).
+	Mihomo process.Config
 	// BridgeValidator replaces the bridge registration-gate
 	// validation (tests only). Nil means the real end-to-end
 	// probe (GET /generate_204 through the new bridge).
@@ -78,7 +78,7 @@ type RuntimeConfig struct {
 
 // Runtime is the assembled gateway: one shared hint.Store, one
 // shared ingress.ACMEChallenges, the Gateway, the QUIC server, the
-// DNS server and the sing-box bridge engine, all wired to each other
+// DNS server and the mihomo bridge engine, all wired to each other
 // exactly once. Build it with NewRuntime; run it with Serve.
 type Runtime struct {
 	hints      *hint.Store
@@ -86,7 +86,7 @@ type Runtime struct {
 	gateway    *ingress.Gateway
 	quicServer *quic.Server
 	dnsServer  *dns.Server
-	engine     *SingBoxEngine
+	engine     *MihomoEngine
 	registry   *egress.Registry
 	manager    *manage.Manager
 	logf       func(format string, args ...any)
@@ -110,8 +110,8 @@ type Runtime struct {
 //     Shim is started anywhere in this package);
 //   - the QUIC server is built in-process with the shared hints and
 //     an egress function that resolves proxy decisions to the
-//     exit's sing-box bridge SOCKS5 UDP dialer;
-//   - the sing-box bridge engine is registered as the
+//     exit's mihomo bridge SOCKS5 UDP dialer;
+//   - the mihomo bridge engine is registered as the
 //     manage.ExitEngine and its bridge-backed prober as the exit
 //     store prober;
 //   - the legacy sing-box stopper is registered on the manager:
@@ -136,7 +136,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	if cfg.Manager != nil {
 		preferIPv4 = cfg.Manager.Snapshot().IPv4Preferred()
 	}
-	engine := NewSingBoxEngine(process.NewManager(cfg.SingBox), registry)
+	engine := NewMihomoEngine(process.NewManager(cfg.Mihomo), registry)
 	engine.syncDialers(preferIPv4, nil)
 	if cfg.BridgeValidator != nil {
 		engine.Manager().WithValidator(cfg.BridgeValidator)
@@ -400,7 +400,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 
 // syncDialers updates the live registry without mutating dialers already
 // in use. Only the cached host route probe applies to DIRECT.
-func (e *SingBoxEngine) syncDialers(preferIPv4 bool, names []string) {
+func (e *MihomoEngine) syncDialers(preferIPv4 bool, names []string) {
 	// DIRECT construction at startup warms the process-wide route cache.
 	hasV6 := !preferIPv4 && egress.ProbeLocalIPv6()
 	e.dialMu.Lock()
@@ -438,7 +438,7 @@ func (e *SingBoxEngine) syncDialers(preferIPv4 bool, names []string) {
 	}
 }
 
-func (e *SingBoxEngine) udpDialer(action string) (egress.UDPDialer, bool) {
+func (e *MihomoEngine) udpDialer(action string) (egress.UDPDialer, bool) {
 	e.dialMu.Lock()
 	defer e.dialMu.Unlock()
 	if action == "" || action == egress.Direct {
@@ -614,8 +614,8 @@ func (r *Runtime) QUICServer() *quic.Server { return r.quicServer }
 // empty).
 func (r *Runtime) DNS() *dns.Server { return r.dnsServer }
 
-// Engine returns the sing-box bridge engine.
-func (r *Runtime) Engine() *SingBoxEngine { return r.engine }
+// Engine returns the mihomo bridge engine.
+func (r *Runtime) Engine() *MihomoEngine { return r.engine }
 
 // Registry returns the egress dialer registry.
 func (r *Runtime) Registry() *egress.Registry { return r.registry }
@@ -654,30 +654,54 @@ func (r *Runtime) ApplyCurrentExit(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read current exit: %w", err)
 	}
-	switch name {
-	case egress.Local, egress.Direct, "direct":
-		// No bridge to bring up, but the live exit is still
-		// local: publish it so a Bot switch to local can be
-		// verified the same way as a named exit.
-		r.publishLiveExit(egress.Local)
-		return nil
-	case "":
-		// Unknown default: the full chain still applies, so the
-		// bridges for exits the rules reference are pre-started.
-		if err := r.manager.PreStartRuleExits(ctx); err != nil {
-			return fmt.Errorf("pre-start rule exits: %w", err)
+	if name == "" || name == egress.Direct || name == "direct" {
+		name = egress.Local
+	}
+	if name != egress.Local {
+		if err := r.engine.Apply(ctx, name); err != nil {
+			return fmt.Errorf("bring up current exit %q: %w", name, err)
 		}
-		// No default known: the effective live exit is local.
-		r.publishLiveExit(egress.Local)
-		return nil
+		addr, _ := r.engine.SocksAddr(name)
+		r.logf("runtime: current exit %q bridge up (%s)", name, addr)
 	}
-	if err := r.engine.Apply(ctx, name); err != nil {
-		return fmt.Errorf("bring up current exit %q: %w", name, err)
-	}
-	addr, _ := r.engine.SocksAddr(name)
-	r.logf("runtime: current exit %q bridge up (%s)", name, addr)
 	r.publishLiveExit(name)
 	return nil
+}
+
+// Start every configured node independently, including non-default application
+// routes. One unavailable node cannot prevent DNS or other listeners starting.
+func (r *Runtime) startNodes(ctx context.Context) {
+	names, err := r.manager.ExitStore().Names()
+	if err != nil {
+		r.logf("mihomo: list exits: %v", err)
+		return
+	}
+	current, err := r.manager.ExitStore().CurrentExit()
+	if err != nil {
+		r.logf("mihomo: current exit: %v", err)
+		return
+	}
+	for i, n := range names {
+		if n == current {
+			names[0], names[i] = names[i], names[0]
+			break
+		}
+	}
+	if current == egress.Local {
+		r.publishLiveExit(current)
+	}
+	for _, name := range names {
+		if name == egress.Local || name == egress.Direct || ctx.Err() != nil {
+			continue
+		}
+		if err := r.engine.Apply(ctx, name); err != nil {
+			r.logf("mihomo: exit %q unavailable: %v", name, err)
+			continue
+		}
+		if now, err := r.manager.ExitStore().CurrentExit(); err == nil && name == now {
+			r.publishLiveExit(name)
+		}
+	}
 }
 
 // Serve runs the Gateway, the QUIC server and the DNS server until
@@ -686,11 +710,6 @@ func (r *Runtime) ApplyCurrentExit(ctx context.Context) error {
 // cmd/5gpn-go's runAll. The whatsapp Shim is deliberately not
 // started: the Gateway owns :443 (REWRITE_PLAN §11).
 //
-// Before any listener starts, Serve applies the current exit
-// (ApplyCurrentExit): a named current exit with no bridge in this
-// process would fail-closed on every connection, so a bridge that
-// cannot be brought up is a loud startup failure, not a silently
-// degraded gateway.
 // startupGrace bounds the window in which a component failure is
 // treated as a startup failure (F7-02/S1): an initial bind failure
 // returns within milliseconds, so 2s is ample, and a component
@@ -699,11 +718,13 @@ func (r *Runtime) ApplyCurrentExit(ctx context.Context) error {
 const startupGrace = 2 * time.Second
 
 func (r *Runtime) Serve(ctx context.Context) error {
-	if err := r.ApplyCurrentExit(ctx); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if r.manager != nil && r.engine.Manager().Managed() {
+		go r.startNodes(ctx)
+	} else if err := r.ApplyCurrentExit(ctx); err != nil {
+		return err
+	}
 
 	// P4: reconcile the fgpn firewall table before any listener
 	// starts (best-effort: nft missing or unprivileged must never

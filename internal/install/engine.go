@@ -16,8 +16,8 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/manage"
 )
 
-// SingBoxEngine is the production manage.ExitEngine (M13): it runs
-// one sing-box SOCKS5 bridge instance per exit through
+// MihomoEngine is the production manage.ExitEngine (M13): it runs
+// one mihomo SOCKS5 bridge instance per exit through
 // process.Manager and keeps the TCP dialer registry in sync, so the
 // Gateway can dial through the exit it was told to use.
 //
@@ -26,8 +26,7 @@ import (
 //     exit name, and registers its upstream endpoint with the
 //     bridge-backed prober so --check-exits probes through the
 //     bridge instead of at the bare endpoint.
-//   - Down stops the bridge but keeps its config and SOCKS port, so
-//     a later Up is a plain Start (exits.sh exit_down semantics).
+//   - Down leaves systemd units running for other routes. Only Remove retires a node.
 //   - Apply brings the named exit up. "local"/"direct" need no
 //     bridge and are no-ops; anything else is loaded through
 //     LoadExit. The policy engine itself is not a bridge (a legacy
@@ -36,7 +35,7 @@ import (
 // A nil registry means "no Gateway to keep in sync" (the engine
 // still manages instances); a nil LoadExit means Apply only supports
 // local/direct.
-type SingBoxEngine struct {
+type MihomoEngine struct {
 	mgr      *process.Manager
 	registry *egress.Registry
 	prober   *BridgeProber
@@ -56,21 +55,21 @@ type SingBoxEngine struct {
 
 // SetPreferIPv4 records the prefer_ipv4 setting registerDialer
 // applies to newly registered SOCKS5 dialers.
-func (e *SingBoxEngine) SetPreferIPv4(v bool) {
+func (e *MihomoEngine) SetPreferIPv4(v bool) {
 	e.dialMu.Lock()
 	defer e.dialMu.Unlock()
 	e.allowIPv6 = !v
 }
 
-func (e *SingBoxEngine) ipv4Preferred() bool {
+func (e *MihomoEngine) ipv4Preferred() bool {
 	e.dialMu.Lock()
 	defer e.dialMu.Unlock()
 	return !e.allowIPv6
 }
 
-// NewSingBoxEngine returns an engine for mgr. registry may be nil.
-func NewSingBoxEngine(mgr *process.Manager, registry *egress.Registry) *SingBoxEngine {
-	e := &SingBoxEngine{mgr: mgr, registry: registry, prober: NewBridgeProber(), probeIPv6: egress.ProbeSocks5IPv6, registered: make(map[string]struct{})}
+// NewMihomoEngine returns an engine for mgr. registry may be nil.
+func NewMihomoEngine(mgr *process.Manager, registry *egress.Registry) *MihomoEngine {
+	e := &MihomoEngine{mgr: mgr, registry: registry, prober: NewBridgeProber(), probeIPv6: egress.ProbeSocks5IPv6, registered: make(map[string]struct{})}
 	// M27: an adopted bridge that restarts on a new port leaves the
 	// gateway dialing the old port unless the dialer is
 	// re-registered — wire the manager's hook to do it.
@@ -85,7 +84,7 @@ func NewSingBoxEngine(mgr *process.Manager, registry *egress.Registry) *SingBoxE
 // process.Manager.WithSocksAddrChanged. It touches only the
 // registry (never the bridge manager), so it cannot deadlock with
 // the watcher's lock.
-func (e *SingBoxEngine) OnSocksAddrChanged(name, addr string) {
+func (e *MihomoEngine) OnSocksAddrChanged(name, addr string) {
 	if e.registry == nil || addr == "" {
 		return
 	}
@@ -94,7 +93,7 @@ func (e *SingBoxEngine) OnSocksAddrChanged(name, addr string) {
 	e.registerSOCKSLocked(name, addr, true)
 }
 
-func (e *SingBoxEngine) registerSOCKSLocked(name, addr string, force bool) {
+func (e *MihomoEngine) registerSOCKSLocked(name, addr string, force bool) {
 	e.registered[name] = struct{}{}
 	if !force {
 		old, _ := e.registry.Get(name)
@@ -125,20 +124,20 @@ func (e *SingBoxEngine) registerSOCKSLocked(name, addr string, force bool) {
 	}()
 }
 
-var _ manage.ExitEngine = (*SingBoxEngine)(nil)
+var _ manage.ExitEngine = (*MihomoEngine)(nil)
 
 // Manager returns the underlying bridge manager.
-func (e *SingBoxEngine) Manager() *process.Manager { return e.mgr }
+func (e *MihomoEngine) Manager() *process.Manager { return e.mgr }
 
 // Prober returns the bridge-backed prober: install it on the exit
 // store with manage.ExitStore.SetProber (or
 // manage.Manager.SetExitProber) so --check-exits probes through the
 // registered bridges.
-func (e *SingBoxEngine) Prober() *BridgeProber { return e.prober }
+func (e *MihomoEngine) Prober() *BridgeProber { return e.prober }
 
 // SocksAddr returns the loopback SOCKS5 address of the running
 // bridge for name ("", false when there is none).
-func (e *SingBoxEngine) SocksAddr(name string) (string, bool) {
+func (e *MihomoEngine) SocksAddr(name string) (string, bool) {
 	if e.mgr == nil {
 		return "", false
 	}
@@ -154,7 +153,7 @@ func (e *SingBoxEngine) SocksAddr(name string) (string, bool) {
 }
 
 // Up implements manage.ExitEngine.
-func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
+func (e *MihomoEngine) Up(ctx context.Context, exit *egress.Exit) error {
 	if exit == nil {
 		return fmt.Errorf("exit is required")
 	}
@@ -163,16 +162,24 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 		return nil
 	case egress.TypeRouter:
 		// A legacy router-typed exit has no bridge: the policy
-		// engine lives in the gateway process, not in sing-box.
+		// engine lives in the gateway process, not in mihomo.
 		// Up is a no-op, exactly like Down and Apply treat it.
 		return nil
 	}
 	if e.mgr == nil {
-		return fmt.Errorf("no sing-box bridge manager wired")
+		return fmt.Errorf("no mihomo bridge manager wired")
 	}
 	mapped, err := outbounds.FromExit(exit.Name, exit)
 	if err != nil {
 		return err
+	}
+	if e.mgr.Managed() {
+		inst, err := e.mgr.EnsureUnit(ctx, exit.Name, mapped)
+		if err != nil {
+			return fmt.Errorf("ensure Mihomo node %q: %w", exit.Name, err)
+		}
+		e.registerDialer(exit, inst, false)
+		return nil
 	}
 	if inst, ok := e.mgr.Get(exit.Name); ok {
 		if inst.Running() {
@@ -197,7 +204,7 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 		// for Add to reallocate.
 		if _, err := os.Stat(inst.ConfigPath()); os.IsNotExist(err) {
 			if err := e.mgr.Remove(ctx, exit.Name); err != nil {
-				return fmt.Errorf("drop stale sing-box bridge %q: %w", exit.Name, err)
+				return fmt.Errorf("drop stale mihomo bridge %q: %w", exit.Name, err)
 			}
 			// Fall through to Add below, which regenerates
 			// the config from the exit definition.
@@ -212,13 +219,13 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 				// error is still fatal.
 				if _, serr := os.Stat(inst.ConfigPath()); os.IsNotExist(serr) {
 					if rerr := e.mgr.Remove(ctx, exit.Name); rerr != nil {
-						return fmt.Errorf("drop stale sing-box bridge %q: %w", exit.Name, rerr)
+						return fmt.Errorf("drop stale mihomo bridge %q: %w", exit.Name, rerr)
 					}
 					// Fall through to Add below, which
 					// regenerates the config from the exit
 					// definition.
 				} else {
-					return fmt.Errorf("start sing-box bridge %q: %w", exit.Name, err)
+					return fmt.Errorf("start mihomo bridge %q: %w", exit.Name, err)
 				}
 			} else {
 				e.registerDialer(exit, inst, true)
@@ -228,14 +235,14 @@ func (e *SingBoxEngine) Up(ctx context.Context, exit *egress.Exit) error {
 	}
 	inst, err := e.mgr.Add(ctx, exit.Name, mapped)
 	if err != nil {
-		return fmt.Errorf("add sing-box bridge %q: %w", exit.Name, err)
+		return fmt.Errorf("add mihomo bridge %q: %w", exit.Name, err)
 	}
 	e.registerDialer(exit, inst, true)
 	return nil
 }
 
 // Down implements manage.ExitEngine.
-func (e *SingBoxEngine) Down(ctx context.Context, exit *egress.Exit) error {
+func (e *MihomoEngine) Down(ctx context.Context, exit *egress.Exit) error {
 	_ = ctx
 	if exit == nil {
 		return fmt.Errorf("exit is required")
@@ -245,13 +252,17 @@ func (e *SingBoxEngine) Down(ctx context.Context, exit *egress.Exit) error {
 		return nil
 	}
 	if e.mgr == nil {
-		return fmt.Errorf("no sing-box bridge manager wired")
+		return fmt.Errorf("no mihomo bridge manager wired")
+	}
+	// Switching the default must never stop an independent node used by another rule.
+	if e.mgr.Managed() {
+		return nil
 	}
 	if _, ok := e.mgr.Get(exit.Name); !ok {
 		return nil
 	}
 	if err := e.mgr.Stop(exit.Name); err != nil {
-		return fmt.Errorf("stop sing-box bridge %q: %w", exit.Name, err)
+		return fmt.Errorf("stop mihomo bridge %q: %w", exit.Name, err)
 	}
 	return nil
 }
@@ -264,7 +275,7 @@ func (e *SingBoxEngine) Down(ctx context.Context, exit *egress.Exit) error {
 // the foreign process by config path). Removing an exit with no
 // bridge at all is a no-op, and the dialer and prober entries go
 // with it, so a deleted exit can never be dialed again.
-func (e *SingBoxEngine) Remove(ctx context.Context, exit *egress.Exit) error {
+func (e *MihomoEngine) Remove(ctx context.Context, exit *egress.Exit) error {
 	if exit == nil {
 		return fmt.Errorf("exit is required")
 	}
@@ -273,13 +284,13 @@ func (e *SingBoxEngine) Remove(ctx context.Context, exit *egress.Exit) error {
 		return nil
 	}
 	if e.mgr == nil {
-		return fmt.Errorf("no sing-box bridge manager wired")
+		return fmt.Errorf("no mihomo bridge manager wired")
 	}
 	if err := e.mgr.Remove(ctx, exit.Name); err != nil {
 		if errors.Is(err, process.ErrInstanceNotFound) {
 			return nil
 		}
-		return fmt.Errorf("remove sing-box bridge %q: %w", exit.Name, err)
+		return fmt.Errorf("remove mihomo bridge %q: %w", exit.Name, err)
 	}
 	if e.registry != nil {
 		e.dialMu.Lock()
@@ -294,7 +305,7 @@ func (e *SingBoxEngine) Remove(ctx context.Context, exit *egress.Exit) error {
 }
 
 // Apply implements manage.ExitEngine.
-func (e *SingBoxEngine) Apply(ctx context.Context, name string) error {
+func (e *MihomoEngine) Apply(ctx context.Context, name string) error {
 	switch name {
 	case "", "local", "direct", "DIRECT":
 		return nil
@@ -309,7 +320,7 @@ func (e *SingBoxEngine) Apply(ctx context.Context, name string) error {
 	return e.Up(ctx, exit)
 }
 
-func (e *SingBoxEngine) registerDialer(exit *egress.Exit, inst *process.Instance, restarted bool) {
+func (e *MihomoEngine) registerDialer(exit *egress.Exit, inst *process.Instance, restarted bool) {
 	if e.registry == nil {
 		return
 	}
@@ -398,4 +409,32 @@ func (p *BridgeProber) Probe(ctx context.Context, host string, port int) egress.
 		return egress.ProbeUnknown
 	}
 	return fallback.Probe(ctx, host, port)
+}
+
+// VerifyAndStart proves the node without taking ownership of another service.
+func (e *MihomoEngine) VerifyAndStart(ctx context.Context, exit *egress.Exit) error {
+	if err := manage.NewAddBridgeVerifier(e.mgr).Verify(ctx, exit); err != nil {
+		return err
+	}
+	return e.Up(ctx, exit)
+}
+
+// RenameNode validates the replacement before retiring the old unit.
+func (e *MihomoEngine) RenameNode(ctx context.Context, old string, exit *egress.Exit) error {
+	if e.mgr == nil || !e.mgr.Managed() {
+		return nil
+	}
+	if err := e.Up(ctx, exit); err != nil {
+		return err
+	}
+	if err := e.mgr.Remove(ctx, old); err != nil && !errors.Is(err, process.ErrInstanceNotFound) {
+		return errors.Join(err, e.Remove(ctx, exit))
+	}
+	if e.registry != nil {
+		e.dialMu.Lock()
+		delete(e.registered, old)
+		e.registry.Remove(old)
+		e.dialMu.Unlock()
+	}
+	return nil
 }

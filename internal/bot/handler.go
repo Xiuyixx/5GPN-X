@@ -297,8 +297,8 @@ func (h *Handler) ops() *Ops {
 			return "", fmt.Errorf("更新未启用")
 		}
 	}
-	if out.UpgradeSingBox == nil {
-		out.UpgradeSingBox = func(ctx context.Context) (string, error) {
+	if out.UpgradeMihomo == nil {
+		out.UpgradeMihomo = func(ctx context.Context) (string, error) {
 			return "", fmt.Errorf("更新未启用")
 		}
 	}
@@ -1277,7 +1277,7 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 		h.editAsync(ctx, cb, func() string { return ops.Status(ctx) },
 			func() Screen { return StatusKB() }, false)
 	case data == "act:check_update":
-		edit("🔄 正在检查更新…\n5GPN-X 已是最新时，也会检查并更新 sing-box。", Screen{Rows: [][]Button{}})
+		edit("🔄 正在检查更新…\n5GPN-X 已是最新时，也会检查并更新 Mihomo。", Screen{Rows: [][]Button{}})
 		var foundTag string
 		h.editAsync(ctx, cb, func() string {
 			has, tag, notes, err := ops.CheckUpdate(ctx)
@@ -1285,13 +1285,16 @@ func (h *Handler) handleCallback(ctx context.Context, cb CallbackQuery) error {
 				return "❌ <b>检查更新失败</b>\n" + html.EscapeString(Reason(err.Error(), 4))
 			}
 			if !has {
-				// 5GPN-X is current, but sing-box ships on its
+				// 5GPN-X is current, but mihomo ships on its
 				// own cadence: upgrade it here too, so a
-				// sing-box-only release is installable from
+				// mihomo-only release is installable from
 				// the Bot instead of waiting for the next
 				// 5GPN-X version.
-				note, err := ops.UpgradeSingBox(ctx)
+				note, err := ops.UpgradeMihomo(ctx)
 				if err != nil {
+					if note == "" {
+						note = Reason(err.Error(), 4)
+					}
 					return "✅ <b>已是最新版本</b>\n当前版本：" + html.EscapeString(versionString()) + "\n❌ " + html.EscapeString(note)
 				}
 				return "✅ <b>已是最新版本</b>\n当前版本：" + html.EscapeString(versionString()) + "\n" + html.EscapeString(note) + "。"

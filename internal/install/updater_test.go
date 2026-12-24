@@ -7,7 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Xiuyixx/5GPN-X/internal/manage"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
 	"github.com/Xiuyixx/5GPN-X/internal/updatectx"
 )
@@ -538,302 +542,247 @@ func TestUpdaterDownloadDoesNotRetryNotFound(t *testing.T) {
 	}
 }
 
-// singBoxScript is a shell-script stub standing in for the real
-// sing-box binary: `version` prints the given version.
-func singBoxScript(version string) string {
-	return "#!/bin/sh\nif [ \"$1\" = version ]; then echo \"sing-box version " + version + "\"; exit 0; fi\nexit 2\n"
+func mihomoScript(ver string) string {
+	return "#!/bin/sh\n[ \"$1\" = -v ] || exit 2\necho 'Mihomo Meta v" + ver + " linux'\n"
 }
 
-// makeSingBoxTarball builds a tar.gz with a sing-box entry whose
-// script reports version.
-func makeSingBoxTarball(t *testing.T, version string) []byte {
+func testMihomoRelease(t *testing.T, arch, version, digest string) *githubRelease {
 	t.Helper()
+	if arch == "amd64" {
+		arch = "amd64-compatible"
+	}
+	name := "mihomo-linux-" + arch + "-v" + version + ".gz"
+	url := "https://github.com/MetaCubeX/mihomo/releases/download/v" + version + "/" + name
+	var rel githubRelease
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"tag_name":"v%s","assets":[{"name":%q,"browser_download_url":%q,"digest":%q}]}`, version, name, url, digest)), &rel); err != nil {
+		t.Fatal(err)
+	}
+	return &rel
+}
+
+func TestSelectMihomoRelease(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		digest := "sha256:" + strings.Repeat("ab", 32)
+		for _, ver := range []string{"1.19.35", "1.19.36", "1.20.0"} {
+			rel := testMihomoRelease(t, arch, ver, digest)
+			got, err := selectMihomoRelease(rel, arch)
+			if err != nil || got.version != ver || got.url != rel.Assets[0].BrowserDownloadURL || got.digest != digest {
+				t.Fatalf("%s %s: %+v %v", arch, ver, got, err)
+			}
+		}
+		for _, bad := range []string{"1.19.34", "1.20", "1.20.0-beta", "v1.20.0"} {
+			if _, err := selectMihomoRelease(testMihomoRelease(t, arch, bad, digest), arch); err == nil {
+				t.Fatalf("accepted %q", bad)
+			}
+		}
+		for _, bad := range []string{"", "sha256:abc", strings.Repeat("a", 64), "sha256:" + strings.Repeat("z", 64)} {
+			if _, err := selectMihomoRelease(testMihomoRelease(t, arch, "1.19.36", bad), arch); err == nil {
+				t.Fatalf("accepted digest %q", bad)
+			}
+		}
+		rel := testMihomoRelease(t, arch, "1.19.36", digest)
+		rel.Assets[0].BrowserDownloadURL = "https://example.invalid/mihomo.gz"
+		if _, err := selectMihomoRelease(rel, arch); err == nil {
+			t.Fatal("accepted unofficial URL")
+		}
+	}
+}
+
+type mihomoTestTransport struct {
+	host      string
+	rel       *githubRelease
+	archive   []byte
+	downloads int
+}
+
+func (tr *mihomoTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body []byte
+	switch {
+	case r.URL.String() == tr.host+"/repos/MetaCubeX/mihomo/releases/latest":
+		body, _ = json.Marshal(tr.rel)
+	case r.URL.String() == tr.rel.Assets[0].BrowserDownloadURL:
+		tr.downloads++
+		body = tr.archive
+	case strings.HasPrefix(r.URL.String(), tr.host+"/"):
+		return http.DefaultTransport.RoundTrip(r)
+	default:
+		return nil, fmt.Errorf("unexpected URL %s", r.URL)
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
+}
+
+type mihomoTestCtl struct {
+	*fakeUpdaterSystemctl
+	failStatus bool
+}
+
+func (c *mihomoTestCtl) Status(ctx context.Context, unit string) string {
+	if unit == MihomoUnitName("off") || (c.failStatus && len(c.restarts) == 1) {
+		return "inactive"
+	}
+	return c.fakeUpdaterSystemctl.Status(ctx, unit)
+}
+
+func mihomoTestEnv(t *testing.T) (*Updater, *mihomoTestCtl, *mihomoTestTransport, *[]string) {
+	t.Helper()
+	tarball, sums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
+	srv := fakeGitHub(t, tarball, sums, name)
+	bin, backup := testUpdaterEnv(t)
+	u, fake, notices, _ := newTestUpdater(t, srv, bin, backup, nil)
+	if err := os.WriteFile(filepath.Join(bin, "mihomo"), []byte(mihomoScript("1.19.35")), 0755); err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	body := singBoxScript(version)
-	if err := tw.WriteHeader(&tar.Header{Name: "sing-box", Mode: 0o755, Size: int64(len(body))}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write([]byte(body)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tw.Close(); err != nil {
+	if _, err := io.WriteString(gz, mihomoScript("1.19.36")); err != nil {
 		t.Fatal(err)
 	}
 	if err := gz.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return buf.Bytes()
+	tr := &mihomoTestTransport{host: srv.URL, rel: testMihomoRelease(t, runtime.GOARCH, "1.19.36", fmt.Sprintf("sha256:%x", sha256.Sum256(buf.Bytes()))), archive: buf.Bytes()}
+	u.cfg.HTTPClient = &http.Client{Transport: tr}
+	ctl := &mihomoTestCtl{fakeUpdaterSystemctl: fake}
+	u.cfg.Systemctl = ctl
+	return u, ctl, tr, notices
 }
 
-// writeSingBoxBin installs a fake sing-box binary reporting
-// version into binDir.
-func writeSingBoxBin(t *testing.T, binDir, version string) {
+// A real loopback greeting verifies method selection, not just TCP availability.
+func addTestMihomoNode(t *testing.T, u *Updater, name string, reject bool) *atomic.Int32 {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(binDir, "sing-box"), []byte(singBoxScript(version)), 0o755); err != nil {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
-}
-
-// fakeGitHubWithSingBox serves the 5GPN-X release (v1.3.1) like
-// fakeGitHub, plus the sing-box latest release (tag) and the
-// sing-box tarball for any arch. Pass latest="" to make the
-// sing-box API fail, and tarball=nil to make the download 404.
-func fakeGitHubWithSingBox(t *testing.T, tarball []byte, checksums, tarballName, latest string, singBoxTarball []byte) *httptest.Server {
-	t.Helper()
-	var srv *httptest.Server
-	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/Xiuyixx/5GPN-X/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"tag_name":"v1.3.1","body":"test release","assets":[
-			{"name":%q,"browser_download_url":%q},
-			{"name":%q,"browser_download_url":%q}]}`,
-			tarballName, srv.URL+"/dl/"+tarballName,
-			"5gpn-x-1.3.1-checksums.txt", srv.URL+"/dl/5gpn-x-1.3.1-checksums.txt")
-	})
-	mux.HandleFunc("/repos/SagerNet/sing-box/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-		if latest == "" {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		assetName := "sing-box-" + latest + "-linux-" + runtime.GOARCH + ".tar.gz"
-		fmt.Fprintf(w, `{"tag_name":"v%s","assets":[{"name":%q,"browser_download_url":%q}]}`,
-			latest, assetName, srv.URL+"/dl/"+assetName)
-	})
-	mux.HandleFunc("/dl/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/dl/sing-box-") {
-			if singBoxTarball == nil {
-				http.NotFound(w, r)
+	t.Cleanup(func() { ln.Close() })
+	if err := os.MkdirAll(u.cfg.MihomoConfigDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	conf := fmt.Sprintf(`{"socks-port":%d}`, ln.Addr().(*net.TCPAddr).Port)
+	if err := os.WriteFile(filepath.Join(u.cfg.MihomoConfigDir, name+".yaml"), []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var probes atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
 				return
 			}
-			w.Write(singBoxTarball)
-			return
+			c.SetDeadline(time.Now().Add(time.Second))
+			var greeting [3]byte
+			if _, err := io.ReadFull(c, greeting[:]); err == nil && greeting == [3]byte{5, 1, 0} {
+				probes.Add(1)
+				method := byte(0)
+				if reject {
+					data, _ := os.ReadFile(filepath.Join(u.cfg.BinDir, "mihomo"))
+					if strings.Contains(string(data), "1.19.36") {
+						method = 255
+					}
+				}
+				c.Write([]byte{5, method})
+			}
+			c.Close()
 		}
-		if strings.HasSuffix(r.URL.Path, ".tar.gz") {
-			w.Write(tarball)
-			return
-		}
-		fmt.Fprint(w, checksums)
-	})
-	srv = httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv
+	}()
+	return &probes
 }
 
-// A newer sing-box release exists: Apply upgrades the binary
-// before the gateway restarts, backs up the old one, and says
-// so in the result.
-func TestUpdaterApplyUpgradesSingBox(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	singBoxTarball := makeSingBoxTarball(t, "1.14.8")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.8", singBoxTarball)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.7")
-	u, _, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
-	res, err := u.Apply(context.Background(), "")
-	if err != nil {
-		t.Fatalf("Apply: %v", err)
+func TestUpgradeMihomo(t *testing.T) {
+	u, ctl, tr, notices := mihomoTestEnv(t)
+	on := addTestMihomoNode(t, u, "smart", false)
+	two := addTestMihomoNode(t, u, "z", false)
+	off := addTestMihomoNode(t, u, "off", false)
+	var m manage.Manager
+	m.SetUpdater(u)
+	msg, err := m.UpgradeMihomo(context.Background())
+	if err != nil || !strings.Contains(msg, "已升到 1.19.36") {
+		t.Fatalf("%s: %v", msg, err)
 	}
-	if !strings.Contains(res, "v1.3.1") || !strings.Contains(res, "sing-box 已升到 1.14.8") {
-		t.Fatalf("Apply result = %q, want the 5GPN-X tag and the sing-box upgrade", res)
+	if got := readFile(t, u.backupPath("mihomo", "1.19.35")); got != mihomoScript("1.19.35") {
+		t.Fatal(got)
 	}
-	// The installed binary is the new one.
-	got, err := os.ReadFile(filepath.Join(binDir, "sing-box"))
-	if err != nil {
-		t.Fatal(err)
+	if got := readFile(t, filepath.Join(u.cfg.BinDir, "mihomo")); got != mihomoScript("1.19.36") {
+		t.Fatal(got)
 	}
-	if !strings.Contains(string(got), "1.14.8") {
-		t.Fatalf("sing-box binary = %q, want the 1.14.8 stub", got)
+	if msg, err = m.UpgradeMihomo(context.Background()); err != nil || !strings.Contains(msg, "已是最新") {
+		t.Fatalf("%s: %v", msg, err)
 	}
-	// The old binary is backed up for rollback.
-	if got := readFile(t, filepath.Join(backupDir, "sing-box.1.14.7")); !strings.Contains(got, "1.14.7") {
-		t.Fatalf("sing-box backup = %q, want the 1.14.7 stub", got)
+	if strings.Join(ctl.restarts, ",") != "5gpn-mihomo@smart.service,5gpn-mihomo@z.service" || tr.downloads != 1 || on.Load() != 1 || two.Load() != 1 || off.Load() != 0 || len(*notices) != 0 {
+		t.Fatalf("restarts=%v downloads=%d probes=%d/%d/%d notices=%v", ctl.restarts, tr.downloads, on.Load(), two.Load(), off.Load(), *notices)
 	}
 }
 
-// The installed sing-box is already the latest: Apply skips the
-// download and says so, without touching the binary.
-func TestUpdaterApplyKeepsSingBoxWhenLatest(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.7", nil)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.7")
-	u, _, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
-	res, err := u.Apply(context.Background(), "")
-	if err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	if !strings.Contains(res, "sing-box 已是最新 1.14.7") {
-		t.Fatalf("Apply result = %q, want the already-latest note", res)
-	}
-	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.7") {
-		t.Fatalf("sing-box binary = %q, must be untouched", got)
-	}
-	if _, err := os.Stat(filepath.Join(backupDir, "sing-box.1.14.7")); !os.IsNotExist(err) {
-		t.Fatalf("no sing-box backup should exist when nothing was upgraded")
-	}
-}
-
-// The sing-box latest check fails: Apply still succeeds (the
-// 5GPN-X update must never fail because the optional sing-box
-// upgrade could not reach GitHub) and says the binary is unchanged.
-func TestUpdaterApplySingBoxFailureIsSoft(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "", nil)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.7")
-	u, _, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
-	res, err := u.Apply(context.Background(), "")
-	if err != nil {
-		t.Fatalf("Apply must succeed when the sing-box check fails: %v", err)
-	}
-	if !strings.Contains(res, "v1.3.1") || !strings.Contains(res, "sing-box 仍为 1.14.7") {
-		t.Fatalf("Apply result = %q, want the update and the unchanged sing-box", res)
-	}
-	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.7") {
-		t.Fatalf("sing-box binary = %q, must be untouched", got)
+func TestMihomoFailureBeforeSwap(t *testing.T) {
+	for _, mode := range []string{"digest", "pinned", "version", "api"} {
+		t.Run(mode, func(t *testing.T) {
+			u, ctl, tr, _ := mihomoTestEnv(t)
+			addTestMihomoNode(t, u, "smart", false)
+			switch mode {
+			case "digest":
+				tr.archive[0] ^= 1
+			case "pinned":
+				tr.rel = testMihomoRelease(t, runtime.GOARCH, "1.19.35", tr.rel.Assets[0].Digest)
+				if err := os.WriteFile(filepath.Join(u.cfg.BinDir, "mihomo"), []byte(mihomoScript("1.19.34")), 0755); err != nil {
+					t.Fatal(err)
+				}
+			case "version":
+				tr.rel = testMihomoRelease(t, runtime.GOARCH, "1.19.37", tr.rel.Assets[0].Digest)
+			case "api":
+				u.cfg.HTTPClient = &http.Client{}
+			}
+			old := readFile(t, filepath.Join(u.cfg.BinDir, "mihomo"))
+			if _, err := u.UpgradeMihomo(context.Background()); err == nil || len(ctl.restarts) != 0 {
+				t.Fatalf("%v %v", err, ctl.restarts)
+			}
+			if msg, err := u.Apply(context.Background(), ""); err != nil || !strings.Contains(msg, "mihomo 未更新") {
+				t.Fatalf("%s %v", msg, err)
+			}
+			if strings.Join(ctl.restarts, ",") != UnitGateway+","+UnitTgBot || readFile(t, filepath.Join(u.cfg.BinDir, "mihomo")) != old {
+				t.Fatalf("unexpected swap/restarts: %v", ctl.restarts)
+			}
+		})
 	}
 }
 
-// A newer sing-box is installed, but the post-update health
-// check fails: the rollback restores the sing-box binary too,
-// so a bad sing-box cannot strand the rolled-back gateway.
-func TestUpdaterApplyRollsBackSingBoxOnHealthFailure(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	singBoxTarball := makeSingBoxTarball(t, "1.14.8")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.8", singBoxTarball)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.7")
-	calls := 0
-	healthy := func() error {
-		calls++
-		if calls <= 2 {
-			return fmt.Errorf("DoT :853 unreachable")
-		}
-		return nil
-	}
-	u, _, notified, _ := newTestUpdater(t, srv, binDir, backupDir, healthy)
-	res, err := u.Apply(context.Background(), "")
-	if err == nil {
-		t.Fatal("Apply with a failing health check must fail")
-	}
-	if !strings.Contains(res, "回退到 1.3.0") {
-		t.Fatalf("Apply result = %q, want a rollback note", res)
-	}
-	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.7") {
-		t.Fatalf("sing-box = %q after rollback, want the 1.14.7 binary back", got)
-	}
-	if len(*notified) != 1 {
-		t.Fatalf("notified %d times, want exactly once: %v", len(*notified), *notified)
-	}
-}
-
-// 5GPN-X is already current but a newer sing-box exists:
-// UpgradeSingBox installs it, backs up the old binary, restarts
-// the gateway so the bridges run the new binary, and does not
-// restart the Bot (its binary did not change).
-func TestUpgradeSingBoxUpgradesWhenNewer(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	singBoxTarball := makeSingBoxTarball(t, "1.14.9")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.9", singBoxTarball)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.7")
-	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
-	res, err := u.UpgradeSingBox(context.Background())
-	if err != nil {
-		t.Fatalf("UpgradeSingBox: %v", err)
-	}
-	if !strings.Contains(res, "sing-box 已升到 1.14.9") {
-		t.Fatalf("UpgradeSingBox result = %q, want the upgrade note", res)
-	}
-	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.9") {
-		t.Fatalf("sing-box binary = %q, want the 1.14.9 stub", got)
-	}
-	if got := readFile(t, filepath.Join(backupDir, "sing-box.1.14.7")); !strings.Contains(got, "1.14.7") {
-		t.Fatalf("sing-box backup = %q, want the 1.14.7 stub", got)
-	}
-	// The gateway restarted (bridges pick up the new binary);
-	// the Bot did not (its binary is unchanged).
-	if len(ctl.restarts) != 1 || ctl.restarts[0] != "5gpn-go.service" {
-		t.Fatalf("restarts = %v, want only the gateway", ctl.restarts)
+func TestMihomoRollback(t *testing.T) {
+	for _, mode := range []string{"status", "socks", "joint-socks", "joint-version"} {
+		t.Run(mode, func(t *testing.T) {
+			u, ctl, _, notices := mihomoTestEnv(t)
+			ctl.failStatus = mode == "status"
+			probes := addTestMihomoNode(t, u, "a", strings.HasSuffix(mode, "socks"))
+			off := addTestMihomoNode(t, u, "off", false)
+			unit := MihomoUnitName("a")
+			want := unit + "," + unit
+			var msg string
+			var err error
+			if strings.HasPrefix(mode, "joint") {
+				if mode == "joint-version" {
+					u.cfg.VersionOf = func(context.Context, string) (string, error) { return "1.3.0", nil }
+					want = unit + "," + UnitGateway + "," + unit
+				}
+				want += "," + UnitGateway
+				msg, err = u.Apply(context.Background(), "")
+			} else {
+				msg, err = u.UpgradeMihomo(context.Background())
+			}
+			if err == nil || !strings.Contains(msg, "已回退") || len(*notices) != 1 || strings.Join(ctl.restarts, ",") != want || probes.Load() < 2 || off.Load() != 0 {
+				t.Fatalf("%s: %v restarts=%v probes=%d notices=%v", msg, err, ctl.restarts, probes.Load(), *notices)
+			}
+			for name, old := range map[string]string{"mihomo": mihomoScript("1.19.35"), "5gpn-go": "old-go\n", "5gpn-ctl": "old-ctl\n"} {
+				if got := readFile(t, filepath.Join(u.cfg.BinDir, name)); got != old {
+					t.Fatalf("%s=%q", name, got)
+				}
+			}
+		})
 	}
 }
 
-// The installed sing-box is already the latest: UpgradeSingBox
-// changes nothing and restarts nothing.
-func TestUpgradeSingBoxSkipsWhenLatest(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.9", nil)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.9")
-	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
-	res, err := u.UpgradeSingBox(context.Background())
-	if err != nil {
-		t.Fatalf("UpgradeSingBox: %v", err)
-	}
-	if !strings.Contains(res, "sing-box 已是最新 1.14.9") {
-		t.Fatalf("UpgradeSingBox result = %q, want the already-latest note", res)
-	}
-	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.9") {
-		t.Fatalf("sing-box binary = %q, must be untouched", got)
-	}
-	if len(ctl.restarts) != 0 {
-		t.Fatalf("restarts = %v, want none when nothing was upgraded", ctl.restarts)
-	}
-}
-
-// The sing-box latest check fails: UpgradeSingBox reports the
-// binary unchanged and restarts nothing (fail-soft, like Apply).
-func TestUpgradeSingBoxSoftFailureKeepsBinary(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "", nil)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.7")
-	u, ctl, _, _ := newTestUpdater(t, srv, binDir, backupDir, nil)
-	res, err := u.UpgradeSingBox(context.Background())
-	if err != nil {
-		t.Fatalf("UpgradeSingBox must not fail when the sing-box check fails: %v", err)
-	}
-	if !strings.Contains(res, "sing-box 仍为 1.14.7") {
-		t.Fatalf("UpgradeSingBox result = %q, want the unchanged note", res)
-	}
-	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.7") {
-		t.Fatalf("sing-box binary = %q, must be untouched", got)
-	}
-	if len(ctl.restarts) != 0 {
-		t.Fatalf("restarts = %v, want none on a soft failure", ctl.restarts)
-	}
-}
-
-// A newer sing-box is installed, but the post-upgrade health
-// check fails: the old binary is restored, the gateway restarts
-// on it, and the operator is notified exactly once.
-func TestUpgradeSingBoxRollsBackOnHealthFailure(t *testing.T) {
-	tarball, checksums, name := makeReleaseTarball(t, "new-go\n", "new-ctl\n")
-	singBoxTarball := makeSingBoxTarball(t, "1.14.9")
-	srv := fakeGitHubWithSingBox(t, tarball, checksums, name, "1.14.9", singBoxTarball)
-	binDir, backupDir := testUpdaterEnv(t)
-	writeSingBoxBin(t, binDir, "1.14.7")
-	calls := 0
-	healthy := func() error {
-		calls++
-		if calls <= 2 {
-			return fmt.Errorf("DoT :853 unreachable")
-		}
-		return nil
-	}
-	u, _, notified, _ := newTestUpdater(t, srv, binDir, backupDir, healthy)
-	res, err := u.UpgradeSingBox(context.Background())
-	if err == nil {
-		t.Fatal("UpgradeSingBox with a failing health check must fail")
-	}
-	if !strings.Contains(res, "已回退旧版") {
-		t.Fatalf("UpgradeSingBox result = %q, want a rollback note", res)
-	}
-	if got := readFile(t, filepath.Join(binDir, "sing-box")); !strings.Contains(got, "1.14.7") {
-		t.Fatalf("sing-box = %q after rollback, want the 1.14.7 binary back", got)
-	}
-	if len(*notified) != 1 {
-		t.Fatalf("notified %d times, want exactly once: %v", len(*notified), *notified)
+func TestApplyMihomoSuccess(t *testing.T) {
+	u, ctl, _, _ := mihomoTestEnv(t)
+	addTestMihomoNode(t, u, "a", false)
+	msg, err := u.Apply(context.Background(), "")
+	if err != nil || !strings.Contains(msg, "mihomo 已升到 1.19.36") || strings.Join(ctl.restarts, ",") != MihomoUnitName("a")+","+UnitGateway+","+UnitTgBot {
+		t.Fatalf("%s %v %v", msg, err, ctl.restarts)
 	}
 }

@@ -6,11 +6,7 @@ import (
 	"strings"
 )
 
-// Locked versions. SINGBOX_VERSION is the live lock (spike §5,
-// SHA256 pinned in internal/dataplane/process). The mihomo /
-// mosdns locks are gone (U6): the Go installer never downloaded
-// them, nothing installs or runs them, and keeping the constants
-// only kept a monthly CI check watching two dead upstreams.
+// Installer locks; Mihomo checksums are pinned in internal/dataplane/process.
 const (
 	// (services.sh). The Go toolchain is still installed by the
 	// installer because quic-proxy / 5gpn-go / 5gpn-ctl are built
@@ -20,8 +16,8 @@ const (
 	// offline or weak-network host. Keep in sync with
 	// service.GoToolchainVersion.
 	DefaultGoToolchainVersion = "1.23.12"
-	// SingBoxVersion is the locked sing-box version (spike §5).
-	SingBoxVersion = "1.14.7"
+	// MihomoVersion is the locked Mihomo version.
+	MihomoVersion = "1.19.35"
 )
 
 // Default upstream lists, identical to install.sh

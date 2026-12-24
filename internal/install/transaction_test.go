@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
-
-	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
 
 func TestUpgradeTransactionRollbackRestores(t *testing.T) {
@@ -136,6 +134,7 @@ func TestUpgradeSnapshotPathsCoversMutatedPaths(t *testing.T) {
 	p := Paths{BaseDir: "/opt/5gpn", MosdnsDir: "/etc/mosdns", SystemdDir: "/etc/systemd/system"}
 	paths := UpgradeSnapshotPaths(p, "/etc/sysctl.d/99-5gpn.conf")
 	for _, want := range []string{
+		"/etc/systemd/system/5gpn-mihomo@.service",
 		"/etc/systemd/system/update-mosdns-rules.timer",
 		"/etc/systemd/system/update-mosdns-rules.service",
 		"/etc/letsencrypt/renewal",
@@ -159,7 +158,7 @@ func TestUpgradeSnapshotPathsCoversMutatedPaths(t *testing.T) {
 func TestUpgradeSnapshotPathsCoversLegacyUnits(t *testing.T) {
 	p := Paths{BaseDir: "/opt/5gpn", MosdnsDir: "/etc/mosdns", SystemdDir: "/etc/systemd/system"}
 	paths := UpgradeSnapshotPaths(p, "/etc/sysctl.d/99-5gpn.conf")
-	for _, unit := range service.RemovedUnits() {
+	for _, unit := range retiredGatewayUnits {
 		want := "/etc/systemd/system/" + unit
 		found := false
 		for _, got := range paths {

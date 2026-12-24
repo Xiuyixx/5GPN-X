@@ -28,7 +28,7 @@ func testManager(t *testing.T) (*Manager, string) {
 	stub := writeStub(t, binDir)
 	base := Config{
 		BinaryPath:  stub,
-		ConfigDir:   filepath.Join(dir, "sing-box"),
+		ConfigDir:   filepath.Join(dir, "mihomo"),
 		LogDir:      filepath.Join(dir, "log"),
 		StopTimeout: 2 * time.Second,
 		GracePeriod: 100 * time.Millisecond,
@@ -61,12 +61,12 @@ func TestManagerAddRegistersWithPortAndConfig(t *testing.T) {
 	if !inst.Running() {
 		t.Fatalf("added instance should be running")
 	}
-	cfgPath := filepath.Join(dir, "sing-box", "jp.json")
+	cfgPath := filepath.Join(dir, "mihomo", "jp.yaml")
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatalf("bridge config should exist at %s: %v", cfgPath, err)
 	}
-	if !strings.Contains(string(data), `"listen_port": 7891`) {
+	if bridgeConfigPort(data) != 7891 {
 		t.Fatalf("bridge config should carry the allocated port, got %s", string(data))
 	}
 	if _, ok := m.Get("jp"); !ok {
@@ -104,7 +104,7 @@ func TestManagerAddValidationFailureRollsBack(t *testing.T) {
 	if _, ok := m.Get("jp"); ok {
 		t.Fatalf("failed instance must not stay registered")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sing-box", "jp.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "mihomo", "jp.yaml")); !os.IsNotExist(err) {
 		t.Fatalf("failed instance config must be deleted")
 	}
 	if got := m.UsedPorts(); len(got) != 0 {
@@ -136,7 +136,7 @@ func TestManagerRemoveDeletesConfigAndFreesPort(t *testing.T) {
 	if _, ok := m.Get("jp"); ok {
 		t.Fatalf("removed instance must be unregistered")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sing-box", "jp.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "mihomo", "jp.yaml")); !os.IsNotExist(err) {
 		t.Fatalf("removed instance config must be deleted")
 	}
 	if got := m.UsedPorts(); len(got) != 1 || got[7892] != "us" {
@@ -165,10 +165,10 @@ func TestManagerResyncPortsFromDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "sing-box"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "mihomo"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "sing-box", "old.json"), bridge, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "mihomo", "old.yaml"), bridge, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ResyncPorts(); err != nil {
@@ -205,11 +205,11 @@ func TestManagerApplyConfigPerInstance(t *testing.T) {
 	if usAfter.PID() != usPID {
 		t.Fatalf("updating jp restarted us (pid %d -> %d)", usPID, usAfter.PID())
 	}
-	usData, err := os.ReadFile(filepath.Join(dir, "sing-box", "us.json"))
+	usData, err := os.ReadFile(filepath.Join(dir, "mihomo", "us.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(usData), `"listen_port": 7892`) {
+	if bridgeConfigPort(usData) != 7892 {
 		t.Fatalf("us config changed by jp update: %s", string(usData))
 	}
 	if err := m.ApplyConfig(context.Background(), "ghost", jpCfg); err == nil {
@@ -240,120 +240,98 @@ func TestManagerHealthAll(t *testing.T) {
 	}
 }
 
-// TestFakeSingBoxProcess is the re-exec helper for the adoption
-// tests: when FAKE_SINGBOX_PROCESS=1, this test binary acts as a
-// sing-box that REALLY listens on its SOCKS port. The shell-script
+// TestFakeMihomoProcess is the re-exec helper for the adoption
+// tests: when FAKE_MIHOMO_PROCESS=1, this test binary acts as a
+// mihomo that REALLY listens on its SOCKS port. The shell-script
 // stub never listens, so it cannot stand in for a live bridge
 // whose listener must die with the process — the post-kill
 // liveness probe would keep seeing the test's own listener and
 // rightly refuse. Started through Config.Command by the adoption
-// tests below; skipped in normal runs. `check` never reaches it
+// tests below; skipped in normal runs. `-t` never reaches it
 // (CheckConfig invokes the binary path directly, i.e. the stub),
-// only `run` does.
-func TestFakeSingBoxProcess(t *testing.T) {
-	if os.Getenv("FAKE_SINGBOX_PROCESS") != "1" {
-		t.Skip("fake sing-box helper only")
+// only the child launch does.
+func TestFakeMihomoProcess(t *testing.T) {
+	if os.Getenv("FAKE_MIHOMO_PROCESS") != "1" {
+		t.Skip("fake mihomo helper only")
 	}
 	args := os.Args[1:]
-	var cmd string
-	var cfgPath string
-	for i, a := range args {
-		if a == "check" || a == "run" || a == "version" {
-			cmd = a
-			for j := i + 1; j+1 < len(args); j++ {
-				if args[j] == "-c" {
-					cfgPath = args[j+1]
-				}
-			}
-			break
-		}
+	if len(args) != 6 || args[1] != "--" || args[2] != "-d" || args[4] != "-f" || args[3] != filepath.Dir(args[5]) {
+		os.Exit(2)
 	}
-	switch cmd {
-	case "version":
-		fmt.Fprintln(os.Stdout, "sing-box version 1.14.7")
-		return
-	case "check":
-		data, err := os.ReadFile(cfgPath)
-		if err != nil || strings.Contains(string(data), "BAD_CONFIG") {
-			os.Exit(1)
-		}
-		return
-	case "run":
-		data, err := os.ReadFile(cfgPath)
+	data, err := os.ReadFile(args[5])
+	if err != nil {
+		os.Exit(1)
+	}
+	var cfg struct {
+		SocksPort int `json:"socks-port"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil || cfg.SocksPort <= 0 {
+		os.Exit(1)
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.SocksPort))
+	if err != nil {
+		os.Exit(1)
+	}
+	// Serve SOCKS5 greetings until killed. SIGTERM ends
+	// the process (Go's default) and the listener dies
+	// with it — that is the stop signal the Manager sends.
+	// A greeting is answered [5,0]; a following CONNECT
+	// request is answered with success (bound 127.0.0.1:0)
+	// and the connection is then held briefly, so a real
+	// SOCKS5 dialer can prove a dial through the bridge
+	// end to end (N2-2 recovery tests).
+	for {
+		conn, err := ln.Accept()
 		if err != nil {
-			os.Exit(1)
+			return
 		}
-		var cfg bridgeConfigPorts
-		if err := json.Unmarshal(data, &cfg); err != nil || len(cfg.Inbounds) == 0 {
-			os.Exit(1)
-		}
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Inbounds[0].ListenPort))
-		if err != nil {
-			os.Exit(1)
-		}
-		// Serve SOCKS5 greetings until killed. SIGTERM ends
-		// the process (Go's default) and the listener dies
-		// with it — that is the stop signal the Manager sends.
-		// A greeting is answered [5,0]; a following CONNECT
-		// request is answered with success (bound 127.0.0.1:0)
-		// and the connection is then held briefly, so a real
-		// SOCKS5 dialer can prove a dial through the bridge
-		// end to end (N2-2 recovery tests).
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
+		go func(c net.Conn) {
+			defer c.Close()
+			head := make([]byte, 2)
+			if _, err := io.ReadFull(c, head); err != nil {
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				head := make([]byte, 2)
-				if _, err := io.ReadFull(c, head); err != nil {
+			if head[0] != 5 {
+				return
+			}
+			if _, err := io.ReadFull(c, make([]byte, int(head[1]))); err != nil {
+				return
+			}
+			if _, err := c.Write([]byte{5, 0}); err != nil {
+				return
+			}
+			// Optional CONNECT: 4-byte head + address +
+			// 2-byte port. Answer success, then hold the
+			// connection until the peer goes away (or 2s).
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			req := make([]byte, 4)
+			if _, err := io.ReadFull(c, req); err != nil {
+				return
+			}
+			var addrLen int
+			switch req[3] {
+			case 1:
+				addrLen = 4
+			case 3:
+				lb := make([]byte, 1)
+				if _, err := io.ReadFull(c, lb); err != nil {
 					return
 				}
-				if head[0] != 5 {
-					return
-				}
-				if _, err := io.ReadFull(c, make([]byte, int(head[1]))); err != nil {
-					return
-				}
-				if _, err := c.Write([]byte{5, 0}); err != nil {
-					return
-				}
-				// Optional CONNECT: 4-byte head + address +
-				// 2-byte port. Answer success, then hold the
-				// connection until the peer goes away (or 2s).
-				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-				req := make([]byte, 4)
-				if _, err := io.ReadFull(c, req); err != nil {
-					return
-				}
-				var addrLen int
-				switch req[3] {
-				case 1:
-					addrLen = 4
-				case 3:
-					lb := make([]byte, 1)
-					if _, err := io.ReadFull(c, lb); err != nil {
-						return
-					}
-					addrLen = int(lb[0])
-				case 4:
-					addrLen = 16
-				default:
-					return
-				}
-				if _, err := io.ReadFull(c, make([]byte, addrLen+2)); err != nil {
-					return
-				}
-				if _, err := c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
-					return
-				}
-				buf := make([]byte, 256)
-				_, _ = c.Read(buf)
-			}(conn)
-		}
-	default:
-		os.Exit(2)
+				addrLen = int(lb[0])
+			case 4:
+				addrLen = 16
+			default:
+				return
+			}
+			if _, err := io.ReadFull(c, make([]byte, addrLen+2)); err != nil {
+				return
+			}
+			if _, err := c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
+				return
+			}
+			buf := make([]byte, 256)
+			_, _ = c.Read(buf)
+		}(conn)
 	}
 }
 
@@ -363,16 +341,16 @@ func TestFakeSingBoxProcess(t *testing.T) {
 func listeningManager(t *testing.T, dir string) *Manager {
 	t.Helper()
 	m := NewManager(Config{
-		BinaryPath:  filepath.Join(dir, "bin", "sing-box"),
-		ConfigDir:   filepath.Join(dir, "sing-box"),
+		BinaryPath:  filepath.Join(dir, "bin", "mihomo"),
+		ConfigDir:   filepath.Join(dir, "mihomo"),
 		LogDir:      filepath.Join(dir, "log"),
 		StopTimeout: 2 * time.Second,
 		GracePeriod: 100 * time.Millisecond,
 		Restart:     RestartPolicy{MaxRestarts: 0, InitialBackoff: 10 * time.Millisecond, MaxBackoff: 10 * time.Millisecond},
 		Command: func(name string, args ...string) *exec.Cmd {
-			full := append([]string{"-test.run=TestFakeSingBoxProcess"}, args...)
+			full := append([]string{"-test.run=TestFakeMihomoProcess", "--"}, args...)
 			cmd := exec.Command(os.Args[0], full...)
-			cmd.Env = append(os.Environ(), "FAKE_SINGBOX_PROCESS=1")
+			cmd.Env = append(os.Environ(), "FAKE_MIHOMO_PROCESS=1")
 			return cmd
 		},
 	})
@@ -390,7 +368,7 @@ func TestManagerAddAdoptsLiveBridgeFromAnotherProcess(t *testing.T) {
 	// N2 (a): --add-exit in one ctl process starts a bridge and
 	// the process exits, orphaning it; --set-exit in the next
 	// process must adopt that live bridge, not start a second
-	// sing-box beside it on a new port.
+	// mihomo beside it on a new port.
 	_, dir := testManager(t)
 	// testManager's stub never listens; swap both managers to
 	// the listening helper so the bridge is really live.
@@ -471,7 +449,7 @@ func TestManagerStopAdoptedKillsForeignProcess(t *testing.T) {
 	if inst, ok := m2.Get("jp"); !ok || inst.Running() {
 		t.Fatal("adopted instance should report stopped after Stop")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sing-box", "jp.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "mihomo", "jp.yaml")); err != nil {
 		t.Fatalf("Stop must keep the bridge config: %v", err)
 	}
 	// Start again: this manager now owns the process, on the
@@ -498,7 +476,7 @@ func TestManagerRemoveReclaimsOnDiskOnlyBridge(t *testing.T) {
 	if err := m2.Remove(context.Background(), "jp"); err != nil {
 		t.Fatalf("Remove on-disk-only: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sing-box", "jp.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "mihomo", "jp.yaml")); !os.IsNotExist(err) {
 		t.Fatal("bridge config must be deleted by Remove")
 	}
 	if first, ok := m1.Get("jp"); !ok || first.Running() {
@@ -515,7 +493,7 @@ func TestManagerRemoveReclaimsOnDiskOnlyBridge(t *testing.T) {
 // Two concurrent Adds for the same exit must start exactly one
 // bridge: the second sees the in-flight Add (M30) and fails,
 // instead of both passing the existence check and starting two
-// sing-box processes for one exit.
+// mihomo processes for one exit.
 func TestManagerAddConcurrentSameNameStartsOneBridge(t *testing.T) {
 	m, _ := testManager(t)
 	mapped := outbounds.Mapped{Outbound: outbounds.Direct("jp")}

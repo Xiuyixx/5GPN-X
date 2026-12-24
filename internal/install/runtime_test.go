@@ -318,19 +318,19 @@ func TestRuntimeChallengeStoreSharedWithGateway(t *testing.T) {
 
 func TestRuntimeDefaultExitSwitch(t *testing.T) {
 	// M12 wiring check: switching the default exit goes through
-	// the sing-box engine, and the switch must succeed without
+	// the mihomo engine, and the switch must succeed without
 	// any router bridge.
 	ctx := context.Background()
 	mgr := testManager(t)
 	if _, err := NewRuntime(RuntimeConfig{
 		Manager: mgr,
 		Gateway: ingress.GatewayConfig{HTTPListen: "127.0.0.1:0"},
-		SingBox: testSingBoxConfig(t),
+		Mihomo:  testMihomoConfig(t),
 	}); err != nil {
 		t.Fatalf("NewRuntime = %v", err)
 	}
 	if _, _, err := mgr.ApplyCurrentExit(ctx, "local"); err != nil {
-		t.Fatalf("ApplyCurrentExit(local) with the sing-box engine = %v", err)
+		t.Fatalf("ApplyCurrentExit(local) with the mihomo engine = %v", err)
 	}
 	if got, _ := mgr.ExitStore().CurrentExit(); got != "local" {
 		t.Errorf("current exit = %q, want local", got)
@@ -388,7 +388,7 @@ func TestRuntimeLoadsCompiledRuleTable(t *testing.T) {
 	if _, err := NewRuntime(RuntimeConfig{
 		Manager: mgr,
 		Gateway: ingress.GatewayConfig{HTTPListen: "127.0.0.1:0"},
-		SingBox: testSingBoxConfig(t),
+		Mihomo:  testMihomoConfig(t),
 	}); err != nil {
 		t.Fatalf("NewRuntime = %v", err)
 	}
@@ -401,7 +401,7 @@ func TestRuntimeLegacyStopper(t *testing.T) {
 	ctx := context.Background()
 	mgr := testManager(t)
 	paths := mgr.ExitStore().Paths()
-	// One legacy sing-box exit: a *.json (the migration trigger)
+	// One legacy mihomo exit: a *.json (the migration trigger)
 	// plus its .type file, and current-exit pointing at it.
 	for _, dir := range []string{paths.ExitsDir, paths.WireGuardDir, paths.ConfDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -432,7 +432,7 @@ func TestRuntimeLegacyStopper(t *testing.T) {
 		Manager:  mgr,
 		Services: svc,
 		Gateway:  ingress.GatewayConfig{HTTPListen: "127.0.0.1:0"},
-		SingBox:  testSingBoxConfig(t),
+		Mihomo:   testMihomoConfig(t),
 	}); err != nil {
 		t.Fatalf("NewRuntime = %v", err)
 	}
@@ -452,7 +452,7 @@ func TestRuntimeLegacyStopper(t *testing.T) {
 	// time the stopper runs, so per-exit stops would find
 	// nothing).
 	if !ctl.saw("stop", "5gpn-singbox@*.service") {
-		t.Errorf("legacy stopper did not stop the sing-box glob (calls: %v)", ctl.calls)
+		t.Errorf("legacy stopper did not stop the mihomo glob (calls: %v)", ctl.calls)
 	}
 }
 
@@ -471,7 +471,7 @@ func TestRuntimeWithoutServicesLeavesLegacyUnitsAlone(t *testing.T) {
 	if _, err := NewRuntime(RuntimeConfig{
 		Manager: mgr,
 		Gateway: ingress.GatewayConfig{HTTPListen: "127.0.0.1:0"},
-		SingBox: testSingBoxConfig(t),
+		Mihomo:  testMihomoConfig(t),
 	}); err != nil {
 		t.Fatalf("NewRuntime = %v", err)
 	}
@@ -486,7 +486,7 @@ func TestRuntimeWithoutServicesLeavesLegacyUnitsAlone(t *testing.T) {
 	}
 }
 
-func TestRuntimeRegistersSingBoxEngine(t *testing.T) {
+func TestRuntimeRegistersMihomoEngine(t *testing.T) {
 	ctx := context.Background()
 	mgr := testManager(t)
 	if _, err := mgr.AddExitURI("tokyo", testSSURI); err != nil {
@@ -500,7 +500,7 @@ func TestRuntimeRegistersSingBoxEngine(t *testing.T) {
 	rt, err := NewRuntime(RuntimeConfig{
 		Manager: mgr,
 		Gateway: ingress.GatewayConfig{HTTPListen: "127.0.0.1:0"},
-		SingBox: testSingBoxConfig(t),
+		Mihomo:  testMihomoConfig(t),
 	})
 	if err != nil {
 		t.Fatalf("NewRuntime = %v", err)
@@ -521,7 +521,7 @@ func TestRuntimeRegistersSingBoxEngine(t *testing.T) {
 	}
 }
 
-func testSingBoxConfig(t *testing.T) process.Config {
+func testMihomoConfig(t *testing.T) process.Config {
 	t.Helper()
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, "bin")
@@ -530,7 +530,7 @@ func testSingBoxConfig(t *testing.T) process.Config {
 	}
 	return process.Config{
 		BinaryPath:  writeStub(t, binDir),
-		ConfigDir:   filepath.Join(dir, "sing-box"),
+		ConfigDir:   filepath.Join(dir, "mihomo"),
 		LogDir:      filepath.Join(dir, "log"),
 		StopTimeout: 2 * time.Second,
 		GracePeriod: 100 * time.Millisecond,
@@ -623,13 +623,18 @@ func TestRuntimeServeAppliesCurrentExit(t *testing.T) {
 			HTTPListen:  "127.0.0.1:0",
 			ClientCIDRs: []*net.IPNet{loopback},
 		},
-		SingBox:         testSingBoxConfig(t),
+		Mihomo:          testMihomoConfig(t),
 		BridgeValidator: func(context.Context, *process.Instance) error { return nil },
 		Logf:            logf,
 	})
 	if err != nil {
 		t.Fatalf("NewRuntime = %v", err)
 	}
+	t.Cleanup(func() {
+		for _, inst := range rt.Engine().Manager().List() {
+			_ = inst.Stop()
+		}
+	})
 	// ApplyCurrentExit on its own: the dialer is registered in
 	// this process and the bridge address is known.
 	if err := rt.ApplyCurrentExit(ctx); err != nil {
@@ -766,7 +771,7 @@ func TestRuntimePreferenceReloadAndSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt, err := NewRuntime(RuntimeConfig{
-		Manager: m, SingBox: testSingBoxConfig(t),
+		Manager: m, Mihomo: testMihomoConfig(t),
 		QUIC:            quic.Config{Listen: "127.0.0.1:0"},
 		BridgeValidator: func(context.Context, *process.Instance) error { return nil },
 	})
@@ -862,7 +867,7 @@ func TestRuntimePreferenceReloadAndSave(t *testing.T) {
 
 func TestRuntimePreferenceConcurrentReload(t *testing.T) {
 	m := testManager(t)
-	rt, err := NewRuntime(RuntimeConfig{Manager: m, SingBox: testSingBoxConfig(t), QUIC: quic.Config{Listen: "127.0.0.1:0"}})
+	rt, err := NewRuntime(RuntimeConfig{Manager: m, Mihomo: testMihomoConfig(t), QUIC: quic.Config{Listen: "127.0.0.1:0"}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Xiuyixx/5GPN-X/internal/cert"
+	"github.com/Xiuyixx/5GPN-X/internal/dataplane/process"
 	"github.com/Xiuyixx/5GPN-X/internal/dns"
 	"github.com/Xiuyixx/5GPN-X/internal/logx"
 	"github.com/Xiuyixx/5GPN-X/internal/service"
@@ -137,7 +138,7 @@ func (ins *Installer) Upgrade(ctx context.Context) error {
 // failure is part of the returned error (with the snapshot path),
 // never silently discarded.
 func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
-	snapshotPaths := UpgradeSnapshotPaths(ins.Paths, ins.Host.Config.SysctlFile)
+	snapshotPaths := upgradeSnapshotPaths(ins.Paths, ins.Host.Config.SysctlFile, ins.Cert.Config.RenewalDir, ins.ServiceConfig.RenewalHooksDir)
 	// U5: the new upgrade steps mutate paths the base list does
 	// not cover — the THP unit and pgw-exit nft file (firewall +
 	// tuning), the auto-allow unit, and the iOS per-connection
@@ -245,13 +246,13 @@ func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
 
 	// U5: the fresh-install steps the upgrade never ran, in
 	// fresh-install order (firewall + tuning is step 6, services
-	// step 7). RemoveLegacyUnits drops the replaced units (their
+	// step 7). removeLegacyUnits drops the replaced units (their
 	// files are snapshotted, so a rollback restores them);
 	// applyFirewallAndTuning re-applies tuning, the egress nft
 	// table and the firewall mode, and refreshes the low-memory
 	// drop-ins.
 	txn.SetStage("legacy-units")
-	if err := ins.Services.RemoveLegacyUnits(ctx); err != nil {
+	if err := ins.removeLegacyUnits(ctx); err != nil {
 		return err
 	}
 	txn.SetStage("firewall-tuning")
@@ -306,8 +307,8 @@ func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
 		return err
 	}
 
-	txn.SetStage("singbox-binary")
-	if err := ins.installSingBox(ctx); err != nil {
+	txn.SetStage("mihomo-binary")
+	if err := ins.installMihomo(ctx); err != nil {
 		return err
 	}
 
@@ -322,7 +323,20 @@ func (ins *Installer) UpgradeCode(ctx context.Context) (err error) {
 		return err
 	}
 
-	for _, unit := range txn.activeUnits {
+	// Keep legacy configuration, binary and template available for rollback.
+	// Stop only active project instances; never restart them on success.
+	restartUnits := txn.activeUnits
+	for _, unit := range ins.bridgeUnits(true) {
+		if !service.IsActive(ctx, ins.ServicesCtl(), unit) {
+			continue
+		}
+		txn.SetStage("stop-" + unit)
+		if err := ins.Services.Stop(ctx, unit); err != nil {
+			return fmt.Errorf("stop %s: %w", unit, err)
+		}
+		txn.activeUnits = append([]string{unit}, txn.activeUnits...)
+	}
+	for _, unit := range restartUnits {
 		txn.SetStage("restart-" + unit)
 		if err := ins.Services.Restart(ctx, unit); err != nil {
 			return fmt.Errorf("%s failed to start: %w", unit, err)
@@ -452,28 +466,54 @@ func (ins *Installer) restoreQUICProxy(ctx context.Context, state quicProxyState
 	return errors.Join(errs...)
 }
 
-// activeUnits returns the units that are currently active, from the
-// new service set plus any installed sing-box bridge instances, so
-// only active units are restarted (enablement and stopped state are
-// unchanged by an upgrade).
-func (ins *Installer) activeUnits(ctx context.Context) []string {
-	ctl := ins.ServicesCtl()
-	// quic-proxy.service is retired (M12): it is never restarted
-	// by an upgrade, even if it was active before — the retire
-	// step disables + stops it instead.
-	candidates := []string{UnitGateway, UnitTgBot}
-	entries, err := os.ReadDir(ins.Paths.SystemdDir)
-	if err == nil {
+// bridgeUnits discovers instantiated templates from configuration stems.
+// systemd normally has no instance file next to the template. Ignore
+// malformed names so a filename cannot supply a systemctl glob.
+func (ins *Installer) bridgeUnits(legacy bool) []string {
+	dir, suffix, prefix := ins.mihomoConfigDir(), ".yaml", "5gpn-mihomo@"
+	if legacy {
+		dir, suffix, prefix = filepath.Join(ins.Paths.ConfDir(), "sing-box"), ".json", "5gpn-singbox@"
+	}
+	var units []string
+	seen := map[string]bool{}
+	for _, src := range []struct{ dir, prefix, suffix string }{{dir, "", suffix}, {ins.Paths.SystemdDir, prefix, ".service"}, {ins.Paths.ExitsDir, "", ".type"}} {
+		entries, _ := os.ReadDir(src.dir)
 		for _, e := range entries {
-			name := e.Name()
-			if strings.HasPrefix(name, "5gpn-singbox@") && strings.HasSuffix(name, ".service") {
-				candidates = append(candidates, name)
+			if e.IsDir() {
+				continue
 			}
+			stem, ok := strings.CutPrefix(e.Name(), src.prefix)
+			if !ok {
+				continue
+			}
+			stem, ok = strings.CutSuffix(stem, src.suffix)
+			if !legacy && src.suffix != ".type" {
+				var valid bool
+				stem, valid = process.InstanceName(stem)
+				if !valid {
+					continue
+				}
+			}
+			if !ok || process.ValidateInstanceName(stem) != nil || seen[stem] {
+				continue
+			}
+			seen[stem] = true
+			if !legacy {
+				stem = process.InstanceID(stem)
+			}
+			units = append(units, prefix+stem+".service")
 		}
 	}
+	return units
+}
+
+// Restart active bridges before the gateway attempts to use them. The
+// old sing-box instances are only restarted if the upgrade rolls back.
+func (ins *Installer) activeUnits(ctx context.Context) []string {
 	var active []string
+	candidates := append(ins.bridgeUnits(false), UnitGateway, UnitTgBot)
 	for _, unit := range candidates {
-		if service.IsActive(ctx, ctl, unit) {
+		if service.IsActive(ctx, ins.ServicesCtl(), unit) {
 			active = append(active, unit)
 		}
 	}

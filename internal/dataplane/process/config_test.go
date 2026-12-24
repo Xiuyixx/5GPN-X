@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
+	"github.com/Xiuyixx/5GPN-X/internal/migrate"
 )
 
 func TestBridgeConfig(t *testing.T) {
@@ -21,22 +22,23 @@ func TestBridgeConfig(t *testing.T) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	inbounds, ok := cfg["inbounds"].([]any)
-	if !ok || len(inbounds) != 1 {
-		t.Fatalf("bridge config should have exactly one inbound, got %v", cfg["inbounds"])
+	if cfg["socks-port"] != float64(7891) || cfg["allow-lan"] != false || cfg["bind-address"] != "127.0.0.1" || cfg["mixed-port"] != float64(0) {
+		t.Fatalf("expected loopback-only SOCKS listener: %s", raw)
 	}
-	inb := inbounds[0].(map[string]any)
-	if inb["type"] != "socks" || inb["listen"] != "127.0.0.1" || inb["listen_port"] != float64(7891) {
-		t.Fatalf("socks inbound = %v", inb)
+	for _, k := range []string{"tun", "sniffer", "port", "redir-port", "tproxy-port"} {
+		if _, exists := cfg[k]; exists {
+			t.Fatalf("unexpected %s in bridge: %s", k, raw)
+		}
 	}
-	// Route (ii): no TUN inbound, no sniff rule anywhere.
-	rawStr := string(raw)
-	if strings.Contains(rawStr, "tun") || strings.Contains(rawStr, "sniff") {
-		t.Fatalf("bridge config must not contain TUN/sniff, got %s", rawStr)
+	proxies, ok := cfg["proxies"].([]any)
+	if !ok || len(proxies) != 1 {
+		t.Fatalf("expected one proxy: %s", raw)
 	}
-	route := cfg["route"].(map[string]any)
-	if route["final"] != "myexit" {
-		t.Fatalf("route final = %v", route["final"])
+	proxy, _ := proxies[0].(map[string]any)
+	name, _ := proxy["name"].(string)
+	rules, ok := cfg["rules"].([]any)
+	if name == "" || proxy["type"] != "direct" || !ok || len(rules) != 2 || rules[0] != "MATCH,"+name || rules[1] != "MATCH,REJECT" {
+		t.Fatalf("expected routing through the mapped proxy with a reject fallback: %s", raw)
 	}
 	if _, err := BridgeConfig([]outbounds.Mapped{mapped}, "myexit", 0); err == nil {
 		t.Fatalf("port 0 should be rejected")
@@ -52,7 +54,7 @@ func TestApplyConfigValidRestartsAndKeepsBackup(t *testing.T) {
 	startTestInstance(t, inst)
 	pid1 := inst.PID()
 	oldPath := inst.ConfigPath()
-	newConfig := []byte(`{"log": {"level": "warning"}, "outbounds": [{"type": "direct", "tag": "out"}]}`)
+	newConfig := []byte(`{"log-level":"warning","socks-port":7891,"allow-lan":false,"rules":["MATCH,DIRECT"]}`)
 	if err := inst.ApplyConfig(context.Background(), newConfig); err != nil {
 		t.Fatalf("ApplyConfig valid: %v", err)
 	}
@@ -86,7 +88,7 @@ func TestApplyConfigInvalidKeepsOldConfigAndProcess(t *testing.T) {
 	bad := []byte(`{"BAD_CONFIG": true}`)
 	err := inst.ApplyConfig(context.Background(), bad)
 	if err == nil || !strings.Contains(err.Error(), "invalid config") {
-		t.Fatalf("invalid config should fail with sing-box output, got %v", err)
+		t.Fatalf("invalid config should fail with mihomo output, got %v", err)
 	}
 	if inst.PID() != pid1 || !inst.Running() {
 		t.Fatalf("invalid config must keep the old process running (pid %d -> %d)", pid1, inst.PID())
@@ -119,13 +121,13 @@ func TestApplyConfigCrashRollsBack(t *testing.T) {
 	dir := t.TempDir()
 	inst := testInstance(t, dir, func(c *Config) {
 		// The stub crashes when the config contains
-		// CRASH_ON_RUN, so the new config passes `check` but
+		// CRASH_ON_RUN, so the new config passes `-t` but
 		// dies on start — exactly the rollback case.
 		c.Restart = RestartPolicy{MaxRestarts: 0, InitialBackoff: 10 * time.Millisecond, MaxBackoff: 10 * time.Millisecond}
 	})
 	startTestInstance(t, inst)
 	pid1 := inst.PID()
-	crashing := []byte(`{"CRASH_ON_RUN": true, "outbounds": [{"type": "direct", "tag": "out"}]}`)
+	crashing := []byte(`{"CRASH_ON_RUN":true,"socks-port":7891,"rules":["MATCH,DIRECT"]}`)
 	err := inst.ApplyConfig(context.Background(), crashing)
 	if err == nil || !strings.Contains(err.Error(), "rolled back") {
 		t.Fatalf("crashing config should fail with a rollback note, got %v", err)
@@ -153,7 +155,7 @@ func TestApplyConfigCrashRollsBack(t *testing.T) {
 func TestApplyConfigWhenStoppedOnlySwapsFile(t *testing.T) {
 	dir := t.TempDir()
 	inst := testInstance(t, dir, nil)
-	newConfig := []byte(`{"log": {"level": "warning"}, "outbounds": [{"type": "direct", "tag": "out"}]}`)
+	newConfig := []byte(`{"log-level":"warning","socks-port":7891,"allow-lan":false,"rules":["MATCH,DIRECT"]}`)
 	if err := inst.ApplyConfig(context.Background(), newConfig); err != nil {
 		t.Fatalf("ApplyConfig while stopped: %v", err)
 	}
@@ -170,9 +172,13 @@ func TestApplyConfigWhenStoppedOnlySwapsFile(t *testing.T) {
 }
 
 func TestBridgeConfigWireGuardEndpoint(t *testing.T) {
-	// WireGuard lands as an endpoint, not an outbound; the bridge
-	// final may point at it.
-	mapped := outbounds.Mapped{Endpoint: outbounds.Endpoint{"type": "wireguard", "tag": "wg1"}}
+	mapped, err := outbounds.FromWireGuard("wg1", migrate.WireGuardExit{
+		Name: "wg1", Address: "10.6.0.2/32", Server: "wg.example.com", Port: 51820,
+		PrivateKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", PublicKey: "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	raw, err := BridgeConfig([]outbounds.Mapped{mapped}, "wg1", 7892)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +187,8 @@ func TestBridgeConfigWireGuardEndpoint(t *testing.T) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := cfg["endpoints"]; !ok {
+	proxies, ok := cfg["proxies"].([]any)
+	if !ok || len(proxies) != 1 || proxies[0].(map[string]any)["type"] != "wireguard" {
 		t.Fatalf("bridge config should carry the wireguard endpoint, got %s", string(raw))
 	}
 }

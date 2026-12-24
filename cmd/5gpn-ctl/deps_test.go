@@ -13,8 +13,8 @@ import (
 // TestProductionCLIWiring pins the M12 wiring in NewProductionCLI:
 // the real internal/install Installer is installed (no-argument
 // install / --upgrade no longer report "installer is not wired"),
-// and the manager it opens has the SingBoxEngine + BridgeProber
-// wired (ExitUp fails on the missing sing-box binary in the
+// and the manager it opens has the MihomoEngine + BridgeProber
+// wired (ExitUp fails on the missing mihomo binary in the
 // sandbox, never with ErrEngineNotWired).
 func TestProductionCLIWiring(t *testing.T) {
 	dir := t.TempDir()
@@ -54,7 +54,7 @@ func TestProductionCLIWiring(t *testing.T) {
 	_ = mgr.ExitStore().DeleteExit(context.Background(), "node1")
 	defer func() { _ = mgr.ExitStore().DeleteExit(context.Background(), "node1") }()
 	// The production manager wires the add-time bridge verifier
-	// (fix10), which needs a real sing-box binary; the sandbox
+	// (fix10), which needs a real mihomo binary; the sandbox
 	// has none, so the add below would fail on verification.
 	// Disable it here: this test is about the engine wiring,
 	// not the verifier (covered by manage's AddBridgeVerifier
@@ -65,10 +65,10 @@ func TestProductionCLIWiring(t *testing.T) {
 	}
 	err = mgr.ExitUp(context.Background(), "node1")
 	if err == nil {
-		t.Fatal("ExitUp without a sing-box binary should fail")
+		t.Fatal("ExitUp without a mihomo binary should fail")
 	}
 	if errors.Is(err, egress.ErrEngineNotWired) {
-		t.Errorf("ExitUp = %v: SingBoxEngine is not wired on the production manager", err)
+		t.Errorf("ExitUp = %v: MihomoEngine is not wired on the production manager", err)
 	}
 	// check-exits still answers (BridgeProber falls back to the
 	// direct endpoint probe while no bridge is registered).

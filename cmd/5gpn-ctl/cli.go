@@ -221,6 +221,22 @@ func (c *CLI) Run(ctx context.Context, args []string) int {
 
 	var err error
 	switch opt {
+	case "--prepare-mihomo":
+		if ok, code := need(0, "--prepare-mihomo"); !ok {
+			return code
+		}
+		if err := c.requireRoot(); err != nil {
+			c.errf("%v", err)
+			return exitErr
+		}
+		prep, ok := c.Installer.(interface{ PrepareMihomo(context.Context) error })
+		if !ok {
+			return exitErr
+		}
+		err = prep.PrepareMihomo(ctx)
+		if err == nil {
+			c.okf("Mihomo core and unit prepared; existing gateway unchanged. Continue with the Bot update.")
+		}
 	case "--upgrade":
 		if ok, code := need(0, "--upgrade"); !ok {
 			return code
@@ -440,6 +456,7 @@ const usageText = `Usage: 5gpn-ctl [OPTION]
 
 Options:
   (none)         Full interactive installation
+  --prepare-mihomo  Prepare core and systemd template before migrating a legacy Bot
   --upgrade      Upgrade deployed code, preserving configuration/data
   --status       Show service status
   --update-rules [--offline | --render-only]
@@ -463,7 +480,7 @@ Options:
   --add-exit <name> [wg.conf | proxy-uri]
                  Register an egress exit. Accepts a WireGuard client config
                  (file/stdin/paste) OR ss/vmess/trojan/vless/hysteria2/tuic/
-                 anytls/socks/http URI. URI types use the locked sing-box
+                 anytls/socks/http URI. URI types use the locked mihomo
                  SOCKS5 bridge (auto-installed).
   --rename-exit <old> <new>
                  Rename a configured exit safely, including references in the

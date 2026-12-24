@@ -64,7 +64,7 @@ func TestTryAdoptAcceptsSemanticallyEqualConfig(t *testing.T) {
 
 	// Rewrite the config with different formatting only: compact
 	// JSON plus a trailing newline, keys in a different order.
-	cfgPath := filepath.Join(dir, "sing-box", "jp.json")
+	cfgPath := filepath.Join(dir, "mihomo", "jp.yaml")
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -108,15 +108,15 @@ func TestTryAdoptMismatchNamesFieldsNotSecrets(t *testing.T) {
 	_, dir := testManager(t)
 	m1 := listeningManager(t, dir)
 	ss := outbounds.Mapped{Outbound: outbounds.Outbound{
-		"type": "shadowsocks", "tag": "jp", "server": "127.0.0.1",
-		"server_port": 8388, "method": "aes-256-gcm", "password": "s3cret-one",
+		"type": "ss", "name": "jp", "server": "127.0.0.1",
+		"port": 8388, "cipher": "aes-256-gcm", "password": "s3cret-one",
 	}}
 	if _, err := m1.Add(context.Background(), "jp", ss); err != nil {
 		t.Fatal(err)
 	}
 	other := outbounds.Mapped{Outbound: outbounds.Outbound{
-		"type": "shadowsocks", "tag": "jp", "server": "127.0.0.1",
-		"server_port": 8388, "method": "aes-256-gcm", "password": "different-two",
+		"type": "ss", "name": "jp", "server": "127.0.0.1",
+		"port": 8388, "cipher": "aes-256-gcm", "password": "different-two",
 	}}
 	m2 := listeningManager(t, dir)
 	var logs []string
@@ -223,7 +223,7 @@ func TestGatewayRecoversAfterBridgeRestartOnNewPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "sing-box", "jp.json"), cfgBytes, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "mihomo", "jp.yaml"), cfgBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m3 := listeningManager(t, dir) // the second ctl process
@@ -281,6 +281,7 @@ func TestGatewayRecoversAfterAdoptedBridgeDies(t *testing.T) {
 	}
 	gw, _ := m1.Get("jp")
 	second, _ := m2.Get("jp")
+	originalAddr := second.SocksAddr()
 	killPID(t, second.PID())
 	waitFor(t, 5*time.Second, "gateway instance to report not-running", func() bool {
 		return !gw.Running()
@@ -291,8 +292,8 @@ func TestGatewayRecoversAfterAdoptedBridgeDies(t *testing.T) {
 	if !gw.Running() || gw.PID() == 0 {
 		t.Fatalf("gateway bridge should be an owned running process after bring-up: %+v", gw.Status())
 	}
-	if gw.SocksAddr() != "127.0.0.1:7891" {
-		t.Fatalf("gateway bridge address = %s, want 127.0.0.1:7891 (same port)", gw.SocksAddr())
+	if gw.SocksAddr() != originalAddr {
+		t.Fatalf("gateway bridge address = %s, want %s (same port)", gw.SocksAddr(), originalAddr)
 	}
 	dialer := egress.NewSOCKS5Dialer(gw.SocksAddr())
 	dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -316,7 +317,7 @@ func TestManagerStartFailsWhenBridgeDoesNotListen(t *testing.T) {
 	// The stub exits 3 when the config contains CRASH_ON_RUN:
 	// poison the on-disk config, then kill the running process
 	// so the instance reaches Failed.
-	cfgPath := filepath.Join(dir, "sing-box", "jp.json")
+	cfgPath := filepath.Join(dir, "mihomo", "jp.yaml")
 	f, err := os.OpenFile(cfgPath, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +354,7 @@ func TestAdoptIsReadOnly(t *testing.T) {
 	if got := m.UsedPorts(); len(got) != 0 {
 		t.Fatalf("Adopt must not allocate a port, used=%v", got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sing-box", "jp.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "mihomo", "jp.yaml")); !os.IsNotExist(err) {
 		t.Fatal("Adopt must not create a config")
 	}
 	if _, ok := m.Get("jp"); ok {
@@ -382,12 +383,13 @@ func TestAdoptedBridgeDeathRestartsSamePort(t *testing.T) {
 	}
 	gw, _ := m1.Get("jp")
 	second, _ := m2.Get("jp")
+	originalAddr := second.SocksAddr()
 	killPID(t, second.PID())
 	waitFor(t, 15*time.Second, "watcher to restart the adopted bridge", func() bool {
 		return gw.Running() && gw.PID() != 0
 	})
-	if gw.SocksAddr() != "127.0.0.1:7891" {
-		t.Fatalf("restarted bridge = %s, want 127.0.0.1:7891 (same port)", gw.SocksAddr())
+	if gw.SocksAddr() != originalAddr {
+		t.Fatalf("restarted bridge = %s, want %s (same port)", gw.SocksAddr(), originalAddr)
 	}
 	joined := strings.Join(logs, "\n")
 	if !strings.Contains(joined, "stopped answering") {
@@ -472,7 +474,7 @@ func TestAdoptedPortMoveNotifiesSocksAddrChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "sing-box", "jp.json"), cfgBytes, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "mihomo", "jp.yaml"), cfgBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m3 := listeningManager(t, dir)

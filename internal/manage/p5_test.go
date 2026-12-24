@@ -362,8 +362,8 @@ func (s *stubUpdater) HasUpdate(_ context.Context) (bool, *Release, error) {
 func (s *stubUpdater) Apply(_ context.Context, tag string) (string, error) {
 	return s.applyOut + " " + tag, nil
 }
-func (s *stubUpdater) UpgradeSingBox(_ context.Context) (string, error) {
-	return "sing-box 已是最新 1.14.9", nil
+func (s *stubUpdater) UpgradeMihomo(_ context.Context) (string, error) {
+	return "mihomo 已是最新 1.19.35", nil
 }
 func (s *stubUpdater) Rollback(_ context.Context, tag string) (string, error) {
 	return "rolled back to " + tag, nil

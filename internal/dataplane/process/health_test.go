@@ -38,7 +38,7 @@ func withLocalIPv6Targets(t *testing.T, addr string) {
 
 // instanceWithSOCKS starts a stub instance whose SocksPort is the
 // fake SOCKS server's port. The stub itself never listens on SOCKS;
-// the fake server stands in for the sing-box socks inbound.
+// the fake server stands in for the mihomo socks inbound.
 func instanceWithSOCKS(t *testing.T, dir string, socks *fakeSOCKS) *Instance {
 	t.Helper()
 	_, portStr, err := net.SplitHostPort(socks.Addr())

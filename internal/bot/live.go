@@ -486,7 +486,7 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			lines := []string{"<b>📊 Proxy Gateway 状态</b>", ""}
 			var down []string
 			// Status items follow the new architecture (D26): the
-			// gateway, the current exit's sing-box bridge (if any),
+			// gateway, the current exit's mihomo bridge (if any),
 			// the iOS socket and the Bot — never the retired units.
 			for _, item := range StatusItems(currentExit()) {
 				unit, label := item[0], item[1]
@@ -1073,13 +1073,13 @@ func NewLiveOps(opts LiveOpsOptions) *Ops {
 			return m.ApplyUpdate(ctx, tag)
 		},
 
-		// UpgradeSingBox upgrades only the sing-box binary when
+		// UpgradeMihomo upgrades only the mihomo binary when
 		// 5GPN-X itself is already current.
-		UpgradeSingBox: func(ctx context.Context) (string, error) {
+		UpgradeMihomo: func(ctx context.Context) (string, error) {
 			if m == nil {
 				return "", fmt.Errorf("出口管理器未配置")
 			}
-			return m.UpgradeSingBox(ctx)
+			return m.UpgradeMihomo(ctx)
 		},
 
 		SetDotDomain: func(ctx context.Context, domain string) (string, string) {

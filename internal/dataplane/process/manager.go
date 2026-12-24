@@ -18,13 +18,14 @@ import (
 	"time"
 
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
+	"github.com/Xiuyixx/5GPN-X/internal/service"
 )
 
 // ErrInstanceNotFound is returned when no instance (in memory or
 // on disk) exists for a name.
 var ErrInstanceNotFound = errors.New("instance not found")
 
-// Manager is the registry of sing-box bridge instances: one per
+// Manager is the registry of mihomo bridge instances: one per
 // exit, each on its own loopback SOCKS5 port. It owns port
 // allocation, config files and the add/remove transaction; the
 // per-process lifecycle itself lives on Instance.
@@ -44,12 +45,13 @@ var ErrInstanceNotFound = errors.New("instance not found")
 // can drive Add without a live upstream; the defaults are the
 // real end-to-end probes in health.go.
 type Manager struct {
+	systemctl service.Systemctl
 	mu        sync.Mutex
 	base      Config
 	instances map[string]*Instance
 	// external marks instances adopted from another process (see
 	// tryAdopt): this Manager owns no child process for them, so
-	// Stop/Remove must kill the foreign sing-box by config path
+	// Stop/Remove must kill the foreign mihomo by config path
 	// instead of signalling an Instance it never started.
 	external map[string]bool
 	ports    *PortAllocator
@@ -72,7 +74,7 @@ type Manager struct {
 	// existence check and the registration are separated by
 	// adoption, allocation, config write and start, so a second
 	// concurrent Add for the same name would pass the check and
-	// start a second sing-box. A name in pending is rejected
+	// start a second mihomo. A name in pending is rejected
 	// like an existing one.
 	pending map[string]bool
 	// onSocksAddrChanged, when set, is called when an adopted
@@ -196,7 +198,10 @@ func (m *Manager) Add(ctx context.Context, name string, mapped outbounds.Mapped)
 		return nil, err
 	}
 	if mapped.Outbound == nil && mapped.Endpoint == nil {
-		return nil, fmt.Errorf("exit %q: no sing-box outbound or endpoint to bridge", name)
+		return nil, fmt.Errorf("exit %q: no mihomo outbound or endpoint to bridge", name)
+	}
+	if m.Managed() {
+		return m.EnsureUnit(ctx, name, mapped)
 	}
 	m.mu.Lock()
 	if _, exists := m.instances[name]; exists {
@@ -220,7 +225,7 @@ func (m *Manager) Add(ctx context.Context, name string, mapped outbounds.Mapped)
 	// N2: a bridge for this exit may already be running in
 	// another process (a ctl invocation, or an earlier daemon
 	// whose children outlived it): its config is on disk and
-	// its SOCKS port is live. Starting a second sing-box for
+	// its SOCKS port is live. Starting a second mihomo for
 	// the same exit would split traffic across two bridges
 	// (the acceptance run saw :7891 and :7892 for one exit).
 	// Adopt the live one instead of starting a new process.
@@ -429,7 +434,7 @@ func (m *Manager) Adopt(ctx context.Context, name string, mapped outbounds.Mappe
 		return nil, false, err
 	}
 	if mapped.Outbound == nil && mapped.Endpoint == nil {
-		return nil, false, fmt.Errorf("exit %q: no sing-box outbound or endpoint to bridge", name)
+		return nil, false, fmt.Errorf("exit %q: no mihomo outbound or endpoint to bridge", name)
 	}
 	if inst, ok := m.Get(name); ok {
 		return inst, false, nil
@@ -449,53 +454,19 @@ func diskBridgePort(configPath string) int {
 	return bridgeConfigPort(data)
 }
 
-// bridgeConfigDoc is the comparable shape of a bridge config:
-// only the fields that decide where traffic goes. Formatting,
-// key order, indentation and the log level are not compared —
-// they do not change what the bridge does, and comparing raw
-// bytes across processes (or across renderer versions) rejects
-// bridges that are semantically identical (N2-1).
-type bridgeConfigDoc struct {
-	Inbounds []struct {
-		Type       string `json:"type"`
-		Tag        string `json:"tag"`
-		Listen     string `json:"listen"`
-		ListenPort int    `json:"listen_port"`
-	} `json:"inbounds"`
-	Outbounds []json.RawMessage `json:"outbounds"`
-	Endpoints []json.RawMessage `json:"endpoints"`
-	Route     struct {
-		Final string `json:"final"`
-	} `json:"route"`
-}
-
-// bridgeConfigsEquivalent reports whether want and disk describe
-// the same bridge, with a field-level diff when they do not. The
-// diff names fields only (never values: outbounds carry passwords
-// and keys, which must never land in a log line).
+// Compare every effective field, logging field names only, never credentials.
 func bridgeConfigsEquivalent(want, disk []byte) (bool, []string) {
-	var w, d bridgeConfigDoc
-	if err := json.Unmarshal(want, &w); err != nil {
-		return false, []string{"generated config is not valid JSON"}
+	var a, b map[string]json.RawMessage
+	if json.Unmarshal(want, &a) != nil || json.Unmarshal(disk, &b) != nil || len(a) == 0 || len(b) == 0 {
+		return false, []string{"invalid config"}
 	}
-	if err := json.Unmarshal(disk, &d); err != nil {
-		return false, []string{"on-disk config is not valid JSON"}
+	var x, y []json.RawMessage
+	_ = json.Unmarshal(a["proxies"], &x)
+	_ = json.Unmarshal(b["proxies"], &y)
+	diffs := jsonObjectDiffs("proxies", x, y)
+	if len(diffs) == 0 {
+		diffs = jsonObjectDiffs("config", []json.RawMessage{want}, []json.RawMessage{disk})
 	}
-	var diffs []string
-	if len(w.Inbounds) != len(d.Inbounds) {
-		diffs = append(diffs, fmt.Sprintf("inbounds: %d entries != %d", len(w.Inbounds), len(d.Inbounds)))
-	} else {
-		for i := range w.Inbounds {
-			if w.Inbounds[i] != d.Inbounds[i] {
-				diffs = append(diffs, fmt.Sprintf("inbounds[%d] (type/tag/listen/listen_port)", i))
-			}
-		}
-	}
-	if w.Route.Final != d.Route.Final {
-		diffs = append(diffs, "route.final")
-	}
-	diffs = append(diffs, jsonObjectDiffs("outbounds", w.Outbounds, d.Outbounds)...)
-	diffs = append(diffs, jsonObjectDiffs("endpoints", w.Endpoints, d.Endpoints)...)
 	return len(diffs) == 0, diffs
 }
 
@@ -555,14 +526,11 @@ func jsonValuesEqual(a, b any) bool {
 // bridgeConfigPort reads the SOCKS listen port from one bridge
 // config file's bytes (0 when the file is not a bridge config).
 func bridgeConfigPort(data []byte) int {
-	var cfg bridgeConfigPorts
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return 0
+	var cfg struct {
+		Port int `json:"socks-port"`
 	}
-	for _, inb := range cfg.Inbounds {
-		if inb.ListenPort >= 1 && inb.ListenPort <= 65535 {
-			return inb.ListenPort
-		}
+	if json.Unmarshal(data, &cfg) == nil && cfg.Port > 0 && cfg.Port <= 65535 {
+		return cfg.Port
 	}
 	return 0
 }
@@ -605,10 +573,10 @@ func probeSOCKS5(addr string) bool {
 	if _, err := io.ReadFull(conn, resp); err != nil {
 		return false
 	}
-	return resp[0] == 5
+	return resp[0] == 5 && resp[1] == 0
 }
 
-// findBridgePID finds the process running `sing-box run -c
+// findBridgePID finds the process running `mihomo run -c
 // <configPath>` by scanning /proc (Linux). 0 means no such process
 // was found; an error means the scan itself failed. A missing
 // /proc (non-Linux) reports no process rather than an error.
@@ -632,7 +600,7 @@ func findBridgePID(configPath string) (int, error) {
 		}
 		args := strings.Split(string(raw), "\x00")
 		for i := 0; i+2 < len(args); i++ {
-			if args[i] == "run" && args[i+1] == "-c" && args[i+2] == configPath {
+			if args[i] == "-f" && args[i+1] == configPath {
 				return pid, nil
 			}
 		}
@@ -654,7 +622,7 @@ func bridgeProcessDead(pid int) bool {
 	return false
 }
 
-// stopBridgeProcess SIGTERMs the sing-box process running
+// stopBridgeProcess SIGTERMs the mihomo process running
 // configPath and waits for it to exit (SIGKILL after timeout).
 // A process that is already gone is a no-op.
 func stopBridgeProcess(configPath string, timeout time.Duration) error {
@@ -688,7 +656,7 @@ func stopBridgeProcess(configPath string, timeout time.Duration) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return fmt.Errorf("sing-box process %d for %s did not exit after SIGKILL", pid, configPath)
+	return fmt.Errorf("mihomo process %d for %s did not exit after SIGKILL", pid, configPath)
 }
 
 // Get returns the instance named name, if registered.
@@ -765,6 +733,12 @@ func (m *Manager) isExternal(name string) bool {
 // restart of a healthy stopped instance keeps the historical
 // contract (process started; no extra probe).
 func (m *Manager) Start(ctx context.Context, name string) error {
+	if m.Managed() {
+		if err := ValidateInstanceName(name); err != nil {
+			return err
+		}
+		return m.ctl().Start(ctx, unitFor(name))
+	}
 	inst, ok := m.Get(name)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrInstanceNotFound, name)
@@ -898,6 +872,12 @@ func (m *Manager) watchAdopted(name string, inst *Instance) {
 // foreign process is killed by config path instead: this Manager
 // owns no child process to signal for it.
 func (m *Manager) Stop(name string) error {
+	if m.Managed() {
+		if err := ValidateInstanceName(name); err != nil {
+			return err
+		}
+		return m.ctl().Stop(context.Background(), unitFor(name))
+	}
 	inst, ok := m.Get(name)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrInstanceNotFound, name)
@@ -908,7 +888,7 @@ func (m *Manager) Stop(name string) error {
 	return inst.Stop()
 }
 
-// stopExternal stops an adopted bridge: the foreign sing-box is
+// stopExternal stops an adopted bridge: the foreign mihomo is
 // killed by config path, and the instance is marked stopped but
 // stays registered with its port and config, so a later Start
 // starts an owned process on the same port.
@@ -931,6 +911,12 @@ func (m *Manager) stopExternal(name string, inst *Instance) error {
 // process. Like Start, a restart that follows a stale or dead
 // state is verified at the SOCKS layer (see Start).
 func (m *Manager) Restart(ctx context.Context, name string) error {
+	if m.Managed() {
+		if err := ValidateInstanceName(name); err != nil {
+			return err
+		}
+		return m.ctl().Restart(ctx, unitFor(name))
+	}
 	inst, ok := m.Get(name)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrInstanceNotFound, name)
@@ -968,6 +954,9 @@ func (m *Manager) Restart(ctx context.Context, name string) error {
 // (atomic update + rollback, see Instance.ApplyConfig). The
 // instance's SOCKS port is unchanged.
 func (m *Manager) ApplyConfig(ctx context.Context, name string, newConfig []byte) error {
+	if m.Managed() {
+		return errors.New("use EnsureUnit for managed configurations")
+	}
 	inst, ok := m.Get(name)
 	if !ok {
 		return fmt.Errorf("instance %q not found", name)
@@ -985,6 +974,9 @@ func (m *Manager) ApplyConfig(ctx context.Context, name string, newConfig []byte
 // deleted too — otherwise --del-exit leaves the bridge running
 // and the next --set-exit starts a second one beside it.
 func (m *Manager) Remove(ctx context.Context, name string) error {
+	if m.Managed() {
+		return m.removeUnit(ctx, name)
+	}
 	_ = ctx
 	// L34: stop first, unregister after. Unregistering first
 	// left a live bridge with no registered owner — and a

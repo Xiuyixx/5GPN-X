@@ -27,7 +27,7 @@ type bridgeManager interface {
 }
 
 // AddBridgeVerifier verifies newly stored exits through a
-// temporary sing-box bridge.
+// temporary mihomo bridge.
 type AddBridgeVerifier struct {
 	mgr bridgeManager
 }
@@ -56,7 +56,7 @@ func (v *AddBridgeVerifier) Verify(ctx context.Context, exit *egress.Exit) error
 	}
 	mapped, err := outbounds.FromExit(exit.Name, exit)
 	if err != nil {
-		// No sing-box mapping (e.g. a legacy router record):
+		// No mihomo mapping (e.g. a legacy router record):
 		// the exit cannot be bridged, so it cannot be proven.
 		// Failing the add is correct — an unverifiable exit
 		// must not land in the list pretending to work.

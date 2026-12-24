@@ -94,7 +94,12 @@ func TestUpgradeCodeAlignsWithFreshInstall(t *testing.T) {
 	if err := os.MkdirAll(ins.Paths.BaseDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// A legacy unit a fresh install would remove.
+	// Generic service names are not proof of ownership.
+	writeFile(t, filepath.Join(ins.Paths.SystemdDir, "5gpn-exit.service"), "[Unit]\n")
+	writeFile(t, filepath.Join(ins.Paths.ConfDir(), "sing-box", "old.json"), "legacy")
+	writeFile(t, filepath.Join(ins.mihomoConfigDir(), "tokyo.yaml"), "{}")
+	fx.ctl.active["5gpn-singbox@old.service"] = true
+	fx.ctl.active[MihomoUnitName("tokyo")] = true
 	writeFile(t, filepath.Join(ins.Paths.SystemdDir, "mosdns.service"), "[Unit]\nDescription=legacy mosdns\n")
 	// A stale Bot unit + env: the unit must be refreshed, the
 	// env file must be byte-identical afterwards.
@@ -114,12 +119,20 @@ func TestUpgradeCodeAlignsWithFreshInstall(t *testing.T) {
 	if eventIndex(*fx.events, "packages:") < 0 {
 		t.Fatalf("StageDependencies did not run during upgrade; events: %v", *fx.events)
 	}
-	// Legacy units removed.
-	if _, err := os.Stat(filepath.Join(ins.Paths.SystemdDir, "mosdns.service")); !os.IsNotExist(err) {
-		t.Error("legacy mosdns.service must be removed by the upgrade")
+	if _, err := os.Stat(filepath.Join(ins.Paths.SystemdDir, "mosdns.service")); err != nil || fx.ctl.saw("disable", "mosdns.service") {
+		t.Fatal("unowned mosdns.service modified")
 	}
-	if !fx.ctl.saw("disable", "mosdns.service") {
-		t.Errorf("legacy unit was not disabled; calls: %v", fx.ctl.calls)
+	if !fx.ctl.saw("disable", "5gpn-exit.service") {
+		t.Fatal("gateway legacy service not retired")
+	}
+	if !fx.ctl.saw("restart", MihomoUnitName("tokyo")) || !fx.ctl.saw("stop", "5gpn-singbox@old.service") || fx.ctl.saw("restart", "5gpn-singbox@old.service") {
+		t.Fatalf("upgrade bridge lifecycle: %v", fx.ctl.calls)
+	}
+	if got := readFile(t, filepath.Join(ins.Paths.ConfDir(), "sing-box", "old.json")); got != "legacy" {
+		t.Fatal("legacy config changed")
+	}
+	if got := readFile(t, filepath.Join(ins.Paths.SystemdDir, UnitMihomoTemplate)); !strings.Contains(got, "/mihomo/%i.yaml") {
+		t.Fatal("Mihomo template missing")
 	}
 	// Firewall + tuning applied: sysctl + pgw-exit nft + THP unit
 	// rewritten to the Go binary.
@@ -240,5 +253,29 @@ func TestUpgradeRollbackQUICProxy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUpgradeRestoresLegacyBridgeOnFailure(t *testing.T) {
+	fx := testInstaller(t)
+	ins := fx.ins
+	writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".remote_dns"), "1.1.1.1\n")
+	writeFile(t, filepath.Join(ins.Paths.MosdnsDir, ".local_dns"), "101.226.4.6\n")
+	old := filepath.Join(ins.Paths.ConfDir(), "sing-box", "old.json")
+	writeFile(t, old, "original")
+	const unit = "5gpn-singbox@old.service"
+	fx.ctl.active[unit] = true
+	ins.HealthTimeout = 1
+	ins.HealthCheck = func(context.Context) error { return errors.New("unhealthy") }
+	if err := ins.UpgradeCode(context.Background()); err == nil || !strings.Contains(err.Error(), "unhealthy") {
+		t.Fatalf("upgrade result: %v", err)
+	}
+	if !fx.ctl.saw("stop", unit) || !fx.ctl.saw("restart", unit) || readFile(t, old) != "original" {
+		t.Fatalf("legacy bridge not restored: %v", fx.ctl.calls)
+	}
+	for _, path := range []string{filepath.Join(ins.Paths.SystemdDir, UnitMihomoTemplate), filepath.Join(ins.Paths.BinDir(), "mihomo")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("unexpected rollback artifact %s", path)
+		}
 	}
 }

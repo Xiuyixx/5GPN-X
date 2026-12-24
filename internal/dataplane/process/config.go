@@ -12,27 +12,16 @@ import (
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
 )
 
-// BridgeConfig renders the sing-box configuration for one SOCKS5
-// bridge instance: a loopback socks inbound on 127.0.0.1:<port> plus
-// the mapped outbound/endpoint, with the route final pointing at
-// the exit's tag. It delegates to bridge.Config
-// (internal/dataplane/bridge), the canonical per-exit bridge config
-// renderer — no TUN inbound, no sniff rule, no route rules, no
-// rule-set (route (ii): routing lives in the Go layer and sing-box
-// only dials what the SOCKS inbound hands it).
-//
-// The socks inbound is deliberately loopback-only (listen
-// 127.0.0.1): the bridge must never be reachable from the LAN —
-// only the Go takeover on this host dials it.
+// BridgeConfig renders a loopback-only mihomo SOCKS5 bridge for one exit.
 func BridgeConfig(mapped []outbounds.Mapped, final string, socksPort int) ([]byte, error) {
 	if len(mapped) != 1 {
 		return nil, fmt.Errorf("bridge config takes exactly one mapped exit, got %d", len(mapped))
 	}
 	if final == "" {
-		return nil, fmt.Errorf("route final tag is required")
+		return nil, fmt.Errorf("exit tag is required")
 	}
 	if tag := mapped[0].Tag(); tag != "" && tag != final {
-		return nil, fmt.Errorf("route final %q does not match mapped tag %q", final, tag)
+		return nil, fmt.Errorf("exit %q does not match mapped tag %q", final, tag)
 	}
 	return bridge.Config(final, mapped[0], socksPort)
 }
@@ -44,10 +33,10 @@ func BackupPath(configPath string) string { return configPath + ".bak" }
 // with the upgrade transaction semantics of main_upgrade /
 // regen_smart: a failure must not destroy the running state.
 //
-//  1. newConfig must be valid JSON (sing-box configs are JSON);
+//  1. newConfig must be valid JSON (we generate the JSON subset of YAML);
 //     an invalid blob is rejected before anything is touched.
 //  2. The new config is written to a temp file in the same
-//     directory and validated with `sing-box check`. On failure
+//     directory and validated with `mihomo -t`. On failure
 //     the temp file is removed and the old config and the running
 //     process are untouched.
 //  3. On success the old config is backed up to <config>.bak and
@@ -101,7 +90,7 @@ func (in *Instance) ApplyConfig(ctx context.Context, newConfig []byte) error {
 		return err
 	}
 	if err := CheckConfig(ctx, in.cfg.BinaryPath, tmpName); err != nil {
-		return fmt.Errorf("instance %q: new config failed sing-box check; keeping running config and process: %w", in.cfg.Name, err)
+		return fmt.Errorf("instance %q: new config failed mihomo -t; keeping running config and process: %w", in.cfg.Name, err)
 	}
 	// Publish: back up the old config first, then rename in.
 	if oldExists {

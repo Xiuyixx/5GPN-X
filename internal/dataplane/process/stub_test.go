@@ -1,9 +1,6 @@
 package process
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -23,90 +20,45 @@ import (
 	"time"
 )
 
-// fakeSingBox is a shell-script stub standing in for the real
-// sing-box binary. It understands the three subcommands this
-// package invokes:
-//
-//	version          prints "sing-box version ${FAKE_VERSION:-1.14.7}"
-//	check -c <file>  exits 1 when the file is missing or contains
-//	                 BAD_CONFIG (stderr carries a sing-box-like
-//	                 error), else 0
-//	run -c <file>    prints startup lines, then:
-//	                   - exits 3 when the config contains
-//	                     CRASH_ON_RUN, or FAKE_RUN_MODE=crash
-//	                   - exits 0 when FAKE_RUN_MODE=exit0
-//	                   - otherwise sleeps until SIGTERM (trap)
-//
-// The stub never touches the network; the real binary is only
-// exercised on the server.
-const fakeSingBoxScript = `#!/bin/sh
-cfg=""
+// fakeMihomoScript enforces the CLI used by tests without opening a listener.
+const fakeMihomoScript = `#!/bin/sh
 case "$1" in
-  version)
-    echo "sing-box version ${FAKE_VERSION:-1.14.7}"
-    echo "Environment: go1.27.4 linux/amd64"
-    echo "Tags: with_gvisor,with_quic,with_clash_api"
-    exit 0
+  -v)
+    echo "Mihomo Meta v${FAKE_VERSION:-` + Version + `} linux amd64 with go1.23"
     ;;
-  check)
-    shift
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        -c) cfg="$2"; shift 2 ;;
-        *) shift ;;
-      esac
-    done
-    if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
-      echo "FATAL: config file not found: $cfg" >&2
+  -t)
+    [ "$#" = 3 ] && [ "$2" = "-f" ] || exit 2
+    if [ ! -f "$3" ]; then
+      echo "FATAL: config file not found: $3" >&2
       exit 1
     fi
-    if grep -q BAD_CONFIG "$cfg" 2>/dev/null; then
+    if grep -q BAD_CONFIG "$3"; then
       echo "FATAL: invalid config: bad field at line 1" >&2
       exit 1
     fi
-    exit 0
     ;;
-  run)
-    shift
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        -c) cfg="$2"; shift 2 ;;
-        *) shift ;;
-      esac
-    done
-    echo "sing-box starting with config $cfg"
+  -d)
+    [ "$#" = 4 ] && [ "$3" = "-f" ] && [ "$2" = "$(dirname "$4")" ] && [ -f "$4" ] || exit 2
+    echo "mihomo starting with config $4"
     echo "INFO: socks inbound listening" >&2
-    if [ -n "$cfg" ] && grep -q CRASH_ON_RUN "$cfg" 2>/dev/null; then
+    if [ "$FAKE_RUN_MODE" = crash ] || grep -q CRASH_ON_RUN "$4"; then
       echo "FATAL: outbound dial failed: connection refused" >&2
       exit 3
     fi
-    case "${FAKE_RUN_MODE:-stay}" in
-      crash)
-        echo "FATAL: outbound dial failed: connection refused" >&2
-        exit 3
-        ;;
-      exit0)
-        exit 0
-        ;;
-      *)
-        trap 'exit 0' TERM INT
-        while :; do sleep 0.2; done
-        ;;
-    esac
+    [ "$FAKE_RUN_MODE" = exit0 ] && exit 0
+    trap 'exit 0' TERM INT
+    while :; do sleep 0.2; done
     ;;
-  *)
-    echo "unknown command: $1" >&2
-    exit 2
-    ;;
+  *) exit 2 ;;
 esac
 `
 
-// writeStub writes the fake sing-box script to dir and returns its
+// writeStub writes the fake mihomo script to dir and returns its
 // path (0755).
 func writeStub(t *testing.T, dir string) string {
 	t.Helper()
-	path := filepath.Join(dir, "sing-box")
-	if err := os.WriteFile(path, []byte(fakeSingBoxScript), 0o755); err != nil {
+	path := filepath.Join(dir, "mihomo")
+	if err := os.WriteFile(path, []byte(fakeMihomoScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -122,14 +74,16 @@ func writeConfig(t *testing.T, dir, name, content string) string {
 	return path
 }
 
-const validConfig = `{"log": {"level": "info"}, "outbounds": [{"type": "direct", "tag": "out"}]}`
+const testConfigFormat = `{"log-level":"info","socks-port":%d,"allow-lan":false,"rules":["MATCH,DIRECT"]}`
+
+var validConfig = fmt.Sprintf(testConfigFormat, 7891)
 
 // testInstance builds a stopped Instance backed by the stub,
 // with fast timeouts suitable for tests.
 func testInstance(t *testing.T, dir string, extra func(*Config)) *Instance {
 	t.Helper()
 	stub := writeStub(t, dir)
-	cfgPath := writeConfig(t, dir, "test.json", validConfig)
+	cfgPath := ConfigPathFor(dir, "test")
 	cfg := Config{
 		Name:        "test",
 		BinaryPath:  stub,
@@ -146,6 +100,9 @@ func testInstance(t *testing.T, dir string, extra func(*Config)) *Instance {
 	if extra != nil {
 		extra(&cfg)
 	}
+	if cfg.ConfigPath == cfgPath {
+		writeConfig(t, dir, "test.yaml", fmt.Sprintf(testConfigFormat, cfg.SocksPort))
+	}
 	inst, err := NewInstance(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -160,33 +117,6 @@ func startTestInstance(t *testing.T, inst *Instance) {
 	if err := inst.Start(context.Background()); err != nil {
 		t.Fatalf("start test instance: %v", err)
 	}
-}
-
-// makeTarball builds a .tar.gz in memory from name -> (content, mode).
-func makeTarball(t *testing.T, files map[string]struct {
-	content []byte
-	mode    int64
-}) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	for name, f := range files {
-		hdr := &tar.Header{Name: name, Mode: f.mode, Size: int64(len(f.content)), Typeflag: tar.TypeReg}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write(f.content); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
 }
 
 // fakeSOCKS is a minimal SOCKS5 server for health tests. Modes:

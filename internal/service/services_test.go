@@ -57,8 +57,8 @@ func TestReplacementsCoverEveryRemovedService(t *testing.T) {
 		if strings.Contains(r.Old, "mihomo") && !strings.Contains(r.Owner, "M13") {
 			t.Fatalf("mihomo replacement must be owned by M13, got %q", r.Owner)
 		}
-		if strings.Contains(r.Old, "mihomo") && !strings.Contains(r.New, "singbox") {
-			t.Fatalf("mihomo replacement must name sing-box, got %q", r.New)
+		if strings.Contains(r.Old, "mihomo") && !strings.Contains(r.New, "mihomo") {
+			t.Fatalf("mihomo replacement must name mihomo, got %q", r.New)
 		}
 	}
 	for _, unit := range RemovedUnits() {

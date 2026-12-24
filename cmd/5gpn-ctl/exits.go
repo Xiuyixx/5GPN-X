@@ -154,7 +154,7 @@ func (c *CLI) cmdAddExit(ctx context.Context, name, src string) error {
 	return nil
 }
 
-// registerBridge maps a newly added exit to its sing-box bridge
+// registerBridge maps a newly added exit to its mihomo bridge
 // outbound and registers it with the dataplane manager. Nil
 // dataplane means "not wired yet" and is a no-op.
 func (c *CLI) registerBridge(ctx context.Context, m *manage.Manager, info manage.ExitInfo) error {
@@ -182,7 +182,7 @@ func mapExitInfoToBridge(m *manage.Manager, info manage.ExitInfo) (outbounds.Map
 		}
 		return outbounds.FromWireGuard(info.Name, wg)
 	case egress.TypeRouter:
-		return outbounds.Mapped{}, fmt.Errorf("exit %q is a router, not a sing-box outbound", info.Name)
+		return outbounds.Mapped{}, fmt.Errorf("exit %q is a router, not a mihomo outbound", info.Name)
 	default:
 		if info.URI == "" {
 			return outbounds.Mapped{}, fmt.Errorf("exit %q has no proxy URI to bridge", info.Name)

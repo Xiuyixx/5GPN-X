@@ -17,12 +17,12 @@ import (
 // Chosen: end-to-end probing through the instance's own loopback
 // SOCKS5 inbound — NOT the Clash API and NOT a urltest group.
 //
-//   - Clash API would need experimental.clash_api (external
-//     controller + secret) in every instance config, an extra
+//   - Clash API would need external-controller and a secret in
+//     every instance config. This would mean an extra
 //     secret to manage and an extra attack surface, and it still
 //     only proves the API is up plus a proxy delay — not the path
 //     real traffic takes.
-//   - A urltest outbound group lives inside sing-box config and
+//   - A urltest outbound group lives inside mihomo config and
 //     its result is only readable via that same Clash API.
 //   - The local-inbound probe needs no extra config surface
 //     beyond the SOCKS inbound the bridge already has, exercises
@@ -32,7 +32,7 @@ import (
 //
 // What counts as UP: a real HTTP GET /generate_204 through the
 // SOCKS5 inbound that returns an HTTP response. A SOCKS CONNECT
-// reply alone is NOT enough: sing-box (like mihomo) replies to
+// reply alone is NOT enough: mihomo replies to
 // CONNECT optimistically and only then dials upstream, so a dead
 // upstream hangs silently after a successful reply — a
 // SOCKS-only check is a false positive (NEXT_ALIGNMENT.md §2.4,
@@ -191,7 +191,7 @@ func (in *Instance) probeTarget(ctx context.Context, t ValidateTarget) error {
 
 // Validate is the registration gate (5gpn-next verifyEgress): it
 // retries probe rounds until one succeeds or ctx expires — a
-// sing-box that has just started needs time before its first
+// mihomo that has just started needs time before its first
 // upstream dial succeeds. Callers pass a bounded ctx (Manager.Add
 // uses 12s). A nil error means end-to-end data flows through the
 // instance; any error means the instance must not be registered.

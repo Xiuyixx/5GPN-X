@@ -1,12 +1,10 @@
 package process
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 )
@@ -130,16 +128,8 @@ func (a *PortAllocator) MaxUsed() int {
 	return max
 }
 
-// bridgeConfigPorts is the JSON shape ScanConfigDir reads: only the
-// socks inbound listen_port matters.
-type bridgeConfigPorts struct {
-	Inbounds []struct {
-		ListenPort int `json:"listen_port"`
-	} `json:"inbounds"`
-}
-
 // ScanConfigDir returns the SOCKS listen ports found in the
-// <name>.json bridge configs under dir, keyed by instance name
+// <name>.yaml bridge configs under dir, keyed by instance name
 // (the file stem). Files that do not parse as bridge configs are
 // skipped: they may belong to another tool, and a stale port
 // reservation is safer than failing a resync. A missing directory
@@ -153,28 +143,17 @@ func ScanConfigDir(dir string) (map[string]int, error) {
 		}
 		return nil, err
 	}
-	names := []string{}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".yaml") {
 			continue
 		}
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
-		var cfg bridgeConfigPorts
-		if err := json.Unmarshal(data, &cfg); err != nil {
-			continue
-		}
-		for _, inb := range cfg.Inbounds {
-			if inb.ListenPort >= 1 && inb.ListenPort <= 65535 {
-				out[strings.TrimSuffix(name, ".json")] = inb.ListenPort
-				break
-			}
+		if port := bridgeConfigPort(data); port > 0 {
+			out[strings.TrimSuffix(name, ".yaml")] = port
 		}
 	}
 	return out, nil

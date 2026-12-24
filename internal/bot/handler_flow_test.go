@@ -553,12 +553,12 @@ func TestHandlerCheckUpdateFlow(t *testing.T) {
 	}
 }
 
-// TestHandlerCheckUpdateUpgradesSingBoxWhenLatest: 5GPN-X is
-// already current, but sing-box has a newer release. Tapping
-// 检查更新 must upgrade sing-box too and report it, instead of
-// just saying 已是最新版本 (the gap this fixes: the sing-box
+// TestHandlerCheckUpdateUpgradesMihomoWhenLatest: 5GPN-X is
+// already current, but mihomo has a newer release. Tapping
+// 检查更新 must upgrade mihomo too and report it, instead of
+// just saying 已是最新版本 (the gap this fixes: the mihomo
 // auto-upgrade used to run only inside Apply).
-func TestHandlerCheckUpdateUpgradesSingBoxWhenLatest(t *testing.T) {
+func TestHandlerCheckUpdateUpgradesMihomoWhenLatest(t *testing.T) {
 	f, ts := newFakeTG(t)
 	defer ts.Close()
 	ops := stubOps()
@@ -566,19 +566,19 @@ func TestHandlerCheckUpdateUpgradesSingBoxWhenLatest(t *testing.T) {
 		return false, "", "", nil
 	}
 	upgraded := false
-	ops.UpgradeSingBox = func(ctx context.Context) (string, error) {
+	ops.UpgradeMihomo = func(ctx context.Context) (string, error) {
 		upgraded = true
-		return "sing-box 已升到 1.14.9", nil
+		return "Mihomo 已升到 1.19.35", nil
 	}
 	h := testHandler(t, f, ts, ops)
 	if err := h.Handle(context.Background(), cbUpdate(1, "act:check_update")); err != nil {
 		t.Fatal(err)
 	}
 	if !upgraded {
-		t.Fatal("check-update must upgrade sing-box when 5GPN-X is already latest")
+		t.Fatal("check-update must upgrade mihomo when 5GPN-X is already latest")
 	}
-	if !f.contains("已是最新版本") || !f.contains("sing-box 已升到 1.14.9") {
-		t.Fatalf("check-update must report the sing-box upgrade: %v", f.bodies)
+	if !f.contains("已是最新版本") || !f.contains("Mihomo 已升到 1.19.35") {
+		t.Fatalf("check-update must report the mihomo upgrade: %v", f.bodies)
 	}
 }
 
