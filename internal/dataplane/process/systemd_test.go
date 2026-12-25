@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/Xiuyixx/5GPN-X/internal/dataplane/outbounds"
 	"github.com/Xiuyixx/5GPN-X/internal/egress"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -67,7 +69,30 @@ func (h *unitHarness) Start(_ context.Context, u string) error {
 		if err := os.MkdirAll(home, 0700); err != nil {
 			return err
 		}
+		// Fixture only: allow the echo domain before loopback rejection.
+		// Leave the managed file and literal address policy untouched.
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		var cfg map[string]any
+		if err = json.Unmarshal(raw, &cfg); err != nil {
+			return err
+		}
+		cfg["hosts"] = map[string]string{"echo.test": "127.0.0.1"}
+		rules := cfg["rules"].([]any)
+		proxy := cfg["proxies"].([]any)[0].(map[string]any)["name"].(string)
+		cfg["rules"] = append([]any{"DOMAIN,echo.test," + proxy}, rules...)
+		raw, err = json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		file = filepath.Join(home, "echo.yaml")
+		if err = os.WriteFile(file, raw, 0600); err != nil {
+			return err
+		}
 		cmd = exec.Command(h.bin, "-d", home, "-f", file)
+
 	} else {
 		cmd = exec.Command(os.Args[0], "-test.run=TestFakeMihomoProcess", "--", "-d", h.dir, "-f", file)
 		cmd.Env = append(os.Environ(), "FAKE_MIHOMO_PROCESS=1")
@@ -154,7 +179,18 @@ func testMihomoRelay(t *testing.T, ctx context.Context, addr string) {
 			_, _ = io.Copy(c, c)
 		}
 	}()
-	c, err := egress.NewSOCKS5Dialer(addr).DialContext(ctx, l.Addr().String())
+	d := egress.NewSOCKS5Dialer(addr)
+	blocked, err := d.DialContext(ctx, l.Addr().String())
+	if err == nil {
+		_ = blocked.SetDeadline(time.Now().Add(time.Second))
+		_, _ = blocked.Write([]byte("deny"))
+		n, _ := blocked.Read(make([]byte, 4))
+		blocked.Close()
+		if n != 0 {
+			t.Fatal("literal loopback reached TCP echo")
+		}
+	}
+	c, err := d.DialContext(ctx, "echo.test:"+strconv.Itoa(l.Addr().(*net.TCPAddr).Port))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +215,7 @@ func testMihomoRelay(t *testing.T, ctx context.Context, addr string) {
 			_, _ = u.WriteTo(b[:n], a)
 		}
 	}()
-	relay, err := egress.NewSOCKS5UDPDialer(addr).DialUDP(ctx, u.LocalAddr().String())
+	relay, err := egress.NewSOCKS5UDPDialer(addr).DialUDP(ctx, "echo.test:"+strconv.Itoa(u.LocalAddr().(*net.UDPAddr).Port))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -51,7 +51,22 @@ func Config(tag string, m outbounds.Mapped, socksPort int) ([]byte, error) {
 		"proxies": []any{proxy},
 		// Mihomo skips a match on a TCP-only proxy for UDP, then defaults
 		// to DIRECT if no rule remains. Never let that bypass the exit.
-		"rules": []string{"MATCH," + name, "MATCH,REJECT"},
+		"rules": []string{
+			// Match literal destinations only. Do not resolve proxy domains locally.
+			"IP-CIDR,0.0.0.0/8,REJECT,no-resolve",
+			"IP-CIDR,10.0.0.0/8,REJECT,no-resolve",
+			"IP-CIDR,100.64.0.0/10,REJECT,no-resolve",
+			"IP-CIDR,127.0.0.0/8,REJECT,no-resolve",
+			"IP-CIDR,169.254.0.0/16,REJECT,no-resolve",
+			"IP-CIDR,172.16.0.0/12,REJECT,no-resolve",
+			"IP-CIDR,192.168.0.0/16,REJECT,no-resolve",
+			"IP-CIDR,224.0.0.0/4,REJECT,no-resolve",
+			"IP-CIDR,240.0.0.0/4,REJECT,no-resolve",
+			"IP-CIDR6,::1/128,REJECT,no-resolve",
+			"IP-CIDR6,fc00::/7,REJECT,no-resolve",
+			"IP-CIDR6,fe80::/10,REJECT,no-resolve",
+			"MATCH," + name, "MATCH,REJECT",
+		},
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }

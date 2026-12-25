@@ -37,7 +37,7 @@ func TestBridgeConfig(t *testing.T) {
 	proxy, _ := proxies[0].(map[string]any)
 	name, _ := proxy["name"].(string)
 	rules, ok := cfg["rules"].([]any)
-	if name == "" || proxy["type"] != "direct" || !ok || len(rules) != 2 || rules[0] != "MATCH,"+name || rules[1] != "MATCH,REJECT" {
+	if name == "" || proxy["type"] != "direct" || !ok || len(rules) != 14 || rules[12] != "MATCH,"+name || rules[13] != "MATCH,REJECT" {
 		t.Fatalf("expected routing through the mapped proxy with a reject fallback: %s", raw)
 	}
 	if _, err := BridgeConfig([]outbounds.Mapped{mapped}, "myexit", 0); err == nil {

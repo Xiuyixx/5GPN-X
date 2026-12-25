@@ -451,8 +451,18 @@ func checkBridge(t *testing.T, m outbounds.Mapped) {
 	if strings.ContainsAny(name, ",\r\n") {
 		t.Fatal("unsafe proxy name")
 	}
-	if !reflect.DeepEqual(c["rules"], []any{"MATCH," + name, "MATCH,REJECT"}) {
+	rules := c["rules"].([]any)
+	if len(rules) != 14 || !reflect.DeepEqual(rules[12:], []any{"MATCH," + name, "MATCH,REJECT"}) {
 		t.Fatal("not fail-closed")
+	}
+	for i, prefix := range strings.Fields("0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4 ::1/128 fc00::/7 fe80::/10") {
+		kind := "IP-CIDR"
+		if strings.Contains(prefix, ":") {
+			kind = "IP-CIDR6"
+		}
+		if rules[i] != kind+","+prefix+",REJECT,no-resolve" {
+			t.Fatalf("unexpected rule %d: %v", i, rules[i])
+		}
 	}
 	t.Run("MihomoCheck", func(t *testing.T) {
 		bin := os.Getenv("MIHOMO_BIN")
